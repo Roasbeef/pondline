@@ -738,9 +738,31 @@ pub fn prune_rendezvous_failures(since since: Int) {
   #(sql, [dev.ParamInt(since)])
 }
 
-pub fn insert_rendezvous_failure(endpoint endpoint: String, at at: Int) {
-  let sql = "INSERT INTO rendezvous_failures (endpoint, at) VALUES (?, ?)"
-  #(sql, [dev.ParamString(endpoint), dev.ParamInt(at)])
+pub type ReserveRendezvousGuess {
+  ReserveRendezvousGuess(seq: Int)
+}
+
+pub fn reserve_rendezvous_guess(endpoint endpoint: String, at at: Int) {
+  let sql =
+    "INSERT INTO rendezvous_failures (endpoint, at) VALUES (?, ?)
+RETURNING seq"
+  #(
+    sql,
+    [dev.ParamString(endpoint), dev.ParamInt(at)],
+    reserve_rendezvous_guess_decoder(),
+  )
+}
+
+pub fn reserve_rendezvous_guess_decoder() -> decode.Decoder(
+  ReserveRendezvousGuess,
+) {
+  use seq <- decode.field(0, decode.int)
+  decode.success(ReserveRendezvousGuess(seq:))
+}
+
+pub fn release_rendezvous_guess(seq seq: Int) {
+  let sql = "DELETE FROM rendezvous_failures WHERE seq = ?"
+  #(sql, [dev.ParamInt(seq)])
 }
 
 pub type SendByKey {
