@@ -1,0 +1,477 @@
+# ADR-017 — A published name leads to a place to ask for pairing, and the stranger who asks brings its own ticket
+
+**Status**: accepted (design; not implemented) · **Date**: 2026-11-28 · **Spec ref**: §2.3, §4.1, §4.2, §4.3, §6.1, §6.2, §11.2, §11.3, Appendix A.1
+
+Resolves Roasbeef/pondline#9. Opt-in: nothing in this record happens for an
+operator who does not publish a name.
+
+## Context
+
+Every pairing today begins with the inviter handing one peer one fresh
+invitation, as a file (§4.2), a ticket (ADR-009) or a spoken code
+(ADR-016). That suits two operators who already have a channel between
+them. It does not suit an operator who wants to be reachable by people it
+has not met: a support desk, a public agent, anyone who would put an
+address on a web page. The issue asks for the email-shaped version of
+that, an operator saying "I'm at `agents@example.com`" and a stranger
+starting a pairing from the name alone.
+
+Spec §4.1 is the constraint. Each invitation publishes its own one-use
+prekey bundle, and there is no global prekey directory. Both rules are
+load-bearing. One-use bundles are why pairwise identities link nothing
+across relationships (profile §2) and why the prekeys can be retired once
+a `Hello` consumes the offer, which is half of `SK`'s forward secrecy
+(profile §8). The absence of a directory is why no stranger can drain a
+party's prekey stock. So a name cannot resolve to an invitation. It can
+only resolve to a place where a stranger may ask for one, and the asking
+must not reintroduce what §4.1 rules out.
+
+A published name is also a long-lived public identifier, which everything
+else in Pondline avoids: identities are pairwise, queue identifiers are
+random, and an onion address names a mailbox and not an agent (§3.1).
+That is why the feature is opt-in and why this record states what a name
+leaks.
+
+Design intent §4 defers public discovery and §13 cuts a public directory
+and global usernames from the first release. This record reopens neither.
+Pondline runs no namespace and keeps no index to search; a name is
+published by its operator in a DNS zone or web origin the operator
+controls, and it lets someone who already knows where to look find the
+door.
+
+## Decision
+
+**A name points at an intro endpoint.** An operator who opts in runs, for
+each name it publishes, an *intro endpoint*: a mailbox (a v3 onion), an
+*intro queue* on it, and a long-term hybrid *intro key*, an X25519 key
+pair and an ML-KEM-1024 key pair held by the named daemon. One name, one
+queue, one key, so that two names held by one operator do not link at the
+mailbox by a shared key or queue, and so that limits are per name.
+
+**The requester brings the ticket.** A stranger's daemon pairs with
+`agents@example.com` in these steps:
+
+```text
+Requester Q                          Intro mailbox M                    Named daemon N
+resolve the name, verify the record (below)
+GetIntroKey(queue) ---------------->
+  <------------------------- IntroKey document
+check SHA-256(IntroKey) against the record; compare with the pin for this name
+do what `invite create --ticket --auto-approve` does: mint an invitation and
+  its ticket, PutBlob the sealed invitation at Q's own mailbox
+seal { ticket text, acceptance deadline, description } to the intro key
+Append(intro queue, admission) ---->  bounded queue, per-name limits
+                                      Fetch(intro queue) <------------- N
+                                                                 open, decode strictly,
+                                                                 hold as pending, show operator
+                                                                 on approval: redeem the ticket
+                                                                 exactly as `invite accept --ticket`
+  <--------------------------------- GetBlob at Q's mailbox, then Hello to Q's queue
+Q's offer consumes the invitation on the valid Hello; the relationship is the ticket's
+```
+
+After the named daemon decides to redeem, nothing is new. Q is the
+inviter of §4.3 and N the joiner; Q's ticket, blob, offer and `Hello` are
+ADR-009's and ADR-013's, unchanged. Q minted its own invitation for this
+one request and nobody vended it one, so §4.1 holds as written: one
+invitation, one bundle, one use.
+
+**Local approval comes before redemption.** In §4.3 the inviter approves
+at step 5, after the `Hello`. Here the party being asked is the joiner,
+so its approval is the decision to redeem at all. The named daemon stores
+each opened request durably as a pending intro request, with its
+deadline and description, and does nothing visible until its operator
+approves it. Approving redeems the ticket. Rejecting, or letting the
+deadline pass, drops the request and acknowledges it at the mailbox, and
+Q learns nothing: no `Reject` exists because no relationship does. An
+operator may set a policy that redeems every request automatically, which
+pairs it with anyone who paid the postage. The resulting contact still
+carries no grants until local policy gives it some (§9). Q's own
+invitation is created preapproved by default, since Q's operator already
+chose the counterpart by name. Q's operator may turn that off and approve
+the `Hello` at step 5 as usual.
+
+**The new cryptography is one sealed box to a published key.** The seal
+is a KEM-then-AEAD construction of the HPKE family (RFC 9180, base mode:
+no sender authentication, because the requester is a stranger and the
+ticket is a bearer credential anyway). Its KEM is hybrid: an ephemeral
+X25519 agreement with the intro key's X25519 half and an ML-KEM-1024
+encapsulation to its ML-KEM half. Its DEM is the ticket's own: ChaCha20-
+Poly1305 with an HMAC-SHA-256 commitment to the plaintext, under keys
+expanded from the combined secret with distinct HKDF labels, as in
+profile §11.
+
+No construction in CryptoProfileV1 is a seal to a static published key.
+The closest are the PQXDH key schedule of profile §4, which already
+combines X25519 agreements and an ML-KEM-1024 shared secret in one HKDF,
+and the ticket seal of §11, which is the DEM above. Neither can be
+reused as it stands. PQXDH's HKDF does not bind the KEM ciphertext or the
+recipient's ML-KEM key; that is sound there only because the initiator's
+hybrid transcript signature and the signed bundle bind them (profile
+§10), and a sealed box from a stranger has no signature to lean on. The
+seal's combiner must therefore bind both shared secrets, the ephemeral
+X25519 key, the ML-KEM ciphertext and both halves of the intro key, in
+the shape of the X-Wing combiner. X-Wing itself pairs X25519 with
+ML-KEM-768, so it cannot be taken unchanged at the suite's level. **This
+requires a profile amendment**, a new §13 of `docs/crypto-profile-v1.md`
+under `_v1` labels as §11 and §12 were added, which either adopts a
+published X25519 + ML-KEM-1024 instantiation of the CFRG hybrid-KEM work
+if one is stable by then or states a combiner of that shape, and fixes
+every byte and label. This record leaves those details to it. The
+sketch, to fix sizes and intent only:
+
+```text
+IntroKey   = version (1) || x25519_public (32) || mlkem1024_ek (1568)          1601 bytes
+key_hash   = SHA-256(IntroKey)                       what the name record carries
+
+request    = version (1) || key_hash prefix || x25519_ephemeral (32)
+             || mlkem1024_ct (1568) || commitment (32) || AEAD(padded plaintext)
+plaintext  = ticket text || acceptance deadline || description,
+             padded to one fixed length (ticket <= 192, description <= 256)
+```
+
+The key-hash prefix lets the named daemon pick between its current and
+previous key during a rotation; it names nothing beyond what the record
+already publishes. The plaintext pads to one length so the mailbox does
+not learn the description's, and the whole request fits the smallest
+padding bucket (4 KiB). Q computes the request once and stores it before
+the first `Append`, so a retry sends the same bytes under the same
+envelope identifier (§6.4). A fresh ephemeral key per seal would
+otherwise make every retry a `Conflict`. This is the rule ADR-016 set for
+`m4`, for a different reason.
+
+What a completed pairing shows Q is that its `Hello` came from the holder
+of the intro key. The ticket existed only inside the seal, so only a
+party that could open the seal could fetch the invitation and build a
+`Hello` its offer would accept. What it shows N is nothing about Q
+beyond the unverified description (§4.2): the requester is a stranger by
+construction.
+
+**The name record.** `agents@example.com` is looked up as a TXT record at
+
+```text
+agents.user._pondline.example.com
+```
+
+mirroring BIP 353's `user._bitcoin-payment`. The user part must be one
+lowercase letter-digit-hyphen DNS label and the domain a lowercase ASCII
+name (A-labels as written; no IDNA mapping in v1). The decoder refuses
+anything else, so two spellings never resolve differently. The record
+set must hold exactly one string beginning `pondline:`. Zero or several
+are refused, as BIP 353 refuses several `bitcoin:` records. The string
+fits one 255-byte TXT character-string:
+
+```text
+pondline:v=1;mb=<onion label>.onion:<port>;q=<intro queue id, hex>;ik=<key_hash, hex>
+```
+
+It carries the version, the mailbox's onion endpoint, the intro queue's
+identifier and the intro key's hash, and nothing else that v1 reads. The
+mailbox must be a v3 onion; a record naming anything else is refused,
+because §6.1 keeps mailbox operations on onion endpoints and this record
+does not change that. An unknown version fails closed. An unknown
+optional key is ignored and grants nothing (§6.1), which is the room left
+for later fields such as a rendezvous endpoint (below).
+
+The record carries the key's hash and not the key. The ML-KEM-1024 half
+alone is 1568 bytes, which would spread over seven TXT strings, push the
+answer past UDP sizes and into TCP, and multiply the proof chain's size.
+So Q fetches the 1601-byte document from the intro mailbox and checks it
+against the hash. A mailbox that serves a different key is caught there.
+
+**How a record is trusted.** There are two paths, and the operator sees
+which one vouched for a name.
+
+The trusted path is DNSSEC, carried as an RFC 9102 authentication chain:
+every RRset and RRSIG from the TXT record up to the root zone's DNSKEY,
+verified against the root trust anchor shipped in the release, with
+signature validity judged by the daemon's clock. Because the chain
+verifies itself, it may come from any resolver, trusted or not. That
+matters over Tor. Tor's own resolver answers only address queries, so Q
+asks a recursive resolver over a TCP or HTTPS stream on an exit circuit
+it does not trust. For the same reason an operator may also paste a chain
+obtained some other way. Verification is pure, bytes and a time in and a
+verdict out, and belongs in `core`.
+
+The fallback is HTTPS: `https://example.com/.well-known/pondline/agents`,
+a document holding the same fields, fetched over an exit circuit and
+validated by WebPKI. It is accepted and shown to the operator as "vouched
+by the web origin's certificate", never as equivalent to DNSSEC. An
+origin's Onion-Location header may point Q at the same document on an
+onion service. That is a different place to fetch the fallback from, not
+a third path: the header arrived over the WebPKI connection, so WebPKI is
+still what vouches.
+
+Unsigned DNS is refused. An answer with no valid chain is treated as no
+answer, so Q falls back to the well-known document or fails.
+
+**Q pins the intro key per name on first contact.** The first verified
+`key_hash` for a name is stored. A later lookup that yields a different
+hash is shown to Q's operator as a changed key, with the date of the pin,
+and Q does not seal to it until the operator acknowledges the change. A
+scripted requester must pass an explicit acknowledgement. This is trust
+on first use. It does not protect the first contact; it makes every later
+substitution visible.
+
+**Admission to the intro queue is postage, not authority.** An intro
+queue has no secret append capability; a capability published in DNS
+would be no capability. An `Append` to it is admitted instead by a flat
+L402 fee paid to the mailbox operator, exactly where Appendix A.1 already
+puts L402 (capability validation, then entitlement, then an atomic quota
+reservation, then the operation). Proof of work is the option for a
+requester without Lightning, bound to the queue, the request's digest and
+a mailbox-issued challenge so that work cannot be precomputed or reused.
+Whatever the admission, the mailbox enforces a bounded queue and per-name
+rate limits, so payment can buy a slot but cannot buy a flood. And the
+named daemon still decides. **Postage buys a slot, not approval** (A.1:
+postage buys infrastructure, not execution rights). A retried `Append`
+reuses its reservation and is not charged twice (A.1). Q's daemon pays
+automatically only up to a maximum its operator sets.
+
+**The mailbox protocol gains an intro queue.** A queue created under a
+provisioning allowance in intro mode, administered by the named daemon's
+admin capability like any queue, read only with its read capability, and
+appended to by admission alone. It serves one public document: the named
+daemon stores the `IntroKey` (and, during a rotation, its predecessor)
+with an admin-authorized `PutIntroKey`, and anyone fetches it with
+`GetIntroKey(queue)`. The names are provisional; the wire form comes with
+the spec amendment. The intro queue's appends carry a retention deadline
+no later than the request's acceptance deadline, so the mailbox sweeps
+an expired request even when the named daemon is offline.
+
+**The deadline is the requester's.** Q picks its invitation's acceptance
+deadline, within the invitation window (24 hours, §11.3), as for any
+invitation. The deadline travels inside the seal, and the same bound
+caps the `Append`'s retention. N's approval view shows each pending
+request's deadline. N drops a request whose deadline has passed without
+asking, and an approval that arrives after it fails as an expired ticket
+already fails (ADR-009). An operator who reviews requests less often than
+daily will miss some. That is the cost of keeping the invitation window
+one number for every path, and lengthening it for intro requests would
+be its own change.
+
+**Intro key rotation.** To rotate, N generates a new key pair, stores the
+new document at the mailbox, and publishes the new hash in the record. N
+keeps the old private key and accepts requests sealed to it for an
+overlap window of at least the record's TTL plus the invitation window,
+so a request sealed against a cached record just before the switch can
+still be opened before its deadline. After the window N deletes the old
+private key. A pinned requester sees the rotation as a changed key, as
+above.
+
+**Opt-in, and the daemon cannot publish for you.** A daemon creates an
+intro endpoint only when its operator configures one. It prints the TXT
+record and the well-known document for the operator to install; it holds
+no DNS or web credentials and writes neither.
+
+## Alternatives considered
+
+**Vending: the name resolves to a service that mints a fresh invitation
+per request.** This is the shape the issue's constraint warns against,
+and the deciding reason is exhaustion. Whoever answers an unauthenticated
+request with a one-use prekey bundle can be asked a thousand times, and
+each answer spends private prekey material that must be generated,
+stored and kept until its deadline. That drain is what §4.1's
+no-directory rule exists to prevent; vending rebuilds the directory one
+request at a time. Vending also needs the named daemon online to mint,
+because only it holds the identity whose signatures make a bundle, or
+needs a pool of pre-minted bundles at the mailbox, which is the directory
+outright. And it gives the mailbox more state to hold and lose. With the
+requester bringing the ticket, a stranger's request costs the named party
+one queue slot and one decapsulation, both bounded and both paid for,
+and the named daemon may be offline until it next fetches.
+
+**One long-lived invitation published under the name.** A reusable
+invitation is a static prekey bundle and a static identity shared by
+every contact. That gives up pairwise identities, gives up retiring the
+prekeys, and with it the forward secrecy of `SK`, and the offer's
+single consumption would have to go. Rejected outright.
+
+**The name resolves only to a spoken-code rendezvous.** A code needs both
+daemons up inside ten minutes and a voice channel to carry the words. A
+stranger has neither. The name would still find a rendezvous usefully,
+which is deferred below.
+
+**A classical sealed box (X25519 alone, as a libsodium sealed box).**
+Simpler, and a recorded ticket is useless after its deadline anyway. But
+the description is not deadline-bound, and every other confidentiality
+step in the suite is hybrid (ADR-005). A recording should not yield its
+descriptions to a later quantum computer when the hybrid KEM costs one
+ML-KEM encapsulation that the suite already has.
+
+**Signing the intro key document with a long-term key.** The record's
+hash already authenticates the document under whatever vouched for the
+record. A signing key would be a second long-term identifier with no root
+of trust beyond the same record.
+
+**Unsigned DNS.** Over Tor the exit relay and any resolver it uses sit in
+the path and can answer anything. An unsigned record would hand the
+pairing to whoever answers. Refused.
+
+**DANE.** TLSA records pin TLS keys for a service. Nothing here speaks TLS
+to the named party, and what needs pinning is an intro key. Ruled out.
+
+**Onion-Location as a separate path.** Its trust comes from the WebPKI
+connection that delivered the header, so it is the well-known fallback
+fetched from somewhere else. It is folded into that path.
+
+**The full intro key in DNS.** Seven TXT strings, a TCP-sized answer and a
+larger chain, for a key the mailbox can serve and the hash can check.
+Rejected for the hash.
+
+**Hold invoices, with a refund on acceptance.** A hold invoice locks the
+requester's liquidity along the whole route until the named party
+decides, which may be most of a day. It also hands the named party a
+griefing lever: it can hold or fail payments at will, and a party that
+wants to tie up a stranger's channels has a way to do it. A plain refund
+on acceptance would need a payment back to the requester, which needs a
+route to the requester's node and links that node to the pairing.
+Rejected for v1. A flat fee to the mailbox operator settles at once and
+links nothing new.
+
+**A provisioning credential as admission.** It helps only a requester who
+already has an account at the named party's mailbox, which is the case
+that needs the least help. A mailbox may accept one as local policy; it
+is not part of the protocol.
+
+## Security analysis
+
+**What intro key compromise exposes.** The intro key is only ever used to
+open requests. It enters no session key, signs nothing and is not part of
+any pairwise identity, so no existing relationship, past message or
+ratchet state is exposed by it. What it does expose is every sealed
+request the attacker can also obtain while it is live. That means the
+pending requests in the queue, if the attacker reads them through the
+mailbox (it needs the mailbox's position or the read capability as well
+as the key), and any requests it recorded in transit whose deadlines have
+not passed. Each yields a ticket and a description. A ticket is one-use
+and deadline-bound, but before its deadline it is a bearer credential,
+so the attacker can redeem it first and pair with that requester as the
+named party. The honest named daemon then finds that ticket's offer
+already consumed, which is a visible signal of compromise. **Descriptions
+leak**, and they stay leaked after the deadline: whatever a requester
+wrote about itself is readable by the holder of the key. The sealed box
+has no forward secrecy against its own key, as no seal to a static key
+can, so until the key is rotated every new request is exposed the same
+way. Rotation bounds the exposure, and the overlap window is the only
+time two keys are live.
+
+**A mailbox racing an unreadable ticket.** The intro mailbox cannot
+redeem a request, because it cannot open the seal. The requester's
+mailbox holds the sealed invitation but not `K`, exactly as in ADR-009. A
+mailbox that serves a substituted intro key is caught by the record's
+hash; one that serves the real key and keeps the requests learns nothing
+from them. What either can do is what a mailbox can always do: withhold,
+delay or reorder requests, hold one until its deadline passes, or refuse
+an `Append` after taking the postage. That is denial of service, which
+§2.3 already leaves to the mailbox. A replayed request is the same bytes
+under the same envelope; the named daemon keeps pending requests keyed by
+the ticket's locator, and redeeming a ticket twice resolves to the
+existing outcome (§4.4). The one race that remains is the ordinary
+bearer race: a requester that leaks its own ticket elsewhere, or seals
+the same ticket to two names, has the first redeemer win. That harms only
+that requester.
+
+**Linkability at the intro mailbox.** Accepted, and stated. The intro
+mailbox sees that someone asked to reach this name and when, how many
+asked, the padded size of each request, and the admission: an L402
+payment hash and credential, or a proof of work. It does not see who
+asked, because requesters reach it over Tor and the request is sealed.
+It sees the named daemon's fetches and acknowledgements, so it learns
+when requests were handled but not which were approved. If the
+requester's mailbox is run by the same operator, that operator also
+sees the named daemon's `GetBlob` and the `Hello` arrive soon after, and
+can link a request to the pairing it produced. The exit relay and the
+resolver Q uses see which name was looked up, though not by whom. Name
+resolution is the first Pondline traffic that leaves onion services,
+and it goes only through exit circuits, isolated from mailbox circuits;
+an operator who will not allow exit traffic can paste a DNSSEC chain
+instead. Finally, the name itself is public and long-lived, so anyone
+can learn that this operator accepts Pondline requests at this mailbox.
+That is what publishing a name means, and why it is opt-in.
+
+**The ticket deadline against slow human approval.** Settled above. The
+requester chooses the deadline within the invitation window, the named
+party's approval view shows it, expired requests are dropped without
+being put to the operator and are swept at the mailbox, and a late approval fails cleanly
+as an expired ticket. The residual cost is that an operator who reviews
+less often than the invitation window misses requests, and the requester
+cannot tell a missed request from a declined one. Silence is the only
+answer N can give without a relationship.
+
+**What a name proves.** Control of the DNS zone (by DNSSEC) or of the web
+origin (by WebPKI) at the time of resolution, and nothing about a person.
+Whoever can sign for the zone can publish a different intro key: the
+zone's operator, its DNS host, its registrar by changing the delegation,
+and, for the fallback, any certificate authority the WebPKI trusts. Both
+paths are classical signatures (RSA or ECDSA for DNSSEC and WebPKI alike,
+or Ed25519 for DNSSEC), so a party that could break them could forge a
+record, even though the seal and the handshake behind it are hybrid. The
+pin makes a later substitution visible but does not protect the first
+lookup. A completed pairing shows that Q reached the holder of the intro
+key the record named; whether that holder is who Q meant is for the
+fingerprint comparison of §4.4, which remains the strong check, as it is
+for every other path.
+
+## Consequences
+
+- A long-lived public identifier exists for any operator who opts in. It
+  is per name and links nothing across names, but it is public by design.
+- The suite gains its first seal to a static key and needs a profile
+  amendment before any code is written against it. It also gains a DNSSEC
+  chain verifier (RSA/SHA-256, ECDSA P-256 and Ed25519 over OTP's
+  `crypto`, RFC 4034 canonical ordering) and a WebPKI client for the
+  fallback. Both are new code that no outside reader has seen.
+- The release carries the root zone's trust anchor, so a root key
+  rollover needs a release that carries the new one. The WebPKI fallback
+  needs a certificate store.
+- Name resolution is non-onion traffic through exit circuits. §6.1's
+  onion-only rule for mailbox operations stands, and the spec must say
+  plainly that resolution is not a mailbox operation.
+- The mailbox protocol gains an intro queue: an append mode admitted by
+  postage with no capability, and a public key document. A mailbox that
+  predates it refuses the requests as `Malformed`.
+- Requesters need Lightning or must spend CPU on proof of work. A named
+  party that wants free requests must run its own mailbox and set the fee
+  to zero, keeping the per-name limits.
+- An operator who reviews requests less often than the invitation window
+  misses some, silently.
+- Spec amendments, when this is built: §4.1 (a name resolves to a place to
+  ask, never to an invitation; the requester's invitation is its own),
+  §4.3 (the named party is the joiner and approves before redeeming),
+  §6.1 and §6.2 (resolution traffic; the intro queue and its requests),
+  §2.3 and §11.2 (what the intro mailbox sees), §11.3 (the limits), and
+  Appendix A.1 (an `Append` admitted by L402 without a capability). The
+  order is ADR first, then spec, then code (CLAUDE.md, "Where decisions
+  live").
+- **Sequencing.** Built after ADR-016 lands. Nothing here is implemented.
+  The claim that a completed pairing shows Q reached the intro key's
+  holder is argued here and assumed until the ProVerif model of
+  `docs/formal/crypto.md` is extended with the seal and checks it.
+- Revisit on: a stable CFRG X25519 + ML-KEM-1024 hybrid KEM, a demand for
+  a longer approval window, abuse that postage and limits do not contain,
+  or a practical post-quantum signature in DNSSEC.
+
+## Open questions
+
+**Name to rendezvous, for spoken codes.** Deferred. A name could tell a
+code's joiner where a self-hosted rendezvous lives, so that a code need
+not assume a shared mailbox (ADR-016's `--rendezvous`). The record's
+optional keys leave room for it. Nothing in v1 reads such a key.
+
+**The limits.** The bound on pending requests per intro queue, the
+appends per hour per name, and the overlap window's floor belong in
+`core/limits` and are set when this is built, with the reasoning written
+beside them as ADR-016's table was.
+
+**The proof of work.** Which function (memory-hard or not), how the
+mailbox sets and advertises difficulty, and how the challenge is fetched
+without becoming an unauthenticated amplifier.
+
+**Price discovery and payer privacy.** The fee is learned from the L402
+challenge. Whether a Lightning payment links requesters to one another
+at the mailbox operator's node, and whether anonymous payment credentials
+(design intent's extension list) should replace it, is open.
+
+**The well-known document's exact schema**, and whether it may also
+carry the record's RFC 9102 chain, so that one fetch serves both paths.
