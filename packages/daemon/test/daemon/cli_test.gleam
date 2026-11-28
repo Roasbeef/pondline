@@ -7,9 +7,9 @@ import daemon/cli.{
   AcceptInvite, Acknowledge, ApproveContact, Client, CloseContact, ContactEntry,
   CreateInvite, DeclineContact, Encoded, ExactContact, FromCode, FromInvitation,
   FromTicket, HumanOutput, InputFile, InputPrompt, InputStdin, InvitationFile,
-  JsonOutput, ListContacts, LookupContact, MessageStatus, RaiseBudget, Raw,
-  ReceiveMessages, RunDaemon, SendMessage, ShowAudit, ShowHealth, ShowIncidents,
-  SpokenCode, Target, TicketAndFile, TicketOnly,
+  JsonOutput, ListContacts, LookupContact, MessageStatus, NoInput, RaiseBudget,
+  Raw, ReceiveMessages, RunDaemon, SendMessage, ShowAudit, ShowHealth,
+  ShowIncidents, ShowMessages, SpokenCode, Target, TicketAndFile, TicketOnly,
 }
 import daemon/fetcher
 import daemon/local_api_protocol as protocol
@@ -346,6 +346,41 @@ pub fn ack_status_audit_health_test() {
   assert action == ShowHealth
 }
 
+pub fn messages_parse_with_a_smaller_default_window_than_audit_test() {
+  let assert Ok(Client(action:, ..)) = parse(["messages", ..common])
+  assert action == ShowMessages(None, 20)
+
+  let assert Ok(Client(action:, ..)) =
+    parse(["messages", "--contact", hex, "--limit", "7", ..common])
+  assert action == ShowMessages(Some(ExactContact(identifier(hex))), 7)
+
+  assert result_is_error(parse(["messages", "--limit", "0", ..common]))
+  assert result_is_error(parse(["messages", "--limit", "257", ..common]))
+  assert result_is_error(parse(["messages", "--message", hex, ..common]))
+}
+
+pub fn messages_resolve_a_petname_like_audit_test() {
+  let action = ShowMessages(Some(LookupContact("bob")), 20)
+
+  assert cli.needs_contact_lookup(action)
+  assert cli.input_of(action) == NoInput
+}
+
+pub fn output_of_names_the_mode_each_command_prints_in_test() {
+  let assert Ok(json) = parse(["health", "--json", ..common])
+  let assert Ok(human) = parse(["health", ..common])
+  let assert Ok(init) =
+    parse(["init", "--stdin", "--json", "--state-dir", "/s"])
+  let assert Ok(service) = parse(["service", "status", "--json", ..common])
+
+  assert cli.output_of(json) == JsonOutput
+  assert cli.output_of(human) == HumanOutput
+  assert cli.output_of(init) == JsonOutput
+  assert cli.output_of(service) == JsonOutput
+  assert cli.output_of(cli.Help) == HumanOutput
+  assert cli.output_of(cli.Version) == HumanOutput
+}
+
 pub fn daemon_test() {
   let assert Ok(RunDaemon(options)) =
     parse([
@@ -505,6 +540,7 @@ fn every_command() -> List(List(String)) {
     ["ack", "--message", hex],
     ["status", "--message", hex],
     ["audit"],
+    ["messages"],
     ["incidents"],
     ["health"],
     ["init", "--stdin"],
