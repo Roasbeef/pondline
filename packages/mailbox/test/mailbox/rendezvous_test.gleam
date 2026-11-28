@@ -659,6 +659,7 @@ fn start_node(
       timer: timer.WallClock,
       interceptor: None,
       store_faults: None,
+      random: None,
     ))
   let assert Ok(Ok(provision)) =
     coordinator.create_grant(

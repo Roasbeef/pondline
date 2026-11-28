@@ -67,12 +67,14 @@
 ////
 //// ## Simulation seams
 ////
-//// `Config` carries three values only a simulation changes: the `timer`
+//// `Config` carries four values only a simulation changes: the `timer`
 //// source the sweeper's tick and the long poll's deadline are armed on
 //// (production: `timer.WallClock`), a mail `interceptor` that every call to
 //// the coordinator and the notifier goes through (production: `None`, a
-//// direct send), and `store_faults` for the coordinator's transactions
-//// (production: `None`). The database location is already `path`.
+//// direct send), `store_faults` for the coordinator's transactions
+//// (production: `None`), and `random`, the source a rendezvous nameplate is
+//// drawn from (production: `None`, the system CSPRNG), so a replayed seed
+//// draws the same nameplates. The database location is already `path`.
 
 import core/id
 import core/limits
@@ -133,6 +135,9 @@ pub type Config {
     /// A fault hook for the coordinator's transactions. Production passes
     /// `None`.
     store_faults: Option(store.Faults),
+    /// The randomness a rendezvous nameplate is drawn from. Production
+    /// passes `None`, which is the system CSPRNG.
+    random: Option(service.Random),
   )
 }
 
@@ -179,6 +184,7 @@ pub fn start(
     timer:,
     interceptor:,
     store_faults:,
+    random:,
   ) = config
 
   let started =
@@ -195,6 +201,7 @@ pub fn start(
           to: "notifier",
         ),
         store_faults:,
+        random:,
       ),
     ))
     |> static_supervisor.add(

@@ -185,9 +185,10 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
   sweep runs: every query that serves a request filters on
   `expires_at >= now`, so a slot is live at its expiry second and the
   sweep spares it then.
-- Nameplate randomness is injectable in `service.serve` but not through
-  `node.Config`: the coordinator always passes `primitives.random_bytes`.
-  A simulation that opened a rendezvous would draw from the system source.
+- Nameplate randomness is injectable in `service.serve` and through
+  `node.Config.random` (and `coordinator.Config.random`); production
+  passes `None`, which the coordinator turns into
+  `primitives.random_bytes`. Nothing else the mailbox serves draws.
 - `mailbox/schema` and `mailbox/sql` are generated and never edited by hand,
   and a migration file that has shipped never changes: a schema change is a
   new `sql/NNN_*.sql`. `test/mailbox/sql_drift_test.gleam` checks offline
@@ -249,6 +250,11 @@ default and checks each set seam reaches its boundary.
 - **Store faults** (`store_faults`, production `None`; `store.open_with`):
   `Down` fails a transaction before `BEGIN`, `AckLost` commits it and then
   fails.
+- **Randomness** (`random`, production `None` = `primitives.random_bytes`):
+  the source the coordinator hands `service.serve`, from which a
+  rendezvous nameplate is drawn, so a simulation's replayed seed opens each
+  slot under the same nameplate
+  (`seams_test.an_injected_random_source_draws_the_nameplate_test`).
 - **Database location**: already `path`, which takes a shared-cache in-memory
   URI.
 

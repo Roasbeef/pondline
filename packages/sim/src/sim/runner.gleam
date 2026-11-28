@@ -423,6 +423,7 @@ fn start_mailbox(
       timer: world.timer_source(the_world, "m"),
       interceptor: Some(world.mailbox_interceptor(the_world)),
       store_faults: Some(world.mailbox_store_hook(the_world)),
+      random: None,
     ))
     as "the mailbox tree starts"
 
