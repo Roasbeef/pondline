@@ -51,9 +51,12 @@
 //// code strictly, admits the rendezvous under the carrier policy, checks
 //// the count, claims, runs its half in the caller's process, and redeems
 //// the delivered ticket through `accept_ticket_with_budget`, unchanged. The
-//// only durable trace of a run is a failed confirmation, counted per
-//// rendezvous endpoint by the engine; the code, its words and the run's
-//// messages never reach the store or a log.
+//// only durable trace of a run is the guess it may have spent, reserved per
+//// rendezvous endpoint through the engine before it can be spent and taken
+//// back only on a verified success (`ledger`); the code, its words and the
+//// run's messages never reach the store or a log. The count read at the
+//// start of each call is an early refusal that saves minting a ticket or
+//// claiming a slot; the reservation is what holds the cap.
 ////
 //// ## Flow
 ////
@@ -61,8 +64,8 @@
 //// 2. Pairing: `invite` (and `await_file`), `accept`; by ticket,
 ////    `invite_ticket` (`offer_inbox`, `store_blob`) and `accept_ticket`
 ////    (`fetch_blob`), both through `ticket_call`; by spoken code,
-////    `invite_code` (`check_failures`, `open_slot`), `await_code` and
-////    `accept_code` (`claim_slot`), both through `rendezvous_call`.
+////    `invite_code` (`check_failures`, `open_slot`, `ledger`), `await_code`
+////    and `accept_code` (`claim_slot`), both through `rendezvous_call`.
 //// 3. Relationships: `contacts`, `approve`, `decline`, `close`,
 ////    `raise_budget`.
 //// 4. Messages: `send` and `send_with_key`, `receive`, `acknowledge`,
@@ -192,8 +195,11 @@ pub type CodeInvite {
   )
 }
 
-/// How a pairing by spoken code ended (ADR-016). Only `ConfirmationFailed`
-/// may be a spent guess at the words, and only it is counted.
+/// How a pairing by spoken code ended (ADR-016), as the operator is told it.
+/// The count is kept apart from this: each run reserves its guess before it
+/// can be spent and only `Paired` takes it back, so `ConfirmationFailed` is
+/// always counted and `Stalled` is counted when it came after the
+/// reservation.
 pub type PairingOutcome {
   /// The hand-off completed. For the inviter `m4` was stored for the joiner
   /// and `contact` is `None`, since the joiner's `Hello` arrives later; for
@@ -205,7 +211,8 @@ pub type PairingOutcome {
   NeverClaimed
 
   /// The peer stopped, or the slot ended or was interfered with, before any
-  /// confirmation verdict. Not counted.
+  /// confirmation verdict reached this side, or the run's reservation was
+  /// refused at the cap. Counted when the run had reserved its guess.
   Stalled
 
   /// The confirmation failed, or for the joiner its confirmation was sent
@@ -793,10 +800,10 @@ pub fn invite_code(
   )
 
   let lifetime = lifetime_ms(daemon, expires_at, limits.rendezvous_seconds)
-  let record = record_failure(daemon, counted)
+  let guesses = ledger(daemon, counted)
   let suite = daemon.suite
   let work = fn() {
-    pairing.run_inviter(suite, link, slot, waiting, lifetime, record)
+    pairing.run_inviter(suite, link, slot, waiting, lifetime, guesses)
   }
   let abandon = fn() { pairing.close(link, slot) }
 
@@ -888,11 +895,11 @@ pub fn accept_code(
   let slot = pairing.Slot(rendezvous: run, read:, append:)
   let lifetime =
     lifetime_ms(daemon, expires_at, limits.rendezvous_claimed_seconds)
-  let record = record_failure(daemon, counted)
+  let guesses = ledger(daemon, counted)
 
   // A delivered ticket continues on the ticket's own path, unchanged; any
   // other ending is the answer.
-  case pairing.run_joiner(daemon.suite, link, slot, parsed, lifetime, record) {
+  case pairing.run_joiner(daemon.suite, link, slot, parsed, lifetime, guesses) {
     Ok(ticket) ->
       accept_ticket_with_budget(daemon, ticket, description, budget)
       |> result.map(fn(contact) { Paired(contact: Some(contact)) })
@@ -902,9 +909,11 @@ pub fn accept_code(
 }
 
 /// Refuses a pairing code at an endpoint where `limits.max_rendezvous_failures`
-/// confirmations already failed inside the window (ADR-016). Each failure
-/// may be a spent guess, and the rendezvous gets two per run, so past the
-/// cap the operator is sent to a ticket and a fingerprint check.
+/// guesses already stand inside the window (ADR-016). Each may have been
+/// spent, and the rendezvous gets two per run, so past the cap the operator
+/// is sent to a ticket and a fingerprint check. This is the early refusal,
+/// read before anything is minted or claimed; runs started side by side all
+/// pass it, so the cap itself is held by each run's `ledger` reservation.
 fn check_failures(daemon: Daemon, counted: String) -> Result(Nil, ApiError) {
   use failures <- result.try(
     engine.rendezvous_failures(daemon.engine, counted)
@@ -921,16 +930,31 @@ fn check_failures(daemon: Daemon, counted: String) -> Result(Nil, ApiError) {
   Ok(Nil)
 }
 
-/// The function a run calls when it ends with a failed confirmation. A
-/// record the engine cannot make is lost: the run has ended either way, and
-/// a count that missed one only lets one more code through.
-fn record_failure(daemon: Daemon, counted: String) -> fn() -> Nil {
+/// The ledger a run spends its guess through: reserve and release at the
+/// engine, under `counted`, the endpoint's text (ADR-016, addendum of 2026-11-28).
+/// Every `Error` from the reservation is a refusal, `CapReached` and an
+/// engine that failed alike, because under a fault the row may or may not
+/// exist and spending the guess on that doubt could pass the cap. A release
+/// the engine cannot make leaves the row counted, the safe direction.
+fn ledger(
+  daemon: Daemon,
+  counted: String,
+) -> pairing.Ledger(store.Reservation) {
   let engine = daemon.engine
 
-  fn() {
-    let _ = engine.record_rendezvous_failure(engine, counted)
-    Nil
-  }
+  pairing.Ledger(
+    reserve: fn() {
+      // Only a row the store inserted lets the run spend its guess.
+      case engine.reserve_rendezvous_guess(engine, counted) {
+        Ok(store.Reserved(reservation:)) -> Ok(reservation)
+        Ok(store.CapReached) | Error(_) -> Error(Nil)
+      }
+    },
+    release: fn(reservation) {
+      let _ = engine.release_rendezvous_guess(engine, reservation)
+      Nil
+    },
+  )
 }
 
 /// A fresh slot for the inviter: an identifier and its two capabilities,

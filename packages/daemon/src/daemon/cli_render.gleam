@@ -74,7 +74,8 @@ pub type CodeOutcome {
   /// The code expired with nobody using it.
   CodeNeverClaimed
 
-  /// The exchange stopped before any confirmation verdict.
+  /// The exchange stopped before any confirmation verdict, or the run's
+  /// guess was refused at the cap.
   CodeStalled
 
   /// The code did not match, or the exchange was interrupted after the

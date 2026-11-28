@@ -240,7 +240,7 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    `relationship.send` with the real `Suite` and the injected clock, and
    receives a `Plan` of records. The ciphertext in the plan is final; no
    later step encrypts again.
-3. **Commit.** `store.commit` (`daemon/store.gleam:637`) writes the new
+3. **Commit.** `store.commit` (`daemon/store.gleam:660`) writes the new
    relationship state with a version check, the `Outbound` record as an
    `outbox` row with status `queued`, and the `sent_messages` row in one
    `BEGIN IMMEDIATE` transaction. `engine.commit_change`
@@ -405,7 +405,7 @@ rather than by a recovery routine.
   (spec §8.4).
 
 Both SQLite files use `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`
-and `checkpoint_fullfsync=ON` (`daemon/store.gleam:505`,
+and `checkpoint_fullfsync=ON` (`daemon/store.gleam:528`,
 `mailbox/store.gleam:340`), so a commit that returned is on disk. The table
 lists where a crash can land and what finds the work afterwards.
 

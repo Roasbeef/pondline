@@ -7,9 +7,10 @@
 //// clock or a count. This module is the shell around those steps. It moves
 //// each message through the rendezvous slot at the inviter's mailbox, bounds
 //// the whole run by the slot's own expiry, closes the slot on every path it
-//// controls, and reports how the run ended. It stores nothing: the one
-//// durable fact a run can leave behind, a failed confirmation, is handed to
-//// the caller's `record_failure` and written by the engine.
+//// controls, and reports how the run ended. It stores nothing itself: the
+//// one durable fact a run can leave behind, a guess that may have been
+//// spent, is reserved and released through the caller's `Ledger` and
+//// written by the engine.
 ////
 //// ## The four endings
 ////
@@ -27,13 +28,35 @@
 ////   stored and no `m4` arrived before the slot closed or expired. An
 ////   inviter whose check failed sends nothing and closes, so from the
 ////   joiner's side "`m3` sent, no `m4`" is how a wrong code usually looks.
-////   This is the one ending that may be a spent guess, and both drivers
-////   record it before they return.
 ////
 //// Where a lost wait lands is decided in two places, and they are the
-//// counting policy: `unclaimed` reads a slot gone before `m1` as never
+//// reporting policy: `unclaimed` reads a slot gone before `m1` as never
 //// claimed, and `unanswered` reads a slot gone after `m3` as a failed
-//// confirmation.
+//// confirmation. The ending is what the operator is told. It is not the
+//// count.
+////
+//// ## The count: reserve before the guess, refund only on success
+////
+//// A guess is spent the moment the peer can test a candidate code against
+//// something this side computed from the words: for the joiner when `m3`,
+//// which carries `confirm_J`, can reach the mailbox, and for the inviter
+//// when it judges `m3`, whose verdict the peer reads from whether `m4`
+//// appears. Counting after the fact lost guesses to every path between the
+//// spend and the record (ADR-016, addendum of 2026-11-28): a send refused or
+//// answered with nonsense, a wait answered `Interfered`, a crash or a
+//// registry restart between the close and the record, and the registry's
+//// deadline abandoning a run mid-close. So the run reserves first.
+////
+//// The joiner calls `Ledger.reserve` after computing `m3` and before the
+//// first send of it; the inviter calls it when `m3` arrives and before
+//// `inviter_release`. A refusal, from the cap or from an engine that did
+//// not answer, ends the run `Stalled` with the guess unspent: `m3` is never
+//// sent, `confirm_J` is never judged. A reservation is released only on a
+//// verified success, the inviter's matching `confirm_J` or the joiner's
+//// `m4` opening, and every other ending after it, a crash or a killed
+//// process included, leaves the row standing, which is the count. A run
+//// that stalls honestly after reserving is counted too; that is the
+//// accepted cost of a bound that holds whatever happens to the run.
 ////
 //// ## One step per index
 ////
@@ -80,17 +103,19 @@
 //// `abandon` function, in a run of its own so the registry never blocks on
 //// the network. A restart of the registry loses its runs; their slots are
 //// left to the mailbox's expiry, which is at most the opening lifetime.
+//// Neither loses a count, because a run reserves its guess before it
+//// judges `m3` and the registry never releases one.
 ////
 //// ## Flow
 ////
 //// `run_inviter` → `inviter_steps` → `await_message` → `send_message`
 //// → `linger` → `close`
 ////
-//// 1. `run_inviter` sets the deadline, runs `inviter_steps`, closes the
-////    slot, and through `settle_ending` records a failed confirmation.
+//// 1. `run_inviter` sets the deadline, runs `inviter_steps` and closes the
+////    slot.
 //// 2. `inviter_steps` waits for the first message, answers, waits for the
-////    confirmation, and releases the hand-off once; `linger` then waits for
-////    the joiner to close.
+////    confirmation, reserves the guess, judges it and releases the hand-off
+////    once; `linger` then waits for the joiner to close.
 //// 3. `run_joiner` and `joiner_steps` are the joiner's half, ending in the
 ////    ticket text.
 //// 4. `await_message` long-polls through `fetch_once`, and `send_message`
@@ -164,6 +189,22 @@ pub type Link {
   )
 }
 
+/// How a run spends its one guess against the durable cap (ADR-016, third
+/// addendum). `daemon/api` builds it over the engine's reserve and release
+/// jobs; a test builds it over a counter. The reservation is whatever the
+/// ledger hands back, opaque to the run, which only passes it to `release`.
+pub type Ledger(reservation) {
+  Ledger(
+    /// Reserves the guess before it can be spent. `Error(Nil)` is a
+    /// refusal, because the cap is reached or the engine gave no answer,
+    /// and the run must then not spend the guess.
+    reserve: fn() -> Result(reservation, Nil),
+    /// Takes a reservation back after a verified success. Best effort: a
+    /// release that fails leaves the guess counted, never uncounted.
+    release: fn(reservation) -> Nil,
+  )
+}
+
 /// One side's hold on a rendezvous slot: the slot's identifier and that
 /// side's own two capabilities. The capabilities are authority over the
 /// slot, so a `Slot` is never logged or rendered.
@@ -184,11 +225,13 @@ pub type Ending {
   /// joiner's.
   NeverClaimed
 
-  /// The run stopped before any confirmation verdict. Not a guess.
+  /// The run stopped before any confirmation verdict reached this side, or
+  /// its reservation was refused. Counted when it came after the run
+  /// reserved its guess, since the peer may hold `m3` or the verdict.
   Stalled
 
   /// The confirmation failed, or for the joiner `m3` was stored and no `m4`
-  /// came. May be a spent guess; recorded before the driver returns.
+  /// came. Always counted: the run reserved its guess before this.
   ConfirmationFailed
 }
 
@@ -274,15 +317,17 @@ type Progress {
 /// The inviter's run, from the open slot to the end: wait for `m1`, answer
 /// `m2`, wait for `m3`, check `confirm_J` and release `m4` once, then wait
 /// for the joiner to close the slot. It never outlives `lifetime_ms` on the
-/// link's clock, it closes the slot on every path, and it calls
-/// `record_failure` exactly when it ends `ConfirmationFailed`. The ticket
-/// inside `waiting` was minted and stored before this runs (ADR-016), so
-/// nothing here waits on the inviter's own mailbox queue.
+/// link's clock and it closes the slot on every path. It reserves its guess
+/// through `ledger` before it judges `m3`, and releases it only when
+/// `confirm_J` matched, so a run that dies at any point after the judgement
+/// has already been counted. The ticket inside `waiting` was minted and
+/// stored before this runs (ADR-016), so nothing here waits on the
+/// inviter's own mailbox queue.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// pairing.run_inviter(suite, link, slot, waiting, 600_000, record)
+/// pairing.run_inviter(suite, link, slot, waiting, 600_000, ledger)
 /// // -> Ok(Nil) once m4 is stored for the joiner
 /// ```
 pub fn run_inviter(
@@ -291,15 +336,16 @@ pub fn run_inviter(
   slot: Slot,
   waiting: rendezvous.InviterWaiting,
   lifetime_ms: Int,
-  record_failure: fn() -> Nil,
+  ledger: Ledger(reservation),
 ) -> Result(Nil, Ending) {
   let deadline = link.clock.now() + lifetime_ms
-  let ended = inviter_steps(suite, link, slot, waiting, deadline)
+  let ended = inviter_steps(suite, link, slot, waiting, deadline, ledger)
 
   // The slot goes on every path, a paired one included: the joiner closes
-  // it first on an honest run, and a second close is harmless.
+  // it first on an honest run, and a second close is harmless. Nothing is
+  // recorded here: the reservation inside the steps already is the count.
   close(link, slot)
-  settle_ending(ended, record_failure)
+  ended
 }
 
 /// The inviter's messages in order, each awaited once at its index. Every
@@ -311,6 +357,7 @@ fn inviter_steps(
   slot: Slot,
   waiting: rendezvous.InviterWaiting,
   deadline: Int,
+  ledger: Ledger(reservation),
 ) -> Result(Nil, Ending) {
   // Before `m1` nobody has spoken, so a slot that goes away is one nobody
   // claimed; only a mailbox's nonsense is a stall here.
@@ -331,12 +378,24 @@ fn inviter_steps(
     |> result.replace_error(Stalled),
   )
 
+  // The verdict on `m3` is the joiner's guess, readable by whoever wrote it
+  // from whether `m4` appears, so its row is written before the judgement.
+  // A refusal leaves `m3` unjudged and the guess unspent.
+  use reservation <- result.try(
+    ledger.reserve() |> result.replace_error(Stalled),
+  )
+
   // The gate of the run, taken once: `m4` exists only if `confirm_J`
-  // matched, and these bytes are the only `m4` this run ever has.
+  // matched, and these bytes are the only `m4` this run ever has. A
+  // mismatch, or an `m3` that fails before the comparison, keeps the row.
   use released <- result.try(
     rendezvous.inviter_release(suite, answered, m3)
     |> result.map_error(verdict_ending),
   )
+
+  // The joiner proved it holds the words, so nothing was spent; the row
+  // goes back before `m4` leaves.
+  ledger.release(reservation)
   use Nil <- result.try(
     send_message(link, slot, second_index, released.message, deadline)
     |> result.replace_error(Stalled),
@@ -383,15 +442,17 @@ fn linger(link: Link, slot: Slot, deadline: Int) -> Nil {
 
 /// The joiner's run on a claimed slot: send `m1`, wait for `m2`, send `m3`,
 /// wait for `m4`, and open it. Answers the inviter's ticket text, to redeem
-/// as `invite accept --ticket` does. It never outlives `lifetime_ms`, closes
-/// the slot on every path, and calls `record_failure` exactly when it ends
-/// `ConfirmationFailed`, which includes `m3` stored and no `m4` before the
-/// slot ended. It never ends `NeverClaimed`.
+/// as `invite accept --ticket` does. It never outlives `lifetime_ms` and
+/// closes the slot on every path. It reserves its guess through `ledger`
+/// before the first send of `m3`, which carries `confirm_J`, and releases
+/// it only when `m4` opens, so every other ending after the reservation,
+/// a refused send, interference, the slot's end or the process killed with
+/// its caller, is counted. It never ends `NeverClaimed`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// pairing.run_joiner(suite, link, slot, code, 120_000, record)
+/// pairing.run_joiner(suite, link, slot, code, 120_000, ledger)
 /// // -> Ok(ticket_text)
 /// ```
 pub fn run_joiner(
@@ -400,14 +461,14 @@ pub fn run_joiner(
   slot: Slot,
   code: PairingCode,
   lifetime_ms: Int,
-  record_failure: fn() -> Nil,
+  ledger: Ledger(reservation),
 ) -> Result(Secret, Ending) {
   let deadline = link.clock.now() + lifetime_ms
-  let ended = joiner_steps(suite, link, slot, code, deadline)
+  let ended = joiner_steps(suite, link, slot, code, deadline, ledger)
 
   // The joiner is the one that closes an honest run, once `m4` is read.
   close(link, slot)
-  settle_ending(ended, record_failure)
+  ended
 }
 
 /// The joiner's messages in order, each awaited once at its index.
@@ -417,6 +478,7 @@ fn joiner_steps(
   slot: Slot,
   code: PairingCode,
   deadline: Int,
+  ledger: Ledger(reservation),
 ) -> Result(Secret, Ending) {
   use #(sent, m1) <- result.try(
     rendezvous.join(suite, code, slot.rendezvous)
@@ -434,21 +496,34 @@ fn joiner_steps(
     rendezvous.joiner_confirm(suite, sent, m2)
     |> result.map_error(verdict_ending),
   )
+
+  // `m3` carries `confirm_J`, which tests a candidate code offline once the
+  // mailbox holds its bytes, and a send can deliver them whatever it is
+  // answered. So the row is written before the first attempt; a refusal
+  // sends nothing and spends nothing.
+  use reservation <- result.try(
+    ledger.reserve() |> result.replace_error(Stalled),
+  )
   use Nil <- result.try(
     send_message(link, slot, second_index, m3, deadline)
     |> result.replace_error(Stalled),
   )
 
   // `m3` is stored. An inviter whose check failed sends nothing and closes,
-  // so a slot that ends now, by a close or its expiry, is counted as the
-  // failed confirmation it most likely is.
+  // so a slot that ends now, by a close or its expiry, is reported as the
+  // failed confirmation it most likely is. The row stands either way.
   use m4 <- result.try(
     await_message(link, slot, second_index, deadline)
     |> result.map_error(unanswered),
   )
+  use ticket <- result.try(
+    rendezvous.joiner_receive(suite, confirmed, m4)
+    |> result.map_error(verdict_ending),
+  )
 
-  rendezvous.joiner_receive(suite, confirmed, m4)
-  |> result.map_error(verdict_ending)
+  // `m4` opened, so the inviter held the words and no guess was spent.
+  ledger.release(reservation)
+  Ok(ticket)
 }
 
 /// How a lost wait for `m4` ends the joiner's run.
@@ -456,24 +531,6 @@ fn unanswered(lost: Lost) -> Ending {
   case lost {
     Gone | TimedOut -> ConfirmationFailed
     Interfered -> Stalled
-  }
-}
-
-/// Records a failed confirmation and passes the result on. Both drivers end
-/// here, so the count follows the one ending that may be a spent guess and
-/// nothing else.
-fn settle_ending(
-  ended: Result(a, Ending),
-  record_failure: fn() -> Nil,
-) -> Result(a, Ending) {
-  // Only `ConfirmationFailed` is counted (ADR-016).
-  case ended {
-    Error(ConfirmationFailed) -> {
-      record_failure()
-      ended
-    }
-
-    Error(NeverClaimed) | Error(Stalled) | Ok(_) -> ended
   }
 }
 
@@ -897,7 +954,8 @@ fn settle(
       finish(state, key, Error(error))
 
     // The worker died or was cut off at the deadline, so its own close
-    // never ran.
+    // never ran. A guess it reserved stays counted: only the run's own
+    // verified success releases one, and the registry never does.
     weft.PulledOutcome(weft.Crashed(..))
     | weft.PulledOutcome(weft.Abandoned(..))
     | weft.PulledOutcome(weft.NeverStarted(..))

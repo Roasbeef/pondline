@@ -9,6 +9,7 @@
 import core/capability
 import core/crypto/suite.{type Suite, Suite}
 import core/id.{type Id, type Rendezvous}
+import core/limits
 import core/mailbox/protocol.{type Request, type Response, RendezvousMessage}
 import core/nameplate
 import core/pairing_code.{type PairingCode}
@@ -128,10 +129,93 @@ fn waiting(code: PairingCode) -> rendezvous.InviterWaiting {
   waiting
 }
 
-/// A recorder for `record_failure`, and how many times it was called.
-fn recorder() -> #(Subject(Nil), fn() -> Nil) {
-  let failures = process.new_subject()
-  #(failures, fn() { process.send(failures, Nil) })
+/// A ledger of reserved guesses standing in for the engine's: it hands
+/// out a reservation while fewer than `cap` stand and refuses after, and
+/// remembers how often it was asked, so a test can say both what the run
+/// spent and what it tried to spend.
+type Book =
+  Subject(BookMessage)
+
+type BookMessage {
+  Reserve(reply: Subject(Result(Int, Nil)))
+  Release(reservation: Int)
+  Standing(reply: Subject(Int))
+  Asked(reply: Subject(Int))
+}
+
+type BookState {
+  BookState(cap: Int, next: Int, standing: List(Int), asked: Int)
+}
+
+fn start_book(cap: Int) -> Book {
+  let assert Ok(started) =
+    actor.new(BookState(cap:, next: 0, standing: [], asked: 0))
+    |> actor.on_message(book_handle)
+    |> actor.start
+
+  started.data
+}
+
+fn book_handle(
+  state: BookState,
+  message: BookMessage,
+) -> actor.Next(BookState, BookMessage) {
+  case message {
+    Reserve(reply:) -> {
+      let asked = BookState(..state, asked: state.asked + 1)
+
+      // Under the cap a row is written; at it the guess is refused.
+      case list.length(state.standing) < state.cap {
+        True -> {
+          process.send(reply, Ok(state.next))
+          actor.continue(
+            BookState(..asked, next: state.next + 1, standing: [
+              state.next,
+              ..state.standing
+            ]),
+          )
+        }
+
+        False -> {
+          process.send(reply, Error(Nil))
+          actor.continue(asked)
+        }
+      }
+    }
+
+    Release(reservation:) -> {
+      let standing = list.filter(state.standing, fn(row) { row != reservation })
+      actor.continue(BookState(..state, standing:))
+    }
+
+    Standing(reply:) -> {
+      process.send(reply, list.length(state.standing))
+      actor.continue(state)
+    }
+
+    Asked(reply:) -> {
+      process.send(reply, state.asked)
+      actor.continue(state)
+    }
+  }
+}
+
+/// The ledger a driver spends its guess through, over `book`.
+fn ledger(book: Book) -> pairing.Ledger(Int) {
+  pairing.Ledger(
+    reserve: fn() { actor.call(book, 1000, Reserve) },
+    release: fn(reservation) { actor.send(book, Release(reservation)) },
+  )
+}
+
+/// How many reserved guesses stand: the count the cap reads.
+fn standing(book: Book) -> Int {
+  actor.call(book, 1000, Standing)
+}
+
+/// How many times a run asked to reserve.
+fn asked(book: Book) -> Int {
+  actor.call(book, 1000, Asked)
 }
 
 fn count(subject: Subject(a)) -> Int {
@@ -211,7 +295,7 @@ pub fn an_inviter_steps_once_on_the_first_message_at_an_index_test() {
         _ -> Ok(protocol.RendezvousMessages([]))
       }
     })
-  let #(failures, record) = recorder()
+  let book = start_book(limits.max_rendezvous_failures)
 
   let ended =
     pairing.run_inviter(
@@ -220,13 +304,13 @@ pub fn an_inviter_steps_once_on_the_first_message_at_an_index_test() {
       slot(1, 2),
       waiting(code),
       lifetime_ms,
-      record,
+      ledger(book),
     )
 
   assert ended == Error(pairing.Stalled)
   assert sent_at(calls(fake), 0) == []
   assert closed(calls(fake))
-  assert count(failures) == 0
+  assert standing(book) == 0
 }
 
 /// The joiner's half of the same rule: two answers at index 0, the first
@@ -260,16 +344,23 @@ pub fn a_joiner_steps_once_on_the_first_message_at_an_index_test() {
         _ -> Ok(protocol.RendezvousMessages([]))
       }
     })
-  let #(failures, record) = recorder()
+  let book = start_book(limits.max_rendezvous_failures)
 
   let ended =
-    pairing.run_joiner(suite, link(fake), slot(3, 4), code, lifetime_ms, record)
+    pairing.run_joiner(
+      suite,
+      link(fake),
+      slot(3, 4),
+      code,
+      lifetime_ms,
+      ledger(book),
+    )
 
   assert ended == Error(pairing.Stalled)
   assert list.length(sent_at(calls(fake), 0)) == 1
   assert sent_at(calls(fake), 1) == []
   assert closed(calls(fake))
-  assert count(failures) == 0
+  assert standing(book) == 0
 }
 
 // ---------------------------------------------------------- m4 is sealed once
@@ -328,7 +419,7 @@ pub fn a_retried_hand_off_carries_the_bytes_sealed_once_test() {
       }
     })
   let seals = process.new_subject()
-  let #(failures, record) = recorder()
+  let book = start_book(limits.max_rendezvous_failures)
 
   let ended =
     pairing.run_inviter(
@@ -337,7 +428,7 @@ pub fn a_retried_hand_off_carries_the_bytes_sealed_once_test() {
       slot(1, 2),
       waiting(code),
       lifetime_ms,
-      record,
+      ledger(book),
     )
 
   assert ended == Ok(Nil)
@@ -345,7 +436,8 @@ pub fn a_retried_hand_off_carries_the_bytes_sealed_once_test() {
   let assert [first, second] = sent_at(calls(fake), 1)
   assert first == second
   assert count(seals) == 1
-  assert count(failures) == 0
+  assert standing(book) == 0
+  assert asked(book) == 1
 
   let assert Ok(confirmed) = process.receive(confirmations, 1000)
   let assert Ok(ticket) = rendezvous.joiner_receive(suite, confirmed, first)
@@ -370,7 +462,7 @@ pub fn a_run_never_outlives_its_slot_test() {
         _ -> Ok(protocol.RendezvousMessages([]))
       }
     })
-  let #(failures, record) = recorder()
+  let book = start_book(limits.max_rendezvous_failures)
 
   let ended =
     pairing.run_inviter(
@@ -379,12 +471,12 @@ pub fn a_run_never_outlives_its_slot_test() {
       slot(1, 2),
       waiting(code()),
       short_ms,
-      record,
+      ledger(book),
     )
 
   assert ended == Error(pairing.NeverClaimed)
   assert closed(calls(fake))
-  assert count(failures) == 0
+  assert standing(book) == 0
 
   // The close may rest once more past the deadline; the waits did not.
   assert now(fake) >= short_ms
@@ -406,7 +498,7 @@ pub fn a_run_never_outlives_its_slot_test() {
 pub fn a_slot_gone_before_the_first_message_was_never_claimed_test() {
   let fake =
     start_fake(fn(_, _) { Ok(protocol.Refused(protocol.Unauthorized)) })
-  let #(failures, record) = recorder()
+  let book = start_book(limits.max_rendezvous_failures)
 
   let ended =
     pairing.run_inviter(
@@ -415,11 +507,11 @@ pub fn a_slot_gone_before_the_first_message_was_never_claimed_test() {
       slot(1, 2),
       waiting(code()),
       lifetime_ms,
-      record,
+      ledger(book),
     )
 
   assert ended == Error(pairing.NeverClaimed)
-  assert count(failures) == 0
+  assert standing(book) == 0
 }
 
 /// A joiner whose confirmation was stored and answered by nothing, the
@@ -453,7 +545,7 @@ pub fn a_joiner_whose_confirmation_goes_unanswered_counts_it_test() {
             _ -> Ok(protocol.RendezvousClosed)
           }
         })
-      let #(failures, record) = recorder()
+      let book = start_book(limits.max_rendezvous_failures)
 
       let ended =
         pairing.run_joiner(
@@ -462,12 +554,12 @@ pub fn a_joiner_whose_confirmation_goes_unanswered_counts_it_test() {
           slot(3, 4),
           code,
           lifetime_ms,
-          record,
+          ledger(book),
         )
 
       assert ended == Error(pairing.ConfirmationFailed)
       assert list.length(sent_at(calls(fake), 1)) == 1
-      assert count(failures) == 1
+      assert standing(book) == 1
     },
   )
 }
@@ -501,7 +593,7 @@ pub fn an_inviter_whose_check_fails_counts_it_and_sends_nothing_test() {
         _ -> Ok(protocol.RendezvousClosed)
       }
     })
-  let #(failures, record) = recorder()
+  let book = start_book(limits.max_rendezvous_failures)
 
   let ended =
     pairing.run_inviter(
@@ -510,13 +602,306 @@ pub fn an_inviter_whose_check_fails_counts_it_and_sends_nothing_test() {
       slot(1, 2),
       waiting(code),
       lifetime_ms,
-      record,
+      ledger(book),
     )
 
   assert ended == Error(pairing.ConfirmationFailed)
   assert sent_at(calls(fake), 1) == []
   assert closed(calls(fake))
-  assert count(failures) == 1
+  assert standing(book) == 1
+}
+
+// ------------------------------------------------------------- the count
+
+/// A joiner's half against a scripted mailbox: `m1` is stored, the
+/// honest inviter's `m2` for whatever `m1` arrived is served, the send of
+/// `m3` is answered with `m3_answer`, and the wait for `m4` with
+/// `after_m3`.
+fn joiner_fake(
+  code: PairingCode,
+  m3_answer: Result(Response, Nil),
+  after_m3: Result(Response, Nil),
+) -> Fake {
+  let suite = primitive_suite.suite()
+  let inviter = waiting(code)
+
+  start_fake(fn(request, earlier) {
+    case request {
+      protocol.RendezvousSend(index: 1, ..) -> m3_answer
+      protocol.RendezvousSend(..) -> Ok(protocol.RendezvousSent)
+
+      protocol.RendezvousFetch(after: -1, ..) -> {
+        let assert [m1, ..] = sent_at(earlier, 0)
+        let assert Ok(#(_, m2)) = rendezvous.inviter_answer(suite, inviter, m1)
+        Ok(protocol.RendezvousMessages([RendezvousMessage(0, m2)]))
+      }
+
+      protocol.RendezvousFetch(after: 0, ..) -> after_m3
+      _ -> Ok(protocol.RendezvousClosed)
+    }
+  })
+}
+
+/// An inviter's half against a scripted mailbox whose joiner holds
+/// `joiner_code`: its `m1`, then its `m3` made from the inviter's own `m2`.
+/// Every later fetch finds nothing.
+fn inviter_fake(joiner_code: PairingCode) -> Fake {
+  let suite = primitive_suite.suite()
+  let #(sent, m1) = honest_join(joiner_code)
+
+  start_fake(fn(request, earlier) {
+    case request {
+      protocol.RendezvousFetch(after: -1, ..) ->
+        Ok(protocol.RendezvousMessages([RendezvousMessage(0, m1)]))
+
+      protocol.RendezvousFetch(after: 0, ..) -> {
+        let assert [m2] = sent_at(earlier, 0)
+        let assert Ok(#(_, m3)) = rendezvous.joiner_confirm(suite, sent, m2)
+        Ok(protocol.RendezvousMessages([RendezvousMessage(1, m3)]))
+      }
+
+      protocol.RendezvousSend(..) -> Ok(protocol.RendezvousSent)
+      protocol.CloseRendezvous(..) -> Ok(protocol.RendezvousClosed)
+      _ -> Ok(protocol.RendezvousMessages([]))
+    }
+  })
+}
+
+/// A code with the same nameplate and fresh words: a wrong guess.
+fn other_code() -> PairingCode {
+  let assert Ok(plate) = nameplate.from_int(482_719)
+  pairing_code.generate(primitive_suite.suite(), plate)
+}
+
+/// The link to `fake`, except that a close tells `reached` and then never
+/// answers: the window between a verdict and the end of the run, held open
+/// so a test can kill the run inside it.
+fn hanging_close_link(fake: Fake, reached: Subject(Nil)) -> pairing.Link {
+  let base = link(fake)
+
+  pairing.Link(..base, call: fn(request, budget) {
+    // Only the close hangs; every other call reaches the fake.
+    case request {
+      protocol.CloseRendezvous(..) -> {
+        process.send(reached, Nil)
+        process.sleep_forever()
+        Error(Nil)
+      }
+
+      _ -> base.call(request, budget)
+    }
+  })
+}
+
+/// A suite that tells `compared` about every constant-time comparison,
+/// which on the inviter's side happen only inside `inviter_release`.
+fn comparing_suite(compared: Subject(Nil)) -> Suite {
+  let real = primitive_suite.suite()
+
+  Suite(..real, constant_time_equal: fn(left, right) {
+    process.send(compared, Nil)
+    real.constant_time_equal(left, right)
+  })
+}
+
+/// A joiner whose `m3` send is refused may still have delivered it: the
+/// mailbox decides what it answers and what it keeps, and `m3` carries
+/// `confirm_J`. Whatever the refusal, the run reported `Stalled` and its
+/// guess stands counted, because it was reserved before the first send.
+pub fn a_joiner_whose_confirmation_send_is_refused_counts_it_test() {
+  let code = code()
+
+  list.each(
+    [
+      protocol.Refused(protocol.Unauthorized),
+      protocol.Refused(protocol.Conflict),
+      protocol.Refused(protocol.Malformed),
+    ],
+    fn(refusal) {
+      let fake = joiner_fake(code, Ok(refusal), Ok(protocol.RendezvousClosed))
+      let book = start_book(limits.max_rendezvous_failures)
+
+      let ended =
+        pairing.run_joiner(
+          primitive_suite.suite(),
+          link(fake),
+          slot(3, 4),
+          code,
+          lifetime_ms,
+          ledger(book),
+        )
+
+      assert ended == Error(pairing.Stalled)
+      assert list.length(sent_at(calls(fake), 1)) == 1
+      assert closed(calls(fake))
+      assert standing(book) == 1
+    },
+  )
+}
+
+/// A joiner whose `m3` was stored and whose wait for `m4` is answered with
+/// what no honest mailbox says, a conflict or a message at the wrong index,
+/// reports `Stalled`, and its guess stands counted: the mailbox holds `m3`.
+pub fn a_joiner_whose_hand_off_wait_is_interfered_with_counts_it_test() {
+  let code = code()
+
+  list.each(
+    [
+      Ok(protocol.Refused(protocol.Conflict)),
+      Ok(protocol.RendezvousMessages([RendezvousMessage(2, <<1, 2, 3>>)])),
+    ],
+    fn(after_m3) {
+      let fake = joiner_fake(code, Ok(protocol.RendezvousSent), after_m3)
+      let book = start_book(limits.max_rendezvous_failures)
+
+      let ended =
+        pairing.run_joiner(
+          primitive_suite.suite(),
+          link(fake),
+          slot(3, 4),
+          code,
+          lifetime_ms,
+          ledger(book),
+        )
+
+      assert ended == Error(pairing.Stalled)
+      assert standing(book) == 1
+    },
+  )
+}
+
+/// A joiner whose reservation is refused never sends `m3`, so it spends
+/// no guess: the run ends `Stalled`, closes the slot, and nothing stands.
+pub fn a_joiner_refused_its_reservation_sends_no_confirmation_test() {
+  let code = code()
+  let fake =
+    joiner_fake(
+      code,
+      Ok(protocol.RendezvousSent),
+      Ok(protocol.RendezvousClosed),
+    )
+  let book = start_book(0)
+
+  let ended =
+    pairing.run_joiner(
+      primitive_suite.suite(),
+      link(fake),
+      slot(3, 4),
+      code,
+      lifetime_ms,
+      ledger(book),
+    )
+
+  assert ended == Error(pairing.Stalled)
+  assert list.length(sent_at(calls(fake), 0)) == 1
+  assert sent_at(calls(fake), 1) == []
+  assert closed(calls(fake))
+  assert asked(book) == 1
+  assert standing(book) == 0
+}
+
+/// An inviter whose reservation is refused never judges `m3`, even an
+/// honest one that would have paired: no constant-time comparison is made,
+/// no `m4` is sealed or sent, the slot is closed and nothing stands.
+pub fn an_inviter_refused_its_reservation_never_judges_the_confirmation_test() {
+  let code = code()
+  let fake = inviter_fake(code)
+  let compared = process.new_subject()
+  let book = start_book(0)
+
+  let ended =
+    pairing.run_inviter(
+      comparing_suite(compared),
+      link(fake),
+      slot(1, 2),
+      waiting(code),
+      lifetime_ms,
+      ledger(book),
+    )
+
+  assert ended == Error(pairing.Stalled)
+  assert count(compared) == 0
+  assert sent_at(calls(fake), 1) == []
+  assert closed(calls(fake))
+  assert asked(book) == 1
+  assert standing(book) == 0
+}
+
+/// An inviter killed after it judged a wrong `m3`, while its close is
+/// still in flight, has already counted the guess: the row was reserved
+/// before the judgement and nothing after it can take the row back.
+pub fn an_inviter_killed_after_a_wrong_confirmation_has_counted_it_test() {
+  let fake = inviter_fake(other_code())
+  let reached = process.new_subject()
+  let book = start_book(limits.max_rendezvous_failures)
+  let code = code()
+
+  let run =
+    process.spawn_unlinked(fn() {
+      pairing.run_inviter(
+        primitive_suite.suite(),
+        hanging_close_link(fake, reached),
+        slot(1, 2),
+        waiting(code),
+        lifetime_ms,
+        ledger(book),
+      )
+    })
+
+  let assert Ok(Nil) = process.receive(reached, 10_000)
+  process.kill(run)
+
+  assert !process.is_alive(run)
+  assert sent_at(calls(fake), 1) == []
+  assert standing(book) == 1
+}
+
+/// With the cap at `N`, `N + 1` joiners running side by side against one
+/// ledger reserve `N` guesses between them, and the one refused sends no
+/// `m3`: the bound holds across concurrent runs, not only per run.
+pub fn concurrent_joiners_spend_at_most_the_cap_test() {
+  let code = code()
+  let cap = limits.max_rendezvous_failures
+  let book = start_book(cap)
+  let ended = process.new_subject()
+
+  let fakes =
+    list.map(list.repeat(Nil, cap + 1), fn(_) {
+      let fake =
+        joiner_fake(
+          code,
+          Ok(protocol.RendezvousSent),
+          Ok(protocol.Refused(protocol.Unauthorized)),
+        )
+
+      process.spawn(fn() {
+        process.send(
+          ended,
+          pairing.run_joiner(
+            primitive_suite.suite(),
+            link(fake),
+            slot(3, 4),
+            code,
+            lifetime_ms,
+            ledger(book),
+          ),
+        )
+      })
+
+      fake
+    })
+
+  let endings =
+    list.map(fakes, fn(_) {
+      let assert Ok(ending) = process.receive(ended, 30_000)
+      ending
+    })
+
+  let confirmed = list.count(fakes, fn(fake) { sent_at(calls(fake), 1) != [] })
+  assert confirmed == cap
+  assert list.count(endings, fn(ending) { ending == Error(pairing.Stalled) })
+    == 1
+  assert standing(book) == cap
 }
 
 // --------------------------------------------------------------- registry
@@ -573,4 +958,100 @@ pub fn the_registry_reports_how_a_run_ended_test() {
   assert pairing.await(registry, rid(), 1000)
     == Ok(pairing.Ended(Error(pairing.ConfirmationFailed)))
   assert pairing.await(registry, other, 1000) == Ok(pairing.Unknown)
+}
+
+/// A registry started in a process of its own, so killing it does not
+/// take the test with it.
+fn unlinked_registry(
+  name: process.Name(pairing.Message),
+) -> mail.Handle(pairing.Message) {
+  let ready = process.new_subject()
+
+  process.spawn_unlinked(fn() {
+    let assert Ok(_) =
+      pairing.start(name, timer.WallClock, poll.monotonic().now)
+    process.send(ready, Nil)
+    process.sleep_forever()
+  })
+
+  let assert Ok(Nil) = process.receive(ready, 5000)
+  mail.direct(name)
+}
+
+/// A registry restart, which takes its linked runs with it, landing after
+/// an inviter judged a wrong `m3` and before its close returned, loses the
+/// run and not the count.
+pub fn a_registry_restart_after_a_wrong_confirmation_keeps_the_count_test() {
+  let name = process.new_name("pairing_test_restart")
+  let registry = unlinked_registry(name)
+  let fake = inviter_fake(other_code())
+  let reached = process.new_subject()
+  let book = start_book(limits.max_rendezvous_failures)
+  let code = code()
+  let suite = primitive_suite.suite()
+  let link = hanging_close_link(fake, reached)
+
+  let assert Ok(Nil) =
+    pairing.begin(
+      registry,
+      rid(),
+      fn() {
+        pairing.run_inviter(
+          suite,
+          link,
+          slot(1, 2),
+          waiting(code),
+          lifetime_ms,
+          ledger(book),
+        )
+      },
+      60_000,
+      fn() { Nil },
+    )
+
+  let assert Ok(Nil) = process.receive(reached, 10_000)
+  let assert Ok(pid) = process.named(name)
+  process.kill(pid)
+
+  assert !process.is_alive(pid)
+  assert sent_at(calls(fake), 1) == []
+  assert standing(book) == 1
+}
+
+/// The registry's deadline abandoning an inviter after it judged a wrong
+/// `m3`, mid-close, is reported `Stalled` and still counted: the deadline
+/// cuts the run off, and the reservation made before the judgement stands.
+pub fn an_abandoned_inviter_after_a_wrong_confirmation_keeps_the_count_test() {
+  let registry = registry()
+  let fake = inviter_fake(other_code())
+  let reached = process.new_subject()
+  let abandoned = process.new_subject()
+  let book = start_book(limits.max_rendezvous_failures)
+  let code = code()
+  let suite = primitive_suite.suite()
+  let link = hanging_close_link(fake, reached)
+
+  let assert Ok(Nil) =
+    pairing.begin(
+      registry,
+      rid(),
+      fn() {
+        pairing.run_inviter(
+          suite,
+          link,
+          slot(1, 2),
+          waiting(code),
+          lifetime_ms,
+          ledger(book),
+        )
+      },
+      3000,
+      fn() { process.send(abandoned, Nil) },
+    )
+
+  let assert Ok(Nil) = process.receive(reached, 10_000)
+  assert pairing.await(registry, rid(), 10_000)
+    == Ok(pairing.Ended(Error(pairing.Stalled)))
+  assert process.receive(abandoned, 5000) == Ok(Nil)
+  assert standing(book) == 1
 }

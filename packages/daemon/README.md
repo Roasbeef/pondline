@@ -60,7 +60,7 @@ flowchart TB
     mc --> mbx
     sched -- "set_mailbox" --> status
     srv -- "invite_code, await_code" --> pairing
-    pairing -- "record_rendezvous_failure" --> engine
+    pairing -- "reserve/release_rendezvous_guess" --> engine
     pairing --> mc
     carrier -- "set_tor" --> status
 ```
@@ -379,10 +379,12 @@ sequenceDiagram
     JA->>M: ClaimRendezvous(nameplate, read, append)
     JA->>M: m1 at index 0
     IR->>M: fetch m1, then m2 at index 0
+    JA->>JE: reserve_rendezvous_guess (refused: send nothing, Stalled)
     JA->>M: fetch m2, then m3 at index 1
-    IR->>IR: inviter_release once: check confirm_J, seal m4
+    IR->>IR: reserve_rendezvous_guess (refused: judge nothing, Stalled)
+    IR->>IR: inviter_release once: check confirm_J; on a match release, seal m4
     IR->>M: m4 at index 1, then linger until the joiner closes
-    JA->>M: fetch m4, close
+    JA->>M: fetch m4, release the reservation once it opens, close
     JA->>JE: accept_ticket_with_budget (as pairing by ticket)
     R-->>IA: Ended(Ok), await_code answers Paired
 ```
@@ -391,26 +393,28 @@ sequenceDiagram
 2. **Await.** `api.await_code` asks the registry and holds the caller's connection for up to `code_wait_ms` (700 s). The run belongs to the registry, not to the connection, so a client that goes away strands nothing; the answer is the run's outcome, `NotFound` for a run this daemon does not know (never started, lost to a restart, or pruned after `pairing.keep_ms`, 600 s), or `Unavailable`.
 3. **Join.** `api.accept_code` decodes the code strictly (an error names a word's position, never a word), takes the rendezvous endpoint from `--rendezvous HOST:PORT` or else the daemon's own mailbox, admits it under the carrier policy, waits for Tor as a ticket does, checks the failure count at that endpoint, and claims the slot. A refused claim is a plain `Refused` and counts nothing. `pairing.run_joiner` then runs in the caller's own process, with no process of its own, and the delivered ticket text goes to `accept_ticket_with_budget`.
 4. **The runs.** Each side numbers its own messages 0 and 1 and acts only on the first message at each index; any step error ends the run. Every wait is `weft/poll` on the link's clock against the run's deadline, and each long poll asks the mailbox to hold it no longer than what remains. The inviter calls `rendezvous.inviter_release` exactly once and resends those bytes on a retry, then lingers until the joiner closes or the slot ends, so its own close cannot delete `m4` unread. Both sides close the slot on every path, best effort for `close_ms` (30 s).
-5. **Abandonment.** The registry starts each run as a relayed one-task `weft` run with a `deadline`. A run that crashes, hangs past its deadline or never reports ends `Stalled`, uncounted, and its slot is closed by a separate one-task cleanup run, so the registry never waits on the network. The relay is linked to the registry, so a registry restart takes its runs with it and leaves their slots to the mailbox's expiry.
+5. **Abandonment.** The registry starts each run as a relayed one-task `weft` run with a `deadline`. A run that crashes, hangs past its deadline or never reports ends `Stalled`, keeping any guess it reserved, and its slot is closed by a separate one-task cleanup run, so the registry never waits on the network. The relay is linked to the registry, so a registry restart takes its runs with it and leaves their slots to the mailbox's expiry.
 
 ### Outcomes and the guess cap
 
-A run ends `Paired` or with one of three endings, and the cap ADR-016's security rests on counts only one of them. The code holds 33 bits; what stops an attacker who controls the mailbox, or who claims first, from trying codes is that each try costs a counted failure on an honest side, and a daemon refuses codes at an endpoint once `limits.max_rendezvous_failures` (3) are counted there inside `limits.rendezvous_failure_window_seconds` (86,400).
+The code holds 33 bits; what stops an attacker who controls the mailbox, or who claims first, from trying codes is that each try costs a counted guess on an honest side, and a daemon refuses codes at an endpoint once `limits.max_rendezvous_failures` (3) are counted there inside `limits.rendezvous_failure_window_seconds` (86,400). Since the addendum of 2026-11-28 to ADR-016 the count no longer follows the reported outcome: a run reserves its guess before it can be spent and only a verified success gives it back.
+
+A guess is spent when the peer can test a candidate code against something this side computed from the words. For the joiner that is `m3`, which carries `confirm_J`: once the mailbox holds its bytes it can test codes offline, however it answers the send. For the inviter it is the verdict on `m3`, which the peer reads from whether `m4` appears. So the joiner reserves after it computes `m3` and before the first send of it, and the inviter reserves when `m3` arrives and before `inviter_release`. A refused reservation, at the cap or because the engine gave no answer, means nothing is sent or judged and the run ends `Stalled`. The joiner releases only when `m4` opens, the inviter only when `confirm_J` matched (before it sends `m4`). Every other ending after the reservation keeps the row: a refused or interfered send or wait, the slot's end, a crash, a registry restart, the registry's deadline, or the local API connection that ran a joiner going away.
 
 | Outcome | Meaning | Counted |
 | --- | --- | --- |
-| `Paired` | For the joiner, it opened `m4` and redeemed the ticket. For the inviter, `m4` was stored for the joiner; whether the joiner opened it is not observable, which is why the inviter's answer carries no contact. | No |
+| `Paired` | For the joiner, it opened `m4` and redeemed the ticket. For the inviter, `m4` was stored for the joiner; whether the joiner opened it is not observable, which is why the inviter's answer carries no contact. | No: the reservation is released |
 | `NeverClaimed` | The inviter's slot was gone or timed out before `m1`. | No |
-| `Stalled` | Stopped or interfered with before a verdict: a malformed message, a low-order share, a crash, an abandonment, a joiner that stops after `m1`. | No |
-| `ConfirmationFailed` | The inviter's check of `confirm_J` failed (it sends no `m4`), or the joiner's `m3` was stored and answered by nothing until the slot ended or closed. | Yes, on the side that saw it |
+| `Stalled` | Stopped or interfered with before a verdict reached this side: a malformed message, a low-order share, a crash, an abandonment, a joiner that stops after `m1`, a refused or interfered `m3` send or `m4` wait, or a refused reservation. | Yes when it came after the run reserved its guess |
+| `ConfirmationFailed` | The inviter's check of `confirm_J` failed (it sends no `m4`), or the joiner's `m3` was stored and answered by nothing until the slot ended or closed. | Yes, always |
 
-The joiner's second row is deliberate. An inviter whose check fails sends nothing, which looks to the joiner like a stall, but a mailbox playing inviter has spent its guess against the joiner by then, so the joiner counts it. One misheard word therefore counts once on each side. A stranger who claims first spends the code: the real joiner's claim is refused at no cost, and the inviter counts the stranger's guess.
+One misheard word counts once on each side. A stranger who claims first spends the code: the real joiner's claim is refused at no cost, and the inviter counts the stranger's guess. An honest run that stalls after reserving is counted too; that is the accepted cost of a bound that holds whatever happens to the run.
 
-The count is the `rendezvous_failures` table (`sql/006_rendezvous_failures.sql`): one row per counted failure, holding `seq`, the rendezvous endpoint's text as `endpoint.to_string` spells it, and the time `at`, with an index on `(endpoint, at)`. It never holds a code, a word or a message. The engine reaches it through two jobs, `RendezvousFailures` (count the rows inside the window at the engine's clock) and `RecordRendezvousFailure` (insert one and delete every row past the window), and a run reaches the engine only through the `record_failure` function `api` gives it. A refused invite stores no blob.
+The count is the `rendezvous_failures` table (`sql/006_rendezvous_failures.sql`): one row per reserved guess, holding `seq`, the rendezvous endpoint's text as `endpoint.to_string` spells it, and the time `at`, with an index on `(endpoint, at)`. It never holds a code, a word or a message. The engine reaches it through three jobs: `RendezvousFailures` (count the rows inside the window at the engine's clock), `ReserveRendezvousGuess` (in one `BEGIN IMMEDIATE` transaction, prune the rows past the window, count the endpoint's, and insert one only below the cap) and `ReleaseRendezvousGuess` (delete exactly the reserved row). A run reaches the engine only through the `pairing.Ledger` `api` gives it. The count read when `invite_code` or `accept_code` starts is an early refusal that saves a blob or a claim; runs started together all pass it, and the reservation is what keeps them under the cap. A refused invite stores no blob.
 
 ### What is durable
 
-Only the failure count. The offer and the sealed ticket blob that `invite_ticket` creates are as durable as any ticket's. The run, the code, the slot's identifier and capabilities, and every PAKE state live in process memory only, so a daemon stopped mid-run loses the run (`await_code` answers `NotFound` after a restart), its database holds no rendezvous row and no spelling of the code, and the slot ends at the mailbox's expiry. The code is a `Secret` from the moment it is built and reaches no log, no rendering and no error; only the operator scope can invite, await or accept a code.
+Only the guess count. The offer and the sealed ticket blob that `invite_ticket` creates are as durable as any ticket's. The run, the code, the slot's identifier and capabilities, and every PAKE state live in process memory only, so a daemon stopped mid-run loses the run (`await_code` answers `NotFound` after a restart), its database holds no rendezvous row and no spelling of the code, and the slot ends at the mailbox's expiry. The code is a `Secret` from the moment it is built and reaches no log, no rendering and no error; only the operator scope can invite, await or accept a code.
 
 ### Local API and CLI
 
@@ -642,7 +646,7 @@ The simulation seams (`Config.timer`, `poll_clock`, `dialer`, `database`, `store
 - `invite` waits at most `invite_wait_ms` (120,000 ms) for the queue after Tor bootstrap, and a timed-out offer opens later unexported. Queue rotation at accept is not implemented, and there are no metrics.
 - The local API's acceptor and connection processes are not supervised. A connection process that crashes leaves its socket open until the acceptor exits, and a Unix socket path is limited to about 100 bytes, so a long state directory fails at `listen`.
 - `mailbox_client` opens one connection per call with no keep-alive pool, and the loopback carrier cannot bound a single read by `max_bytes`.
-- Pairing by spoken code is not driven by the simulation (`packages/sim`), and the P and TLA+ models do not cover it; it is tested by `test/daemon/pairing_test.gleam` against a scripted mailbox and by `test/daemon/pairing_code_test.gleam` between real daemons over loopback.
+- Pairing by spoken code is not driven by the simulation (`packages/sim`); a TLA+ model of its failure accounting (`formal/tla/RendezvousGuess.tla`) found the gaps the reservation of ADR-016's 2026-11-28 addendum closes. It is tested by `test/daemon/pairing_test.gleam` against a scripted mailbox and by `test/daemon/pairing_code_test.gleam` between real daemons over loopback.
 - The `TorOnly` path with the real sidecar runs only under `PONDLINE_TOR_NETWORK=1` and was not exercised in preparing this document.
 - This document was written from the source without building or running it. Every constant is quoted from the code at `632db2f`, but behavior that depends on weft internals (run `limit`, `NeverStarted` and `Abandoned` ordering, `start_relayed` end markers) is described as the code in this package relies on it, not re-derived from weft.
 - `docs/formal/tla.md` gives line numbers for `scheduler.gleam` and `engine.gleam` against `48bdacb`; some of them are a few lines off at `632db2f` (for example `dispatch` is at `scheduler.gleam:443`, and the table says 440).

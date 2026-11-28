@@ -245,7 +245,8 @@ pub type JobKind {
   IncidentCount
   DrainingInboxes
   RendezvousFailures
-  RecordRendezvousFailure
+  ReserveRendezvousGuess
+  ReleaseRendezvousGuess
 }
 
 /// What the fault hook makes of one job. Only a simulation sets a hook; a
@@ -1393,9 +1394,10 @@ pub fn incident_count(name: Handle(Message)) -> Result(Int, Failure) {
   })
 }
 
-/// How many spoken-code confirmations failed at a rendezvous endpoint inside
+/// How many spoken-code guesses stand at a rendezvous endpoint inside
 /// `limits.rendezvous_failure_window_seconds` of the engine's clock
-/// (ADR-016). The endpoint is its text, `endpoint.to_string`.
+/// (ADR-016): every reservation no verified success released. The endpoint
+/// is its text, `endpoint.to_string`.
 ///
 /// ## Examples
 ///
@@ -1412,22 +1414,44 @@ pub fn rendezvous_failures(
   })
 }
 
-/// Records one failed spoken-code confirmation at a rendezvous endpoint, at
-/// the engine's clock, and prunes the failures that left the window. The
-/// pairing drivers call it; nothing else about a run is stored.
+/// Reserves one spoken-code guess at a rendezvous endpoint at the engine's
+/// clock, or answers `store.CapReached` (ADR-016, addendum of 2026-11-28). The
+/// pairing drivers call it before a guess can be spent, through the
+/// function `daemon/api` hands them; the store's one transaction makes the
+/// check and the insert atomic. A caller must read any `Error` as a
+/// refusal: under a fault the row may have been written, and spending the
+/// guess on an unknown answer could pass the cap.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// engine.record_rendezvous_failure(name, "127.0.0.1:4000")
-/// // -> Ok(Nil)
+/// engine.reserve_rendezvous_guess(name, "127.0.0.1:4000")
+/// // -> Ok(store.Reserved(reservation))
 /// ```
-pub fn record_rendezvous_failure(
+pub fn reserve_rendezvous_guess(
   name: Handle(Message),
   endpoint: String,
+) -> Result(store.Guess, Failure) {
+  run(name, ReserveRendezvousGuess, fn(state) {
+    fault(store.reserve_rendezvous_guess(state.store, endpoint, state.clock()))
+  })
+}
+
+/// Releases a reserved guess once the run proved the other side held the
+/// words. An `Error` leaves the row counted, which is the safe direction.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.release_rendezvous_guess(name, reservation)
+/// // -> Ok(Nil)
+/// ```
+pub fn release_rendezvous_guess(
+  name: Handle(Message),
+  reservation: store.Reservation,
 ) -> Result(Nil, Failure) {
-  run(name, RecordRendezvousFailure, fn(state) {
-    fault(store.record_rendezvous_failure(state.store, endpoint, state.clock()))
+  run(name, ReleaseRendezvousGuess, fn(state) {
+    fault(store.release_rendezvous_guess(state.store, reservation))
   })
 }
 
@@ -1775,6 +1799,7 @@ pub fn kind_label(kind: JobKind) -> String {
     IncidentCount -> "incident_count"
     DrainingInboxes -> "draining_inboxes"
     RendezvousFailures -> "rendezvous_failures"
-    RecordRendezvousFailure -> "record_rendezvous_failure"
+    ReserveRendezvousGuess -> "reserve_rendezvous_guess"
+    ReleaseRendezvousGuess -> "release_rendezvous_guess"
   }
 }

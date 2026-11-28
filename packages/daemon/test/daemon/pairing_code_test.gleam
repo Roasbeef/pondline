@@ -18,9 +18,11 @@ import daemon/config
 import daemon/engine
 import daemon/mailbox_client
 import daemon/node
+import daemon/store
 import daemon/support
 import gleam/bit_array
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
@@ -289,8 +291,8 @@ const capped =
     "too many pairing codes failed at this rendezvous recently; pair with a ticket instead (invite create --ticket) and compare fingerprints",
   )
 
-/// Failures recorded longer ago than the window do not count, and are
-/// pruned when the next is recorded. Once `limits.max_rendezvous_failures`
+/// Guesses reserved longer ago than the window do not count, and are
+/// pruned when the next is reserved. Once `limits.max_rendezvous_failures`
 /// fall inside the window, the daemon refuses codes at that endpoint both
 /// to invite and to join, before anything is minted or claimed, while
 /// another endpoint is unaffected.
@@ -307,8 +309,8 @@ pub fn failures_past_the_cap_refuse_codes_at_that_endpoint_test() {
   let assert Ok(a) = node.start(settings)
   let at = endpoint_text(mailbox)
   let record = fn() {
-    let assert Ok(Nil) =
-      engine.record_rendezvous_failure(api.engine_handle(a), at)
+    let assert Ok(store.Reserved(_)) =
+      engine.reserve_rendezvous_guess(api.engine_handle(a), at)
     Nil
   }
 
@@ -321,13 +323,16 @@ pub fn failures_past_the_cap_refuse_codes_at_that_endpoint_test() {
   let assert Ok(fresh) =
     api.invite_code(a, "still allowed", offer.AutoApprove, 5)
 
-  // Recording one now prunes the old ones; then the cap is reached.
+  // Reserving one now prunes the old ones; then the cap is reached, and
+  // the engine refuses one more.
   record()
   assert rows(directory <> "/daemon.db", "rendezvous_failures") == 1
   list.each(list.repeat(Nil, limits.max_rendezvous_failures - 1), fn(_) {
     record()
   })
   assert failures(a, mailbox) == limits.max_rendezvous_failures
+  assert engine.reserve_rendezvous_guess(api.engine_handle(a), at)
+    == Ok(store.CapReached)
 
   let blobs = rows(mailbox.path, "blobs")
   assert api.invite_code(a, "refused", offer.AutoApprove, 5) == Error(capped)
@@ -342,6 +347,60 @@ pub fn failures_past_the_cap_refuse_codes_at_that_endpoint_test() {
     ))
 
   let _ = node.stop(a)
+}
+
+/// With the cap at `N`, `N + 1` codes accepted side by side at one
+/// rendezvous, each misheard, spend at most `N` guesses on each side. Every
+/// joiner passes the early count, which reads zero for all of them; the
+/// reservation each makes before sending `m3` is what stops the last, which
+/// sends nothing and ends `Stalled`, and its inviter, never shown an `m3`,
+/// stalls uncounted.
+pub fn concurrent_codes_spend_at_most_the_cap_test() {
+  let mailbox = support.start_mailbox()
+  let #(a, _) = support.start_daemon(mailbox)
+  let #(b, _) = support.start_daemon(mailbox)
+  let cap = limits.max_rendezvous_failures
+  let joined = process.new_subject()
+
+  let invites =
+    list.map(list.repeat(Nil, cap + 1), fn(_) {
+      let assert Ok(invited) =
+        api.invite_code(a, "side by side", offer.AutoApprove, 5)
+      invited
+    })
+
+  list.each(invites, fn(invited) {
+    process.spawn(fn() {
+      process.send(
+        joined,
+        api.accept_code(b, misheard(invited.code), None, "x", None),
+      )
+    })
+  })
+
+  let joiner_endings =
+    list.map(invites, fn(_) {
+      let assert Ok(ending) = process.receive(joined, 120_000)
+      ending
+    })
+  let inviter_endings =
+    list.map(invites, fn(invited) { api.await_code(a, invited.run) })
+
+  assert list.count(joiner_endings, fn(ending) {
+      ending == Ok(api.ConfirmationFailed)
+    })
+    == cap
+  assert list.count(joiner_endings, fn(ending) { ending == Ok(api.Stalled) })
+    == 1
+  assert list.count(inviter_endings, fn(ending) {
+      ending == Ok(api.ConfirmationFailed)
+    })
+    == cap
+  assert failures(a, mailbox) == cap
+  assert failures(b, mailbox) == cap
+
+  let _ = node.stop(a)
+  let _ = node.stop(b)
 }
 
 // ----------------------------------------------------------------- restart

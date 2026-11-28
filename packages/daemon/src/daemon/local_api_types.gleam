@@ -132,11 +132,13 @@ pub type PairingOutcome {
   /// The inviter's code expired with nobody using it.
   NeverClaimed
 
-  /// The exchange stopped before any confirmation verdict.
+  /// The exchange stopped before any confirmation verdict, or the run's
+  /// guess was refused at the cap. Counted when it came after the run
+  /// reserved its guess.
   Stalled
 
   /// The code did not match, or the exchange was interrupted after the
-  /// joiner's confirmation. Counted against the rendezvous.
+  /// joiner's confirmation. Always counted against the rendezvous.
   ConfirmationFailed
 }
 

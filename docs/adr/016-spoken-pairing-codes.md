@@ -347,3 +347,112 @@ implicit-rejection key; ACVP does. The reference is test code under
 `test/`, which a release never compiles, so it cannot be selected in a
 production build. None of this has been reviewed by an outside
 cryptographer.
+
+## Addendum: 2026-11-28, a guess is reserved before it is spent
+
+The decision above is unchanged. How the daemon keeps the failure count
+is not, because the count as built did not bound what the decision says
+it bounds. A TLA+ model of the failure accounting
+(`formal/tla/RendezvousGuess.tla`) found six ways a guess reached the
+attacker without being counted, each reproduced in the model and then
+checked against the code:
+
+1. **A joiner whose `m3` send was refused.** `m3` carries `confirm_J`,
+   which tests a candidate code offline once the mailbox holds its
+   bytes. A send answered `Unauthorized`, `Conflict` or anything else but
+   `RendezvousSent` ended the run `Stalled`, which was not counted, so a
+   hostile mailbox could store `m3`, answer with a refusal and keep the
+   guess for free.
+2. **A joiner whose `m4` wait was interfered with.** After `m3` was
+   stored, a wait answered with a conflict or a message at the wrong
+   index also ended `Stalled`, uncounted.
+3. **An inviter killed between its verdict and its record.** The inviter
+   closed the slot, which is the request that reveals the mismatch to the
+   peer, and only then recorded the failure. A crash there, or a restart
+   of the pairing registry, whose runs are linked to it, lost the count.
+4. **An inviter abandoned at the registry's deadline.** The deadline (the
+   slot's lifetime plus `run_slack_ms`) can cut a run off after its close
+   revealed the verdict and before the record, and a mailbox can steer the
+   timing so that it lands: the last fetch near the slot's end with a
+   60 s call budget, the close's reply held for about 35 s, the abandon at
+   about 95 s past the end. The registry's cleanup recorded nothing.
+5. **A record the engine failed to make** was discarded, so one more
+   guess got through.
+6. **Concurrent runs.** The cap was read only when a run started, so runs
+   started side by side at one endpoint all passed it, and the bound
+   became `max_rendezvous_failures - 1` plus the number of parallel runs.
+
+**The rule: reserve before the guess can be spent, refund only on a
+verified success, fail closed.** The count is still the `rendezvous_failures`
+table of schema 6, with no new migration; what changes is when a row is
+written and who may delete it.
+
+- The store's `reserve_rendezvous_guess` prunes the rows past the window,
+  counts the endpoint's rows and, below `limits.max_rendezvous_failures`,
+  inserts one and returns it as an opaque reservation, all in one
+  `BEGIN IMMEDIATE` transaction; at the cap it inserts nothing and
+  refuses. `release_rendezvous_guess` deletes exactly that row. The engine
+  runs them as the jobs `ReserveRendezvousGuess` and
+  `ReleaseRendezvousGuess`; `RecordRendezvousFailure` is gone.
+- The inviter reserves when `m3` arrives and before `inviter_release`
+  judges it. A refusal, from the cap or from an engine that did not
+  answer, means `m3` is never judged: the run closes the slot and ends
+  `Stalled`, having spent nothing. On a match it releases the reservation
+  and then sends `m4`. On a mismatch, or an `m3` that fails before the
+  comparison, the row stays; it is the count, and nothing is recorded
+  afterwards.
+- The joiner reserves after it computes `m3` and before the first attempt
+  to send it. A refusal means `m3` is never sent. It releases only when
+  `joiner_receive` opens `m4`. Every other ending after the reservation,
+  a refused send, interference, the slot's end, a crash, or the process
+  killed with the local API connection that ran it, leaves the row.
+- The count read at the start of `invite_code` and `accept_code` stays,
+  because it refuses before a ticket is minted or a slot claimed; it is
+  now an early refusal and not the guarantee.
+- The reported ending is unchanged and the local API's outcomes are the
+  same four. It no longer decides the count: `ConfirmationFailed` is
+  always counted, and `Stalled` is counted when it came after the run
+  reserved its guess. The operator's message for a stall says that it may
+  also mean the rendezvous has had too many failed codes.
+
+**The bound is now exact.** A daemon spends a guess, by sending `m3` or by
+judging one, only while it holds a reservation; at most
+`max_rendezvous_failures` (3) unreleased reservations dated inside the
+24-hour window exist at one endpoint at once; and a reservation is
+released only after the other side proved it held the words. So each
+daemon gives at most three failed guesses per rendezvous endpoint in any
+24 hours, counted by the time of reservation, which precedes the spend by
+at most one run's lifetime, whatever crashes, deadlines, engine faults or
+concurrency do to the runs. The rendezvous still gets one guess against
+each side per run, so it gets at most three against each daemon in a day.
+
+**What it costs, accepted.** An honest run that stalls after its
+reservation counts as a failure: a joiner whose network drops after `m3`,
+an inviter killed after a matching verdict but before its release, an
+inviter whose reservation was refused after the joiner had already sent
+`m3` (which costs the joiner a place), and a release the engine fails to
+make. A hostile mailbox can now spend the cap with stalls it causes after
+the reservation, but it could already spend it with wrong `m3`s, so the
+denial of service is the one the decision accepted.
+
+**A correction to the second addendum.** It said the joiner counts a run
+in which it sent `m3` and received no `m4`. The code counted only an `m3`
+the mailbox had acknowledged as stored, followed by the slot closing or
+expiring; findings 1 and 2 were the gap. The joiner now counts from
+before the first send of `m3`, whatever that send is answered, and every
+ending but an opened `m4` leaves the count in place.
+
+Pinned by `pairing_test`
+(`a_joiner_whose_confirmation_send_is_refused_counts_it_test`,
+`a_joiner_whose_hand_off_wait_is_interfered_with_counts_it_test`,
+`an_inviter_killed_after_a_wrong_confirmation_has_counted_it_test`,
+`a_registry_restart_after_a_wrong_confirmation_keeps_the_count_test`,
+`an_abandoned_inviter_after_a_wrong_confirmation_keeps_the_count_test`,
+`a_joiner_refused_its_reservation_sends_no_confirmation_test`,
+`an_inviter_refused_its_reservation_never_judges_the_confirmation_test`,
+`concurrent_joiners_spend_at_most_the_cap_test`), `store_test`
+(`a_reservation_past_the_cap_is_refused_and_a_release_frees_one_test`,
+`concurrent_reservations_never_pass_the_cap_test`) and
+`pairing_code_test` (`concurrent_codes_spend_at_most_the_cap_test`, and
+the honest pairing leaving no row on either side), each checked to fail
+under the mutation it guards.

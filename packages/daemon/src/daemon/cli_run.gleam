@@ -826,13 +826,13 @@ fn describe_outcome(
     Inviting, cli_render.CodeStalled ->
       failure(
         status,
-        "the other side stopped before the exchange finished; make a new code",
+        "the other side stopped before the exchange finished, or this rendezvous has had too many failed codes; make a new code, or pair with a ticket if it happens again",
       )
 
     Joining, cli_render.CodeStalled ->
       failure(
         status,
-        "the other side stopped before the exchange finished; ask for a new code",
+        "the other side stopped before the exchange finished, or this rendezvous has had too many failed codes; ask for a new code, or pair with a ticket if it happens again",
       )
 
     Inviting, cli_render.CodeConfirmationFailed ->

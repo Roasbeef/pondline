@@ -107,13 +107,20 @@ this before changing any of them.
   key is stored (`send_by_key`). `draining_inboxes` lists retired inboxes
   whose processed rows are not all acknowledged. Schema 6 (ADR-016,
   `sql/006_rendezvous_failures.sql`) adds `rendezvous_failures(seq,
-  endpoint, at)` with an index on `(endpoint, at)`: one row per failed
-  spoken-code confirmation, keyed by the rendezvous endpoint's text as
-  `endpoint.to_string` spells it, and never a code, a word or a message.
-  `rendezvous_failures(store, endpoint, now)` counts the rows with `at`
-  inside `limits.rendezvous_failure_window_seconds` before `now`;
-  `record_rendezvous_failure(store, endpoint, now)` deletes every row past
-  the window and inserts the new one in one transaction. It is the only
+  endpoint, at)` with an index on `(endpoint, at)`: one row per
+  spoken-code guess that may have been spent, keyed by the rendezvous
+  endpoint's text as `endpoint.to_string` spells it, and never a code, a
+  word or a message. `rendezvous_failures(store, endpoint, now)` counts the
+  rows with `at` inside `limits.rendezvous_failure_window_seconds` before
+  `now`. `reserve_rendezvous_guess(store, endpoint, now) -> Guess` prunes
+  every row past the window, counts the endpoint's rows and, below
+  `limits.max_rendezvous_failures`, inserts one (`INSERT ... RETURNING
+  seq`), all in one `BEGIN IMMEDIATE` transaction, answering
+  `Reserved(Reservation)` or `CapReached`; holding the write lock from the
+  count to the insert is what keeps concurrent runs, on any connection,
+  under the cap. `Reservation` is opaque, so
+  `release_rendezvous_guess(store, reservation)` deletes only the row a
+  reservation made (a no-op once pruned or released). It is the only
   rendezvous state the daemon stores.
 - `daemon/engine`: the single writer. One `weft/actor` holds the connection and
   runs each operation as a job: load state, run the pure transition with the
@@ -132,12 +139,14 @@ this before changing any of them.
   `send` takes an optional idempotency key (`KeyedSend`; ADR-011).
   `retransmit` (job `Retransmit`, label `retransmit`) commits a copy of each
   stored row whose receipt window passed, or ends its schedule.
-  `rendezvous_failures(name, endpoint)` and
-  `record_rendezvous_failure(name, endpoint)` (jobs `RendezvousFailures`
-  and `RecordRendezvousFailure`, labels `rendezvous_failures` and
-  `record_rendezvous_failure`) run the store's two failure-count calls at
-  the engine's clock; the pairing code reaches the count only through
-  them.
+  `rendezvous_failures(name, endpoint)`,
+  `reserve_rendezvous_guess(name, endpoint)` and
+  `release_rendezvous_guess(name, reservation)` (jobs `RendezvousFailures`,
+  `ReserveRendezvousGuess` and `ReleaseRendezvousGuess`, labelled with the
+  same names in snake case) run the store's three count calls at the
+  engine's clock; the pairing code reaches the count only through them,
+  and must read any `Error` from a reservation as a refusal, since under a
+  fault the row may exist.
   The store opens in the initialiser, not a `continuing` message, so a
   database that cannot open fails the start; it traps exits and `on_shutdown`
   closes the store.
@@ -217,16 +226,20 @@ this before changing any of them.
   `ticket_wait_ms` on the poll clock; neither writes durable state of its
   own. The spoken-code calls (ADR-016) reach a mailbox from the caller's
   process too. `invite_code(daemon, description, approval, budget) ->
-  CodeInvite(run, code, expires_at)` checks the failure count at the
-  daemon's own mailbox (refused past the cap, before anything is minted),
+  CodeInvite(run, code, expires_at)` reads the count at the daemon's own
+  mailbox (`check_failures`, refused at the cap before anything is
+  minted; an early refusal, not the guarantee),
   runs `invite_ticket` whole, so the ticket's blob is `BlobStored` before
   a slot exists, draws a fresh `Id(Rendezvous)` and two capabilities,
   opens the slot (`open_slot`, `OpenRendezvous` with
   `limits.rendezvous_seconds` under `Rendezvous.provision`), builds the
   code from the nameplate the mailbox drew, and hands
   `pairing.run_inviter` to the registry with a deadline of the slot's
-  lifetime plus `pairing.run_slack_ms`; every failure after the open
-  closes the slot first (`or_close_slot`). The code is a `Secret`.
+  lifetime plus `pairing.run_slack_ms`, with a `pairing.Ledger` over the
+  engine's reserve and release jobs (`ledger`: `CapReached` and any engine
+  error are both a refusal; a failed release is ignored and leaves the row
+  counted); every failure after the open closes the slot first
+  (`or_close_slot`). The code is a `Secret`.
   `await_code(daemon, run)` waits up to `code_wait_ms` (700 s) for the
   registry's answer: `Paired(contact: None)` or the ending, `NotFound` for
   a run the registry does not know (never started here, a restart since,
@@ -234,13 +247,16 @@ this before changing any of them.
   `accept_code(daemon, code, rendezvous, description, budget)` decodes the
   code strictly (an error names a word's position, never a word), parses
   `rendezvous` (`HOST:PORT`, else the daemon's own mailbox) and admits it
-  under the carrier policy, waits for Tor as a ticket does, checks the
+  under the carrier policy, waits for Tor as a ticket does, reads the
   count at that endpoint, claims the slot (`claim_slot`; a refused claim
   is a plain `Refused` and counts nothing), runs `pairing.run_joiner` in
-  the caller's process, and redeems the delivered ticket with
+  the caller's process with the same `ledger` for that endpoint, and
+  redeems the delivered ticket with
   `accept_ticket_with_budget`, answering `Paired(contact: Some(_))`.
   `PairingOutcome` is `Paired(contact)`, `NeverClaimed`, `Stalled` or
-  `ConfirmationFailed`. Opens and claims are retried as a ticket's calls
+  `ConfirmationFailed`; it is what the operator is told, not the count
+  (`ConfirmationFailed` is always counted, `Stalled` when it followed a
+  reservation). Opens and claims are retried as a ticket's calls
   are (`rendezvous_call`: `ticket_wait_ms`, `ticket_retry_ms`,
   `ticket_call_ms`). A run's lifetime is the remainder of the slot by the
   mailbox's `expires_at` read against `Rendezvous.clock`, used only when it
@@ -252,13 +268,20 @@ this before changing any of them.
   with a budget and the poll clock every wait uses; `api` builds it over
   the daemon's dialer, one onion circuit group per run, and a test over a
   fake mailbox. A `Slot(rendezvous, read, append)` is one side's hold on
-  the slot and is never logged. `run_inviter(suite, link, slot, waiting,
-  lifetime_ms, record_failure)` waits for `m1`, sends `m2`, waits for `m3`,
-  calls `rendezvous.inviter_release` once and sends `m4`, then lingers
-  until the joiner closes or the slot ends so its own close cannot delete
-  `m4` unread; `run_joiner(suite, link, slot, code, lifetime_ms,
-  record_failure)` sends `m1`, waits for `m2`, sends `m3`, waits for `m4`
-  and returns the ticket text. Both close the slot on every path
+  the slot and is never logged. A `Ledger(reserve, release)` is how a run
+  spends its one guess against the durable cap: `reserve: fn() ->
+  Result(reservation, Nil)`, where `Error(Nil)` is a refusal, and
+  `release: fn(reservation) -> Nil`, best effort. `run_inviter(suite,
+  link, slot, waiting, lifetime_ms, ledger)` waits for `m1`, sends `m2`,
+  waits for `m3`, reserves, calls `rendezvous.inviter_release` once,
+  releases on a match and sends `m4`, then lingers until the joiner closes
+  or the slot ends so its own close cannot delete `m4` unread; a refused
+  reservation ends `Stalled` with `m3` never judged, and a mismatch keeps
+  the row. `run_joiner(suite, link, slot, code, lifetime_ms, ledger)`
+  sends `m1`, waits for `m2`, computes `m3`, reserves before the first
+  send of it (a refusal sends nothing and ends `Stalled`), sends `m3`,
+  waits for `m4`, releases once `m4` opens and returns the ticket text.
+  Neither records anything after the run: the reservation is the count. Both close the slot on every path
   (`close`, retried for `close_ms`, best effort) and end `Ok` or with an
   `Ending`: `NeverClaimed` (the inviter's slot gone or timed out before
   `m1`), `Stalled` (stopped or interfered with before a verdict; a
@@ -276,12 +299,14 @@ this before changing any of them.
   `Ended(result)`, at once for a finished run or when it ends. Every run
   has its own subject and the selector is rebuilt from the table after
   each message, as the scheduler does. A run that crashes, is abandoned at
-  its deadline or never reports ends `Stalled`, uncounted, and its slot is
-  closed by its `abandon` function in a one-task cleanup run of its own
+  its deadline or never reports ends `Stalled`, keeping any reservation it
+  made (the registry never releases one), and its slot is closed by its
+  `abandon` function in a one-task cleanup run of its own
   (deadline `close_ms + call_ms`), so the registry never waits on the
   network. A finished outcome is kept `keep_ms` and pruned on the next
   `Begin`. The relay is linked to the registry, so a registry restart
-  takes its runs with it; their slots are left to the mailbox's expiry.
+  takes its runs with it; their slots are left to the mailbox's expiry
+  and their reservations stand.
 - `daemon/lock`: the exclusive SQLite lock held by a trapping `weft/actor`
   whose `on_shutdown` closes the connection. `daemon/status` (the Tor and
   mailbox cell) and `daemon/events` (the subscriber list) are plain
@@ -312,8 +337,8 @@ Subject(Watch))` from `api.await_code`, answered with `Unknown` or
 `Ended(Result(Nil, Ending))`; `Settled(key, pulled: weft.Pulled(Nil,
 Ending))`, mapped from each run's own relay subject; and `Cleaned`, mapped
 from the shared cleanup subject and ignored. A run calls the engine only
-through the `record_failure` function `api` gives it
-(`engine.record_rendezvous_failure`). The joiner's run has no process of
+through the `pairing.Ledger` `api` gives it
+(`engine.reserve_rendezvous_guess`, `engine.release_rendezvous_guess`). The joiner's run has no process of
 its own: it runs inside the local API connection that asked for it.
 
 Invariants:
@@ -447,29 +472,58 @@ Invariants:
     remained (`a_run_never_outlives_its_slot_test`); a run that hangs past
     the registry's deadline is abandoned, reported `Stalled` and its slot
     closed (`the_registry_abandons_a_run_at_its_deadline_test`).
-  - Only a confirmation failure is counted, on the side that saw it: an
-    inviter whose check fails sends no `m4` and counts one
-    (`an_inviter_whose_check_fails_counts_it_and_sends_nothing_test`); a
-    joiner whose `m3` was stored and answered by nothing, the slot empty
-    until its end or closed, counts one
-    (`a_joiner_whose_confirmation_goes_unanswered_counts_it_test`); one
-    misheard word counts once on each side
-    (`one_wrong_word_fails_and_counts_on_both_sides_test`); a slot gone
+  - A guess is reserved before it can be spent and released only on a
+    verified success (ADR-016, addendum of 2026-11-28), so the count no
+    longer follows the reported ending. The joiner reserves before the
+    first send of `m3`: one whose `m3` send is refused (`Unauthorized`,
+    `Conflict`, `Malformed`) or whose `m4` wait is interfered with ends
+    `Stalled` and counts one
+    (`a_joiner_whose_confirmation_send_is_refused_counts_it_test`,
+    `a_joiner_whose_hand_off_wait_is_interfered_with_counts_it_test`), and
+    one whose `m3` was stored and answered by nothing counts one
+    (`a_joiner_whose_confirmation_goes_unanswered_counts_it_test`). The
+    inviter reserves before it judges `m3`: one whose check fails sends no
+    `m4` and counts one
+    (`an_inviter_whose_check_fails_counts_it_and_sends_nothing_test`), and
+    the count survives the run killed mid-close, a registry restart and
+    the registry's deadline after the verdict
+    (`an_inviter_killed_after_a_wrong_confirmation_has_counted_it_test`,
+    `a_registry_restart_after_a_wrong_confirmation_keeps_the_count_test`,
+    `an_abandoned_inviter_after_a_wrong_confirmation_keeps_the_count_test`).
+    A refused reservation spends nothing: the joiner sends no `m3` and the
+    inviter makes no constant-time comparison
+    (`a_joiner_refused_its_reservation_sends_no_confirmation_test`,
+    `an_inviter_refused_its_reservation_never_judges_the_confirmation_test`).
+    One misheard word counts once on each side
+    (`one_wrong_word_fails_and_counts_on_both_sides_test`); an honest
+    pairing leaves no row on either side
+    (`a_spoken_code_pairs_two_daemons_and_a_message_crosses_test`,
+    `a_retried_hand_off_carries_the_bytes_sealed_once_test`); a slot gone
     before `m1`, a code nobody claims and a joiner that stops after `m1`
-    count nothing (`a_slot_gone_before_the_first_message_was_never_claimed_test`,
+    count nothing because no run reached a reservation
+    (`a_slot_gone_before_the_first_message_was_never_claimed_test`,
     `a_code_nobody_claims_ends_never_claimed_test`,
     `a_joiner_that_stops_stalls_the_inviter_test`). A stranger who claims
     first spends the code: the real joiner's claim is refused at no cost
     and the inviter counts the stranger's guess
     (`a_stranger_who_claims_first_spends_the_code_test`).
-  - The cap and its window: failures older than
+  - The cap and its window: rows older than
     `limits.rendezvous_failure_window_seconds` do not count and are pruned
-    by the next record; at `limits.max_rendezvous_failures` the daemon
-    refuses codes at that endpoint to invite (no blob stored) and to join,
-    while another endpoint is unaffected
+    by the next reservation; at `limits.max_rendezvous_failures` the store
+    refuses a reservation and writes nothing, and the daemon refuses codes
+    at that endpoint to invite (no blob stored) and to join, while another
+    endpoint is unaffected
     (`failures_past_the_cap_refuse_codes_at_that_endpoint_test`;
     `store_test.rendezvous_failures_count_inside_their_window_test` at the
-    window's last second).
+    window's last second;
+    `store_test.a_reservation_past_the_cap_is_refused_and_a_release_frees_one_test`).
+    The cap holds across concurrent runs: `N + 1` reservations raced from
+    as many connections yield `N`
+    (`store_test.concurrent_reservations_never_pass_the_cap_test`), `N + 1`
+    joiners against one ledger send `N` `m3`s
+    (`concurrent_joiners_spend_at_most_the_cap_test`), and `N + 1` misheard
+    codes accepted side by side between real daemons leave `N` rows on each
+    side (`concurrent_codes_spend_at_most_the_cap_test`).
   - A daemon stopped mid-run loses the run (`await_code` is `NotFound`
     after a restart) and its database files hold no rendezvous row and no
     spelling of the code or its words
@@ -482,7 +536,16 @@ Invariants:
     The one line that prints it is `invite create --code`'s answer to the
     operator; no command takes it in argv
     (`cli_test.no_command_accepts_a_code_in_argv_test`).
-  No mutation results are recorded for these tests.
+  The count tests were each checked against a mutation: reserving after
+  the `m3` send fails the refused-send, refused-reservation and concurrent
+  joiner tests; refunding an interfered `m4` wait fails the interference
+  test; the inviter recording after its close (the old order) fails the
+  kill, restart, abandon and refused-reservation tests; dropping either
+  release fails the honest pairing; dropping the store's cap check fails
+  both store cap tests and both driver cap tests; and splitting the count
+  and the insert into two transactions (with the window widened) fails
+  `concurrent_reservations_never_pass_the_cap_test`. The other rules'
+  tests carry no recorded mutation.
 - Known gaps: nothing in the state directory is encrypted (permissions only);
   `invite` waits at most `api.invite_wait_ms` for the queue and a timed-out
   offer opens later unexported; a supervisor that fails to start takes its
@@ -493,11 +556,13 @@ Invariants:
   caused by an earlier child's crash, loses the runs it held and leaves
   their slots to the mailbox's expiry (at most `limits.rendezvous_seconds`),
   and a caller waiting in `await_code` hears `NotFound` or `Unavailable`,
-  not an ending; a failure the engine fails to record goes uncounted, so
-  the cap can let one more code through; the simulation's
-  `seed.job_kinds` does not include `RendezvousFailures` or
-  `RecordRendezvousFailure`, and no simulation op opens or claims a
-  rendezvous; no outside cryptographer has reviewed the exchange.
+  not an ending; an honest run that stalls after reserving its guess is
+  counted (the accepted cost of a bound that holds through crashes), and
+  no test drives an engine fault on the reservation itself (the `ledger`
+  maps it to a refusal); the simulation's `seed.job_kinds` does not include
+  the rendezvous jobs (`RendezvousFailures`, `ReserveRendezvousGuess`,
+  `ReleaseRendezvousGuess`); no outside cryptographer has reviewed the
+  exchange.
 
 ## Simulation seams
 
@@ -698,8 +763,9 @@ Invariants:
 - `docs/adr/010-dedup-and-quarantine.md` (repeated identifiers, quarantine,
   incidents) and `docs/adr/011-idempotent-accept-and-send.md` (idempotency
   keys).
-- `docs/adr/016-spoken-pairing-codes.md` (pairing by spoken code, both
-  addenda), `docs/spec.md` §4.3, §4.4 and §9.2, and
+- `docs/adr/016-spoken-pairing-codes.md` (pairing by spoken code, with its
+  addenda; the 2026-11-28 one is the guess reservation),
+  `docs/spec.md` §4.3, §4.4 and §9.2, and
   `packages/core/src/core/rendezvous.gleam` (the steps the drivers run).
 - `packages/core/src/core/http1.gleam` (framing and bounds) and
   `core/mailbox/codec.gleam` (the body).
