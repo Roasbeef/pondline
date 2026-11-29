@@ -3,7 +3,7 @@
     listen/1, accept/1, connect/2, recv_line/4, send/2, close/1,
     monotonic_ms/0, create_private_file/2, write_private_file/2,
     make_private_dir/1, file_mode/1, write_stdout/1, stdout_is_terminal/0,
-    read_stdin/1, read_stdin_line/1,
+    read_stdin/1, read_stdin_line/1, stdin_is_terminal/0, read_hidden_line/1,
     getenv/1, find_executable/1, host_os/0, absolute_path/1,
     current_uid/0, run_program/3, halt/1
 ]).
@@ -223,6 +223,84 @@ read_one_line(Fd, Max) ->
         eof -> {ok, <<>>};
         {error, Reason} -> reason(Reason)
     end.
+
+%% Whether standard input is a terminal. Like `stdout_is_terminal`, this
+%% asks the OS about fd 0 itself, so a pipe or a redirect answers `false`.
+stdin_is_terminal() ->
+    prim_tty:isatty(stdin) =:= true.
+
+%% Reads one line from the terminal with the typed characters not shown,
+%% newline included, giving up with `too_large` past `Max` characters. End
+%% of input (Ctrl-D on an empty line) is an empty line, as for
+%% `read_stdin_line`.
+%%
+%% OTP's `{echo, false}` io option does nothing for a `-noshell` VM, which
+%% leaves the kernel's own echo on (measured on OTP 29: the option returns
+%% `ok` and the typed text still appears). What does work is the raw
+%% terminal mode OTP 26 added: `shell:start_interactive({noshell, raw})`
+%% turns the kernel's echo and line editing off, and the standard_io server
+%% delivers the keys. Raw mode also turns off line editing, so backspace
+%% and Ctrl-U are applied here. Ctrl-C still raises the VM's break menu,
+%% since signals stay on. Raw mode is refused with `enotsup` when standard
+%% output is not a terminal; that is an error rather than a fallback,
+%% because the alternative is to read with echo on. The mode is put back to
+%% cooked before returning, on every path. The VM also resets the terminal
+%% when it dies (measured for SIGTERM, SIGHUP and SIGKILL).
+read_hidden_line(Max) ->
+    case stdin_is_terminal() of
+        false ->
+            {error, <<"not_a_terminal">>};
+        true ->
+            case shell:start_interactive({noshell, raw}) of
+                ok ->
+                    try
+                        hidden_chars(Max, [])
+                    after
+                        _ = shell:start_interactive({noshell, cooked})
+                    end;
+                {error, _} ->
+                    {error, <<"no_hidden_input">>}
+            end
+    end.
+
+%% `Rev` holds the characters typed so far, newest first. Enter ends the
+%% line, and the terminal sends carriage return for it in raw mode.
+hidden_chars(Max, Rev) ->
+    case io:get_chars(standard_io, "", 1) of
+        eof ->
+            end_of_input(Rev);
+        {error, _} ->
+            {error, <<"io">>};
+        [C] when C =:= $\r; C =:= $\n ->
+            hidden_line(Rev);
+        [4] ->
+            end_of_input(Rev);
+        [C] when C =:= 127; C =:= 8 ->
+            hidden_chars(Max, drop_last(Rev));
+        [21] ->
+            hidden_chars(Max, []);
+        [C] when C < 32 ->
+            hidden_chars(Max, Rev);
+        [_] when length(Rev) >= Max ->
+            {error, <<"too_large">>};
+        [C] ->
+            hidden_chars(Max, [C | Rev]);
+        _ ->
+            {error, <<"io">>}
+    end.
+
+%% Ctrl-D ends the input only on an empty line, as a terminal's does.
+end_of_input([]) -> {ok, <<>>};
+end_of_input(Rev) -> hidden_line(Rev).
+
+hidden_line(Rev) ->
+    case unicode:characters_to_binary(lists:reverse(Rev)) of
+        Bin when is_binary(Bin) -> {ok, <<Bin/binary, "\n">>};
+        _ -> {error, <<"io">>}
+    end.
+
+drop_last([]) -> [];
+drop_last([_ | Rest]) -> Rest.
 
 getenv(Name) ->
     case os:getenv(binary_to_list(Name)) of

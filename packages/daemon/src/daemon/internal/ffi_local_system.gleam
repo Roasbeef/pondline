@@ -50,6 +50,21 @@ pub fn read_stdin(max: Int) -> Result(BitArray, String)
 @external(erlang, "daemon_local_ffi", "read_stdin_line")
 pub fn read_stdin_line(max: Int) -> Result(BitArray, String)
 
+/// Whether standard input is a terminal, as opposed to a file or a pipe.
+@external(erlang, "daemon_local_ffi", "stdin_is_terminal")
+pub fn stdin_is_terminal() -> Bool
+
+/// Reads one line from the terminal without showing what is typed, newline
+/// included, for a secret. An empty answer means input ended. The error is
+/// `too_large` past `max` characters, `not_a_terminal` when standard input
+/// is not a terminal, and `no_hidden_input` when the VM cannot turn the
+/// terminal's echo off (it needs standard output to be a terminal too).
+/// OTP's `{echo, false}` option does nothing under `-noshell`, and `stty`
+/// would be an external program, so the shim uses OTP's raw terminal mode;
+/// the reasoning is in `daemon_local_ffi.erl`.
+@external(erlang, "daemon_local_ffi", "read_hidden_line")
+pub fn read_hidden_line(max: Int) -> Result(BitArray, String)
+
 /// The value of an environment variable.
 @external(erlang, "daemon_local_ffi", "getenv")
 pub fn getenv(name: String) -> Result(String, Nil)

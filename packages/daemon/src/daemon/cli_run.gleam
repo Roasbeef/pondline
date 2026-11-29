@@ -1007,12 +1007,31 @@ fn read_input(
     NoInput -> Ok(<<>>)
 
     cli.InputPrompt -> {
+      let policy = echo_policy(input, stdin_kind())
+
+      // A hidden read needs standard output on the terminal too, so that
+      // case is refused before the prompt: an operator who saw the prompt
+      // would start typing into a terminal that still echoes.
+      use Nil <- result.try(
+        hidden_read_possible(policy)
+        |> result.map_error(fn(_) {
+          failure(
+            cli.exit_refused,
+            "cannot hide the typed code here; use --stdin or --file",
+          )
+        }),
+      )
       announce(<<>>, "pairing code: ")
 
-      ffi_local_system.read_stdin_line(limits.max_pairing_code_bytes * 4)
+      read_code_line(policy, announce)
       |> result.map_error(fn(reason) {
         case reason {
           "too_large" -> failure(cli.exit_refused, "the code is too long")
+          "no_hidden_input" ->
+            failure(
+              cli.exit_refused,
+              "cannot hide the typed code here; use --stdin or --file",
+            )
           _ -> failure(cli.exit_local, "could not read standard input")
         }
       })
@@ -1041,6 +1060,88 @@ fn read_input(
           simplifile.read_bits(path)
           |> result.map_error(unreadable(path, _))
       }
+    }
+  }
+}
+
+/// Whether standard input is a terminal, which is what decides if a typed
+/// secret would appear on a screen.
+pub type StdinKind {
+  /// A person types at it, and the terminal echoes what they type.
+  StdinTerminal
+
+  /// A file, a pipe or a closed descriptor: nothing is echoed.
+  StdinStream
+}
+
+/// Whether a command's input is read with the terminal's echo off.
+pub type EchoPolicy {
+  /// The typed characters are not shown.
+  HideEcho
+
+  /// The input is read as it arrives, which is how every non-terminal source
+  /// must be read.
+  KeepEcho
+}
+
+/// Decides whether to hide the terminal's echo while an input is read. Only
+/// the code prompt on a terminal hides it: a code typed there stays on the
+/// screen and in scrollback otherwise. `--stdin` and `--file` are the
+/// scripted paths, and turning a terminal's echo off for them would change
+/// what a pipeline does for nothing, so they never touch it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// echo_policy(cli.InputPrompt, StdinTerminal)
+/// // -> HideEcho
+/// echo_policy(cli.InputStdin, StdinTerminal)
+/// // -> KeepEcho
+/// ```
+pub fn echo_policy(input: Input, stdin: StdinKind) -> EchoPolicy {
+  case input, stdin {
+    cli.InputPrompt, StdinTerminal -> HideEcho
+    cli.InputPrompt, StdinStream -> KeepEcho
+    NoInput, _ | cli.InputFile(..), _ | cli.InputStdin, _ -> KeepEcho
+  }
+}
+
+/// Whether a read under `policy` can go ahead: a hidden read needs standard
+/// output to be a terminal as well, because OTP's raw terminal mode refuses
+/// otherwise and the only fallback would be a read with echo on.
+fn hidden_read_possible(policy: EchoPolicy) -> Result(Nil, Nil) {
+  case policy, ffi_local_system.stdout_is_terminal() {
+    KeepEcho, _ -> Ok(Nil)
+    HideEcho, True -> Ok(Nil)
+    HideEcho, False -> Error(Nil)
+  }
+}
+
+fn stdin_kind() -> StdinKind {
+  case ffi_local_system.stdin_is_terminal() {
+    True -> StdinTerminal
+    False -> StdinStream
+  }
+}
+
+/// Reads the prompt's one line. A hidden read leaves the cursor at the end
+/// of the prompt, since the terminal does not echo the Enter either, so a
+/// newline goes to standard error whether the read succeeded or not and
+/// whatever follows starts on a fresh line.
+fn read_code_line(
+  policy: EchoPolicy,
+  announce: fn(BitArray, String) -> Nil,
+) -> Result(BitArray, String) {
+  let max = limits.max_pairing_code_bytes * 4
+
+  // Only the hidden read changes terminal state, so only it owes a newline.
+  case policy {
+    KeepEcho -> ffi_local_system.read_stdin_line(max)
+
+    HideEcho -> {
+      let line = ffi_local_system.read_hidden_line(max)
+      announce(<<>>, "\n")
+      line
     }
   }
 }

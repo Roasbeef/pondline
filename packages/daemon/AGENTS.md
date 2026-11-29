@@ -702,11 +702,24 @@ the operator, and the `pondline` command that speaks to it.
   `src/daemon_local_ffi.erl`: Unix sockets, the monotonic clock, private
   files and directories, raw fd-1 stdout and stdin, executable lookup, and the environment.
   `read_stdin_line(max)` (`file:read_line` on `/dev/stdin`, raw) is the
-  code prompt's one line, newline included, empty at end of input and
-  `too_large` past `max`; the prompt passes `limits.max_pairing_code_bytes
-  * 4`. It exists because `gleam_stdlib` and `gleam_erlang` read nothing
-  from standard input, and `read_stdin` reads to end of input, which a
-  prompt cannot wait for.
+  code prompt's one line when standard input is not a terminal, newline
+  included, empty at end of input and `too_large` past `max`; the prompt
+  passes `limits.max_pairing_code_bytes * 4`. It exists because
+  `gleam_stdlib` and `gleam_erlang` read nothing from standard input, and
+  `read_stdin` reads to end of input, which a prompt cannot wait for. On a
+  terminal the prompt uses `read_hidden_line(max)` instead, chosen by the
+  pure `cli_run.echo_policy` (`HideEcho` only for `InputPrompt` on
+  `StdinTerminal`; `--stdin` and `--file` never touch the terminal). It
+  starts OTP's raw terminal mode (`shell:start_interactive({noshell,
+  raw})`), reads keys through the io server, applies backspace and Ctrl-U
+  itself, and restores cooked mode in an `after`; the VM also resets the
+  terminal when it dies. OTP's `{echo, false}` does nothing under
+  `-noshell`, and raw mode needs standard output to be a terminal too, so
+  with standard output redirected the command refuses with "cannot hide
+  the typed code here; use --stdin or --file" before it prints the prompt,
+  rather than read with echo on. A newline goes to standard error after
+  the hidden read. `stdin_is_terminal` asks `prim_tty:isatty`, as
+  `stdout_is_terminal` does.
 
 Invariants:
 
@@ -760,9 +773,12 @@ Invariants:
   `every_code_outcome_is_told_apart_test`.
 - Known gaps: a connection process that crashes leaves its socket open until the
   acceptor exits; a Unix socket path is limited to about 100 bytes, so a
-  long state dir fails at `listen`. The code prompt does not turn off the
-  terminal's echo, so the typed code stays on the screen, and no test
-  drives the prompt.
+  long state dir fails at `listen`. The code prompt hides the terminal's echo
+  (raw mode, above). The decision is tested (`prompt_echo_test`); the raw
+  read is not, since it needs a pseudo-terminal, and is checked by hand by
+  driving `pondline invite accept --code` under python's `pty` and
+  confirming the typed text is absent from the captured output. Ctrl-C at
+  the prompt still raises the VM's break menu, as it always has.
 
 ## Deep Docs
 
