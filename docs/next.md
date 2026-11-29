@@ -44,7 +44,20 @@ P and TLA+ checks were rerun after the spoken-code failure count changed
 
 ## In flight
 
-Nothing. Branches `logging`, `formal-tla`, `formal-crypto`, `join-secret`,
+**PR #11 is red on Linux CI, from a replay failure in the simulator.** CI
+on `0e89f86` (run 46221203770) failed on `corpus_slice_5`: the honest
+spoken-code seed `00000015000850160108500850000000010850020102000850`
+diverged at trace line 45. In one run the daemon's `open_rendezvous`
+request was parked at step 44, at virtual time 50; in the other, the
+runner found nothing ready, moved time to the provisioner's timer at
+1000, and released that instead. So `ffi_vm.quiesce` declared the VM idle
+while `api.invite_code`'s op process was still between `BlobStored` and
+its `OpenRendezvous` request. macOS passed, and local double runs had
+passed. Being worked: reproduce the failure under CPU load, find the work
+the idle probe cannot see, fix the probe or the seam, and add a guard.
+Until then, PR #11 should not merge.
+
+Otherwise nothing. Branches `logging`, `formal-tla`, `formal-crypto`, `join-secret`,
 `crypto-findings`, `dst-judge`, `pkg-docs` and `gleam-latest` are all merged, and
 their worktrees under `.worktrees/` can go.
 
