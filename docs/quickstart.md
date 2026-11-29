@@ -38,7 +38,7 @@ same release tree in `$PREFIX/lib/pondline/` and links `pondline`,
 file it did not create, and never touches a running build's tree or your state
 directories (`make uninstall` removes it). Separate targets build individual
 steps: `make release` assembles `build/release/<platform>/pondline`,
-`make release-smoke` boots it with a scrubbed `PATH` and pairs two daemons,
+`make release-smoke` boots it with a scrubbed `PATH` and pairs daemons by ticket and by spoken code,
 `make dist` packs the tarball and SHA-256, and `make release-linux` builds and
 smoke-tests the `linux-x86_64` bundle inside a clean Ubuntu 24.04 container
 ([ADR-003](adr/003-packaging.md)).
