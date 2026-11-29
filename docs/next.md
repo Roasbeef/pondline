@@ -6,18 +6,10 @@ so nobody re-litigates them, what is deliberately left open, and how to
 verify a change. Rewrite it when you finish a body of work.
 
 It is deliberately not a history; the git log and the commit bodies carry
-how each change was reviewed. This edition was written 2026-11-14 and
-updated 2026-11-29 on branch `ccr-0ad8b239-6a8knz` (PR #11), which adds
-spoken pairing codes (ADR-016) and records the named intro endpoint decision
-(ADR-017) on top of `main` as of PR #12. Its claims about that work were
-checked against the branch; the rest stands as the 2026-11-02 edition left
-it.
-
-The previous edition's three unmerged worktrees have landed, its
-`join_secret` and crypto items are closed, and its DST judging is done. Its
-expectation that judging would mostly confirm the harness was wrong: judging
-found that the harness exercises much less than its fault list suggests, which
-is now the first item below.
+how each change was reviewed. This edition was written 2026-11-29, after
+PR #11 (spoken pairing codes, ADR-016, and the named intro endpoint
+decision, ADR-017) merged into `main` as `5cb3f96`. It positions the next
+body of work: building ADR-017, Roasbeef/pondline#9.
 
 ---
 
@@ -39,159 +31,196 @@ P and TLA+ checks were rerun after the spoken-code failure count changed
 | Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay, spoken-code pairings under faults (29 corpus seeds). Judged; see item 1 below and `docs/architecture/sim.md`. |
 | Packaging | Self-contained release, install, dist, `pondline-update` and CI/release workflows (ADR-003). macOS arm64 and Linux x86_64 built and smoke-tested. |
 | Formal (`docs/formal/README.md`) | Lean, P (delivery and the spoken-code rendezvous), TLA+ (39 configurations, 21 of them the rendezvous) and ProVerif (58 rows, 28 of them the spoken-code exchange). Mutants fail as expected in each. |
-| Spoken pairing codes (ADR-016) | `invite create --code` and `invite accept --code`: a six-digit nameplate and three words, the password of the CPaceOQUAKE hybrid PAKE, run over a rendezvous slot at the inviter's mailbox, handing off a ticket. On the branch, unmerged. See "Spoken pairing codes" below for what is implemented, tested and assumed. |
+| Spoken pairing codes (ADR-016) | `invite create --code` and `invite accept --code`: a six-digit nameplate and three words, the password of the CPaceOQUAKE hybrid PAKE, run over a rendezvous slot at the inviter's mailbox, handing off a ticket. Merged; unreviewed by an outside cryptographer, so not recommended. See "Spoken pairing codes" below. |
+| Named intro endpoints (ADR-017) | Decided, nothing built. Item 1 of "What to do next". |
 | Docs | Every package has an architecture `README.md`; `docs/architecture/system.md` covers the whole. The top README and `docs/quickstart.md` are for outside readers. |
 
 ## In flight
 
-**PR #11's replay failure is fixed; CI is green except for an outside outage.**
-Linux CI on `0e89f86` diverged on the honest spoken-code seed
-`00000015000850160108500850000000010850020102000850` at trace line 45.
-The runner's idle probe (`sim_ffi:quiesce`) trusted
-`total_active_tasks_all`, which is summed without a lock, and then
-confirmed only registered processes. That let the unregistered op
-process of `api.invite_code` read as idle between `BlobStored` and
-`OpenRendezvous`, and virtual time jumped past the request.
-
-The fix, `sim: confirm quiescence over every process`: two passes over
-every process, each `waiting`, with identical `{pid, reductions}` lists.
-A cheaper check, total VM reductions against the caller's own, was
-rejected because its delta is noisy on a quiet VM.
-
-Cost: the sim tests take 106 s instead of 14 s, and swarm campaigns run
-about seven times slower. If that matters, the options are to confirm
-over registered processes plus the run's own (about 20 % cheaper), or to
-register every op and task process (fragile).
-
-Verified:
-- `make check` exits 0 on a clean worktree.
-- 30 loaded double runs of the seed all matched.
-- Two Linux CI runs (46240079527, 46241836652) passed `make check` and
-  the in-runner release smoke.
-- macOS passed.
-
-Both Linux runs then failed one step, the bare Ubuntu 24.04 container's
-`apt-get update`, because `archive.ubuntu.com` was unreachable from the
-runner. That is not this branch's doing. Re-run the job from the Actions
-page once the archive is reachable; this session's integration gets a 403
-re-running jobs. If the outage recurs, give the workflow's apt step
-retries.
-
-Otherwise nothing. Branches `logging`, `formal-tla`, `formal-crypto`, `join-secret`,
-`crypto-findings`, `dst-judge`, `pkg-docs` and `gleam-latest` are all merged, and
-their worktrees under `.worktrees/` can go.
+Nothing. PR #11 merged with CI green except the bare Ubuntu 24.04
+release-smoke step, which failed twice because `apt-get update` could not
+reach `archive.ubuntu.com` (an outage, not the branch). The first `main`
+run after the merge is the check that it has cleared.
 
 Branch `dst-depth` is unmerged, unreviewed and still uses the old name: 14 commits
 of harness fixes and uncommitted doc edits, with its campaign logs in a session
 scratch directory. Its first recall run found 6 of 10, and its mutation labels
 contradict their own results, so read those numbers as unverified. Merge `main`
-into it before going on; item 1 below is what it is working towards.
+into it before going on; item 2 below is what it is working towards. The
+branch `formal/rendezvous-p-model-wip` on the remote is superseded by PR #11
+and can be deleted by the owner.
 
-## Spoken pairing codes: implemented, tested, assumed
+## Spoken pairing codes: state and follow-ups
 
-**Implemented.** The PAKE in pure Gleam (`core/crypto/elligator2`, `cpace`,
-`kemeleon`, `bua_skem`, `oquake`, `cpace_oquake`), the code and its word
-table (`core/pairing_code`, `core/nameplate`), the run (`core/rendezvous`),
-five mailbox operations and their store (`packages/mailbox`, migration 003),
-and the daemon (`daemon/pairing`, migration 006, the local API and CLI).
+ADR-016 and its addenda are the decision; `packages/daemon/CLAUDE.md`,
+`packages/sim/CLAUDE.md` and `docs/formal/README.md` say what each layer
+implements and tests. In one paragraph: the PAKE (CPace over X25519, OQUAKE
+over ML-KEM-1024 with Kemeleon) is pure Gleam in `core`, checked against
+the drafts' vectors (cpace-21 B.1, pqpake-03 E.1.2, E.2, E.4); the mailbox
+holds rendezvous slots (migration 003); the daemon runs both sides and
+counts guesses by reserving a durable row before a guess can be spent and
+refunding it only on a verified success (migration 006; three failures per
+endpoint per day). ProVerif, Lean, P and TLA+ each cover it, the simulation
+drives it under faults, and `make release-smoke` pairs by code through the
+shipped CLI. The TLA+ guess model found the first count let guesses go
+uncounted; the Lean round-trip proof found an off-by-one in the Kemeleon
+draft (Roasbeef/pondline#10, to report upstream).
 
-**Tested.** The drafts' vectors: cpace-21 B.1 with the low-order points, and
-pqpake-03 E.1.2, E.2 and E.4 end to end for both roles. OTP cannot seed
-ML-KEM, so a FIPS 203 reference in test code only
-(`primitives/test/primitives/mlkem_reference.gleam`), itself checked against
-ACVP and against OpenSSL, derives the vectors' ML-KEM key, ciphertext and
-shared secret from their seeds; the PAKE tests seed encapsulation through it
-and decapsulate with OpenSSL. The draft's values do not pin the second half
-of its key seed; ACVP does. Properties on fixed seeds,
-a model-based test of the mailbox slot, end-to-end pairing over a loopback
-mailbox, and one mutant per invariant family in each slice, each rerun by
-hand at merge. The ProVerif model: the code resists offline guessing unless
-X25519 and ML-KEM are both broken, and the broken variants each yield their
-attack (`docs/formal/crypto.md`); all 58 rows of the suite were rerun and
-match. In Lean (`docs/formal/lean.md`): Kemeleon's round trip for every key
-and draw, that decoding any 1596 bytes yields a valid key, and that the
-encoding is a bijection onto its byte strings; one spelling per nameplate; no
-modulo bias in the word draw; one parse for the framed public context. The
-transcriptions are tied to the Gleam by 12 995 conformance vectors.
-
-**Found by the models.** The failure count as first built let a guess at
-the code go uncounted: a joiner whose `m3` send was refused or whose `m4`
-wait was interfered with ended `Stalled`, an inviter closed the slot before
-recording, the registry's deadline or a crash could fall in between, a
-failed record was dropped, and runs side by side all passed a cap read at
-the start. The TLA+ guess model found it, the P model and two hand-written
-simulation seeds reproduce it, and the daemon now reserves a row before a
-guess can be spent and refunds it only on a verified success (ADR-016,
-addendum of 2026-11-28; spec §4.4). Each daemon gives at most three failed
-guesses per endpoint in 24 hours. The cost: an honest run that stalls after
-reserving is counted too.
-
-**Found by the proofs.** The Kemeleon draft's inclusive range for the random
-multiple lets one polynomial value sum to exactly 2^3128, which 391 bytes
-cannot hold. `core/crypto/kemeleon` now stops one short, which differs from
-the draft at that single value and moves no vector. Reporting it upstream is
-Roasbeef/pondline#10.
-
-**Assumed.** That the draft's argument carries over to a store-and-forward
-rendezvous; that the confirmation and hand-off derivations are sound uses of
-the session key; that variable-time big-integer arithmetic on
-password-derived values is acceptable across Tor for a single-use code; and,
-in the model, that honest parties publishing their CPace points is no weaker
-than a Diffie-Hellman oracle, which ProVerif does not terminate on. **No
-outside cryptographer has read any of it.** The quickstart mentions the
-commands and does not recommend them.
-
-**Run on this branch.** Every formal check: Lean and ProVerif in full, the
-TLA+ script in full (39 configurations, exit 0) and the P check and judge
-(exit 0). CI ran `make release release-smoke` on both platforms. Nothing
-has run over a real Tor network.
+**Assumed, and why it is not recommended yet.** That the draft's argument
+carries over to a store-and-forward rendezvous; that the confirmation and
+hand-off derivations are sound uses of the session key; that variable-time
+bignum arithmetic on password-derived values is acceptable across Tor for a
+single-use code. No outside cryptographer has read any of it.
 
 **Follow-ups, none started.**
 
 - An outside review of ADR-016, the key schedule and the timing argument.
   This gates recommending the feature.
-- That Elligator 2's output lies on the curve is tested, not proved. The
-  Lean project has no dependencies, and the proof needs finite-field theory
-  at the level of Mathlib.
+- Elligator 2's output lying on the curve is tested, not proved (the Lean
+  project has no Mathlib).
 - Engine failures on a reservation are tested in the daemon and reached by
-  the simulation's engine fault op, but modelled by neither P nor TLA+.
-- The code prompt hides what is typed (OTP's raw terminal mode); the raw
-  read itself is checked by hand under a pseudo-terminal, not by a test. A
-  pairing registry restart loses its runs and leaves their slots to expire.
+  the simulation, but modelled by neither P nor TLA+.
+- The hidden prompt's raw read is checked by hand under a pseudo-terminal,
+  not by a test. A pairing registry restart loses its runs and leaves their
+  slots to expire.
 - A claim carries no credential, so a stranger who guesses a live nameplate
-  (one chance in a thousand per try at most) spends that code.
-- Named intro endpoints by DNS (Roasbeef/pondline#9) are decided in
-  ADR-017 and not built: the requester brings its own ticket, sealed to a
-  hybrid intro key a DNSSEC-signed record names. Building it needs a crypto
-  profile amendment for the sealed box and a spec §4.1 amendment first.
-- The Elligator 2 map and Kemeleon run on BEAM bignums, whose timing
-  depends on password-derived values. A native helper in Rust, beside the
-  Tor sidecar, is the remedy if review asks for it; it needs its own ADR.
+  spends that code.
+- The Elligator 2 map and Kemeleon run on BEAM bignums. A native helper,
+  beside the Tor sidecar, is the remedy if review asks; it needs its own ADR.
+- The simulation's stricter idle check made `packages/sim`'s tests about
+  seven times slower (14 s to 106 s). Registered processes plus the run's
+  own would be about 20 % cheaper if campaigns need it.
 
 ## What to do next
 
 In order.
 
-1. **Make the swarm exercise what it claims.**
-   `docs/review/2026-11-02-dst-harness-review.md` has the findings, and
-   `docs/architecture/sim.md` the measurements (recall 7 of 10, core mutation 29
-   of 44, 70.7% of the runtime). The model says about 86% of swarm seeds never
-   send a message, because `setup` doesn't pair. Start with the pairing prefix in
-   `swarm.draw`, then narrow the excuses and the `Ok`-versus-store check, then the
-   heal soak that reaches retransmit, then the quarantine op. Add a nonzero exit
-   to `sim/swarm`. **Before fixing each false pass, build the mutant that shows
-   it**; those scenarios are read from the code and unconfirmed. **Exit:**
-   measured sends per seed reported by the swarm; retransmit and quarantine have
-   non-zero calls under coverage; recall, mutation and coverage rerun and written
-   into the arch doc. *Cut:* no driving of the real carrier or mist in the swarm,
-   and no nightly job. Expect new production bugs; triage each as production,
-   harness or policy.
-2. **Close the core test gaps** the survivors name: the `<=` limits on payload,
-   description and content type (R-class refusal exactly at a limit passes), the
-   receipt in `AwaitingAccept`, `raise_budget`'s ceiling, `offer.expire`,
-   `redeem`'s deadline, `recognise_retry`, `check_names`. Note that 18 of 62 written
-   mutants were cut unrun. **Exit:** those mutants die in `packages/core`.
-3. **Rewrite this file** at the end of that body of work.
+### 1. Build named intro endpoints (ADR-017, Roasbeef/pondline#9)
+
+An operator who opts in publishes `agents@example.com`. A stranger's daemon
+resolves it to an intro endpoint (a mailbox onion, an intro queue, and a
+hybrid X25519 + ML-KEM-1024 intro key), mints its own one-use ticket as
+`invite create --ticket` does, and appends the ticket, a deadline and a
+description sealed to the intro key, paying postage. The named daemon's
+operator approves, and only then does it redeem the ticket, as joiner, on
+the existing ticket path. Read ADR-017 whole before starting: its Decision
+section is the specification until the spec is amended, and its Security
+analysis says what each piece is for.
+
+**The order is fixed by "Where decisions live": ADR, then crypto profile
+and spec, then code.** Each step below has an exit; do not start a code
+slice whose profile or spec text has not landed.
+
+1. **Settle ADR-017's open questions that block code**, as an addendum
+   inside it: the limits (pending requests per intro queue, appends per
+   hour per name, the key rotation overlap's floor, with the reasoning
+   beside each as ADR-016's table has it), the proof-of-work function and
+   how the mailbox advertises difficulty without becoming an amplifier,
+   and the well-known document's schema (and whether it carries the RFC
+   9102 chain too). Payer privacy and name-to-rendezvous stay deferred.
+   *Exit:* the addendum is merged and the limits have names that
+   `core/limits` will take.
+2. **Amend the crypto profile (§13) for the sealed box.** PQXDH's HKDF does
+   not bind the KEM ciphertext or the recipient key, so the seal's combiner
+   must be X-Wing-shaped at the ML-KEM-1024 level: the shared secret binds
+   both ciphertexts and the recipient's public keys. Write it byte for
+   byte, with test vectors generated by an independent script, and say
+   what the seal does not give (no sender authentication; a stolen intro
+   key opens pending requests). *Exit:* the profile text and vectors are
+   merged.
+3. **Extend the ProVerif model** (`formal/crypto`, `docs/formal/crypto.md`)
+   with the seal and the request flow. ADR-017 argues, and the model must
+   check, that a completed pairing shows the requester reached the intro
+   key's holder, and that the sealed ticket stays secret while the intro
+   key does. Broken variants (an unbound ciphertext, a leaked intro key)
+   must each yield their attack; a row that cannot fail does not count.
+   *Exit:* the new rows pass and every variant fails.
+4. **Amend the spec**, as ADR-017's Consequences list: §4.1 (a name
+   resolves to a place to ask, never to an invitation), §4.3 (the named
+   party is the joiner and approves before redeeming), §6.1 and §6.2
+   (resolution is not a mailbox operation; the intro queue and its
+   requests), §2.3 and §11.2 (what the intro mailbox sees), §11.3 (the
+   limits), Appendix A.1 (an `Append` admitted by postage without a
+   capability).
+5. **Tor exit streams, behind their own gate.** The sidecar today accepts
+   only `CONNECT <v3>.onion` (`native/pondline-tor/src/connect.rs`,
+   `is_v3_onion`). Name resolution needs a separate exit-circuit command,
+   isolated from every mailbox circuit group, usable only by the resolver.
+   That widens ADR-001's sidecar contract, so it needs an addendum there
+   first. Spike: whether OTP `ssl` runs over the stream the sidecar hands
+   back (needed for DNS over HTTPS and the well-known fallback), and which
+   certificate store the release carries.
+6. **Code slices**, each with its tests, its mutants and its package docs:
+   - `core`: the name record codec (the TXT fields: version, onion, queue
+     id, SHA-256 of the intro key) and the per-name pin; the intro request
+     and its seal over the `Suite`; the intro queue requests and their
+     codec; the named party's state machine (pending, approved, redeemed,
+     expired); the limits. All pure, all total decoders.
+   - **The DNSSEC verifier**: an RFC 9102 chain checked against the root
+     trust anchor in the release, RFC 4034 canonical ordering, RSA/SHA-256,
+     ECDSA P-256 and Ed25519 through OTP's `crypto`, signature validity
+     windows against the injected clock. It is new code no outside reader
+     has seen, so test it against captured real chains (signed and
+     tampered), the RFCs' examples and Wycheproof's signature vectors.
+     Where the pure parts live (`core`) and where the signature checks
+     enter (the `Suite`) follows the existing split.
+   - `mailbox`: the intro queue (an append mode admitted by postage with no
+     capability), the public key document, the per-name limits, and
+     postage: L402 where Appendix A.1 places it, or proof of work. A new
+     migration.
+   - `daemon`: resolution over exit circuits (chain first, well-known
+     fallback, unsigned refused), the pin and its change warning, the
+     request flow for the stranger, the pending list and approval for the
+     named party, redemption through `accept_ticket`, and the CLI and
+     local API (`pondline name publish|show`, `pondline intro request
+     <name>`, `pondline intro list|approve|decline`; names to be settled
+     in the addendum). Secrets stay out of argv and logs as elsewhere.
+   - `sim`: an intro request run through the real daemons and mailbox
+     under faults; the oracle checks that nothing redeems before approval
+     and that a request past its deadline is never redeemed.
+   - `scripts/release-smoke.sh`: a named pairing over loopback with a
+     fixture chain, so the shipped bundle proves the path.
+7. **Formal, beyond ProVerif.** Consider a P or TLA+ model of the intro
+   queue's admission and limits and the named party's approve-then-redeem
+   ordering under crashes, as the rendezvous got; it found a real bug
+   there.
+
+*Cut:* no hold invoices or refunds (ADR-017 rejects them for v1), no
+name-to-rendezvous for spoken codes, no anonymous payment credentials, no
+DANE. *Exit for the whole item:* a stranger pairs with a named daemon end
+to end in `make release-smoke` and in the simulation; `make check` and the
+formal checks pass; the outside review question is recorded beside
+ADR-016's, since this is new cryptography too.
+
+### 2. Make the swarm exercise what it claims
+
+`docs/review/2026-11-02-dst-harness-review.md` has the findings, and
+`docs/architecture/sim.md` the measurements (recall 7 of 10, core mutation 29
+of 44, 70.7% of the runtime). The model says about 86% of swarm seeds never
+send a message, because `setup` doesn't pair. Start with the pairing prefix in
+`swarm.draw`, then narrow the excuses and the `Ok`-versus-store check, then the
+heal soak that reaches retransmit, then the quarantine op. Add a nonzero exit
+to `sim/swarm`. **Before fixing each false pass, build the mutant that shows
+it**; those scenarios are read from the code and unconfirmed. **Exit:**
+measured sends per seed reported by the swarm; retransmit and quarantine have
+non-zero calls under coverage; recall, mutation and coverage rerun and written
+into the arch doc. *Cut:* no driving of the real carrier or mist in the swarm,
+and no nightly job. Expect new production bugs; triage each as production,
+harness or policy.
+
+### 3. Close the core test gaps
+
+The survivors name them: the `<=` limits on payload, description and
+content type (R-class refusal exactly at a limit passes), the receipt in
+`AwaitingAccept`, `raise_budget`'s ceiling, `offer.expire`, `redeem`'s
+deadline, `recognise_retry`, `check_names`. Note that 18 of 62 written
+mutants were cut unrun. **Exit:** those mutants die in `packages/core`.
+
+### 4. Rewrite this file
+
+At the end of each body of work, and as each step of item 1 lands: a
+session can end at any point, so record what landed and what is next
+before moving on.
 
 ## Rulings already made
 
@@ -230,6 +259,11 @@ shape; the formatter must not raise** (ADR-012).
 joiner speaks first, confirmation is explicit both ways, the hand-off is a
 ticket, and three failed confirmations in a day close the path at that
 endpoint** (ADR-016 and its addenda).
+**A published name resolves to an intro endpoint, never to an invitation;
+the stranger who asks brings its own ticket, sealed to a hybrid intro key;
+the record is a DNSSEC-signed TXT verified from an RFC 9102 chain, with an
+HTTPS well-known fallback shown as such and unsigned DNS refused; admission
+is postage (L402 or proof of work), never approval** (ADR-017).
 **The license is MIT, and security reports go through GitHub's private reporting**
 (`LICENSE`, `SECURITY.md`).
 **One agent per daemon, a per-pairing message budget, a plaintext audit log, HTTP
@@ -251,9 +285,8 @@ None of these is unfinished work somebody forgot.
   still unscheduled.
 - **Weft on Hex.** Weft 0.4.7 is on GitHub; `gleam publish` needs the owner. Until
   then the packages pin weft by git ref.
-- **Spoken pairing codes** (Roasbeef/pondline#1): built on the branch, not
-  reviewed outside, not recommended. The follow-ups are listed above.
-- **Named intro endpoints** (Roasbeef/pondline#9): decided (ADR-017), not built.
+- **Spoken pairing codes** (Roasbeef/pondline#1): merged, not reviewed
+  outside, not recommended. The follow-ups are listed above.
 - **Initiator deniability** (Roasbeef/pondline#2): sketched for a CryptoProfileV2,
   which is also where `CT || PQSPK` goes into the HKDF info
   (`docs/crypto-profile-v1.md` §10).
@@ -283,7 +316,17 @@ Hazards that have cost real time here:
 - **`gleam` on this machine's `PATH` may be Loom's older copy**, which now refuses
   the tree with a version error. Put `~/tools/gleam-1.19.2` first. Don't
   `brew upgrade gleam` casually: it also moves Erlang and OpenSSL for every project.
-- **`sim/swarm` exits 0 whatever it finds.** Read its census, until item 1 fixes it.
+- **`sim/swarm` exits 0 whatever it finds.** Read its census, until item 2 fixes it.
+- **A divergence in the corpus is a harness bug until shown otherwise.** The
+  one seen on CI came from the idle probe (`sim_ffi:quiesce`), which now
+  scans every process twice; a new process type, a dirty NIF or a seam that
+  sends outside the runner's view is where to look next. Stress a seed with
+  busy loops loading every core, and write the loop's output straight to a
+  file: a `| tail` killed by `timeout` loses all of it.
+- **CI's bare Ubuntu step needs `archive.ubuntu.com`.** It failed twice on
+  2026-11-29 for that reason alone; read the log before blaming the branch.
+- **`site/build.sh` needs a recent pandoc** (`--syntax-highlighting`); this
+  machine's may be too old, so the Pages workflow is the check for site edits.
 - **doc-check's citation resolver accepts any line that mentions a symbol.** It moved
   `repeat` to a comment line, and a citation "fix" taken from its message was wrong.
   Check the target. It also doesn't scan `.tla` comments, so re-check those after
