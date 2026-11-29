@@ -13,11 +13,27 @@
 ////   shared counter, stretched to `n` bytes;
 //// - X25519 and Ed25519 key pairs derive the public key from a drawn secret
 ////   with the real curve arithmetic;
-//// - the KEM is the core fake's construction (no seeded ML-KEM exists in
-////   OTP; `crypto:generate_key(mlkem1024, [], Seed)` is refused), with the
-////   real key and ciphertext sizes: the secret key repeats a 32-byte seed to
-////   3168 bytes, the public key to 1568, and encapsulation masks a drawn
-////   shared secret with the seed.
+//// - the KEM is a fake (no seeded ML-KEM exists in OTP;
+////   `crypto:generate_key(mlkem1024, [], Seed)` is refused), with the real
+////   key and ciphertext sizes. The secret key repeats a 32-byte seed to
+////   3168 bytes. The public key is a well-formed FIPS 203 encapsulation key
+////   of 1568 bytes: four polynomials whose every 12-bit coefficient is
+////   below q = 3329, derived from the seed, then the seed itself as `rho`.
+////   Encapsulation masks a drawn shared secret with a hash of the whole
+////   public key it was given, and decapsulation rebuilds the public key from
+////   the seed and unmasks with its hash.
+////
+////   Both halves of that shape are load-bearing for the spoken-code path
+////   (ADR-016). OQUAKE's ML-BUA-sKEM Kemeleon-encodes the public key
+////   (`core/crypto/kemeleon`), which refuses a coefficient of 3329 or more,
+////   so a key of repeated random bytes would fail an honest run for a
+////   harness reason. And OQUAKE masks only `ut`, the polynomials, with the
+////   password and sends `rho` in the clear, so the encapsulation must depend
+////   on the polynomials: a peer who unmasks `ut` under a wrong password
+////   encapsulates to a different key, and its shared secret decapsulates to
+////   an unrelated value, as ML-KEM's implicit rejection would give. A fake
+////   that read only `rho` would let a misheard code agree on the OQUAKE
+////   secret, and the run would fail only because CPace's key differs.
 ////
 //// - ML-DSA-65 is faked the same way and for a second reason: OpenSSL's
 ////   ML-DSA signing is hedged, so even a seeded key would sign differently
@@ -68,7 +84,7 @@ pub fn new(seed: BitArray, label: String) -> Suite {
     ed25519_verify: primitives.ed25519_verify,
     kem_keypair: fn() {
       let kem_seed = draw(32)
-      #(repeat(kem_seed, 99), repeat(kem_seed, 49))
+      #(repeat(kem_seed, 99), encapsulation_key(kem_seed))
     },
     kem_encapsulate: fn(public) { encapsulate(public, draw(32)) },
     kem_decapsulate: decapsulate,
@@ -166,30 +182,80 @@ fn repeat(chunk: BitArray, times: Int) -> BitArray {
   })
 }
 
-/// The fake KEM's encapsulation: the shared secret masked with the seed the
-/// public key carries, repeated to the real ciphertext size.
+/// The size of an ML-KEM-1024 encapsulation key, and of a ciphertext.
+const kem_public_bytes = 1568
+
+/// The size of an ML-KEM-1024 decapsulation key in OpenSSL's form.
+const kem_secret_bytes = 3168
+
+/// The fake ML-KEM-1024 encapsulation key of a seed, in FIPS 203's
+/// `ByteEncode_12` form: 1024 coefficients, two to every three bytes, each
+/// below q = 3329 so Kemeleon encodes and decodes it unchanged, then the
+/// seed as `rho`. The coefficients are a function of the seed alone.
+fn encapsulation_key(kem_seed: BitArray) -> BitArray {
+  let block = primitives.sha256(<<"sim-mlkem-ek":utf8, kem_seed:bits>>)
+
+  // Each pair of coefficients is two 16-bit words of the block, offset by
+  // their position and reduced below the modulus, packed as FIPS 203 packs
+  // them: the first in the low byte and the middle byte's low nibble.
+  let polynomials =
+    int.range(from: 0, to: 512, with: <<>>, run: fn(acc, pair) {
+      let first = coefficient(block, 2 * pair)
+      let second = coefficient(block, 2 * pair + 1)
+      let low = first % 256
+      let middle = first / 256 + 16 * { second % 16 }
+      let high = second / 16
+      <<acc:bits, low, middle, high>>
+    })
+
+  <<polynomials:bits, kem_seed:bits>>
+}
+
+/// The `index`th coefficient a block stands for: one of its sixteen 16-bit
+/// words, chosen by the index, plus the index, modulo 3329.
+fn coefficient(block: BitArray, index: Int) -> Int {
+  // The slice is always two bytes of a 32-byte block.
+  let word = case bit_array.slice(block, index % 16 * 2, 2) {
+    Ok(<<value:size(16)>>) -> value
+    _ -> 0
+  }
+
+  { word + index } % 3329
+}
+
+/// The mask a shared secret is hidden under for one public key: a hash of
+/// every byte of the key, so a key whose polynomials differ by one bit
+/// masks differently.
+fn kem_mask(public: BitArray) -> BitArray {
+  primitives.sha256(<<"sim-mlkem-ct":utf8, public:bits>>)
+}
+
+/// The fake KEM's encapsulation: the shared secret masked with the public
+/// key's hash, repeated to the real ciphertext size. Any key of the right
+/// length is accepted, as ML-KEM accepts any key that passes its modulus
+/// check.
 fn encapsulate(
   public: BitArray,
   shared: BitArray,
 ) -> Result(#(BitArray, BitArray), Nil) {
-  use kem_seed <- result.try(bit_array.slice(public, 0, 32))
-  use Nil <- result.try(sized(public, 1568))
+  use Nil <- result.try(sized(public, kem_public_bytes))
 
-  Ok(#(shared, repeat(xor(shared, kem_seed), 49)))
+  Ok(#(shared, repeat(xor(shared, kem_mask(public)), 49)))
 }
 
-/// The fake KEM's decapsulation: unmask with the seed the secret key
-/// carries.
+/// The fake KEM's decapsulation: rebuild the public key from the seed the
+/// secret key carries and unmask with its hash. A ciphertext made for any
+/// other public key unmasks to an unrelated value, never an error.
 fn decapsulate(
   secret: BitArray,
   ciphertext: BitArray,
 ) -> Result(BitArray, Nil) {
-  use Nil <- result.try(sized(secret, 3168))
-  use Nil <- result.try(sized(ciphertext, 1568))
+  use Nil <- result.try(sized(secret, kem_secret_bytes))
+  use Nil <- result.try(sized(ciphertext, kem_public_bytes))
   use kem_seed <- result.try(bit_array.slice(secret, 0, 32))
   use masked <- result.try(bit_array.slice(ciphertext, 0, 32))
 
-  Ok(xor(masked, kem_seed))
+  Ok(xor(masked, kem_mask(encapsulation_key(kem_seed))))
 }
 
 /// `Ok` when `bytes` is exactly `size` bytes, as the real KEM requires.
