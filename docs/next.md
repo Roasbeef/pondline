@@ -60,13 +60,23 @@ on three yields in a row, then confirmed only the *registered*
 processes. The statistic is summed over the run queues without a lock,
 so a process moving between schedulers can be missed, and the op
 process that runs `invite_code` is not registered, so the confirmation
-never looked at it. The fix, in progress in the working tree: confirm
-with two passes over *every* process (`erlang:processes()`), each
-process `waiting` and the `{pid, reductions}` lists identical between
-passes. Reading a process's status does not change its reductions;
-checked by a probe. The `Scan` parameter is gone. Still to do: time the
-corpus with the fix (about 1.5 ms a step, about 1,000 steps a seed),
-hammer seed 18 under CPU load, run `make check`, push, and watch CI.
+never looked at it.
+
+Fix (commit `sim: confirm quiescence over every process`): the check now
+makes two passes over *every* process, requiring each to be `waiting`
+with an identical `{pid, reductions}` list in both passes. Reading a
+process's status does not change its reductions; a probe checked this.
+A cheaper check, comparing total VM reductions against the caller's own,
+was tried and rejected: the delta swings by thousands even on a quiet VM.
+Cost: the sim tests went from 14 s to 106 s, and a run from about 0.2 s
+to 1–2 s, so swarm campaigns are about seven times slower. `make check`
+with the fix exits 0 on a clean worktree (11 min). The old failure was not
+reproduced locally: the first loop's output was lost to a pipe killed by
+`timeout`. A stress run of seed 18 under CPU load on the fix is in
+progress. If the cost is unwelcome, two options: confirm over
+registered processes plus those the run spawned (about 20 % cheaper), or
+register op processes and runs' tasks so the old cheap scan sees them
+(fragile: every new unregistered process reopens the gap).
 Until CI is green on both platforms, PR #11 should not merge.
 
 Otherwise nothing. Branches `logging`, `formal-tla`, `formal-crypto`, `join-secret`,
