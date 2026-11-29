@@ -72,8 +72,13 @@ Cost: the sim tests went from 14 s to 106 s, and a run from about 0.2 s
 to 1–2 s, so swarm campaigns are about seven times slower. `make check`
 with the fix exits 0 on a clean worktree (11 min). The old failure was not
 reproduced locally: the first loop's output was lost to a pipe killed by
-`timeout`. A stress run of seed 18 under CPU load on the fix is in
-progress. If the cost is unwelcome, two options: confirm over
+`timeout`. On the fix, 30 double runs of seed 18 with six busy loops
+loading four cores all matched. On Linux CI (run 46240079527) with the
+fix, `make check` passed in full, the sim's tests in about 2 min 10 s.
+That job then failed only in the bare-Ubuntu release-smoke step, because
+`apt` could not reach `archive.ubuntu.com`, a runner network outage. The
+session's GitHub integration may not re-run jobs (403), so a fresh push or
+a re-run from the Actions page is what turns it green. If the cost is unwelcome, two options: confirm over
 registered processes plus those the run spawned (about 20 % cheaper), or
 register op processes and runs' tasks so the old cheap scan sees them
 (fragile: every new unregistered process reopens the gap).
