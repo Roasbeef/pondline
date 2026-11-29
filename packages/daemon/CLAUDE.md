@@ -541,7 +541,14 @@ Invariants:
   joiner tests; refunding an interfered `m4` wait fails the interference
   test; the inviter recording after its close (the old order) fails the
   kill, restart, abandon and refused-reservation tests; dropping either
-  release fails the honest pairing; dropping the store's cap check fails
+  release fails the honest pairing; treating an engine error on a
+  reservation as success fails the three reservation-fault tests
+  (`a_joiner_whose_reservation_fails_before_apply_never_sends_m3_test`,
+  `a_joiner_whose_reservation_applies_then_fails_is_refused_and_counted_test`,
+  `an_inviter_whose_reservation_fails_before_apply_sends_no_m4_test`), and
+  a release whose failure crashes fails
+  `a_failed_release_leaves_the_pairing_and_the_row_test`; dropping the
+  store's cap check fails
   both store cap tests and both driver cap tests; and splitting the count
   and the insert into two transactions (with the window widened) fails
   `concurrent_reservations_never_pass_the_cap_test`. The other rules'
@@ -557,12 +564,12 @@ Invariants:
   their slots to the mailbox's expiry (at most `limits.rendezvous_seconds`),
   and a caller waiting in `await_code` hears `NotFound` or `Unavailable`,
   not an ending; an honest run that stalls after reserving its guess is
-  counted (the accepted cost of a bound that holds through crashes), and
-  no test drives an engine fault on the reservation itself (the `ledger`
-  maps it to a refusal); the simulation's `seed.job_kinds` does not include
-  the rendezvous jobs (`RendezvousFailures`, `ReserveRendezvousGuess`,
-  `ReleaseRendezvousGuess`); no outside cryptographer has reviewed the
-  exchange.
+  counted (the accepted cost of a bound that holds through crashes),
+  which includes a reservation that applied and then failed, refused by the
+  `ledger` with its row left standing (`pairing_code_test`, the engine
+  fault tests); the simulation reaches the rendezvous jobs only through
+  its own engine fault op, not `seed.job_kinds`; no outside cryptographer
+  has reviewed the exchange.
 
 ## Simulation seams
 

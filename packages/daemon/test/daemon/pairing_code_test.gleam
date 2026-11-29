@@ -403,6 +403,162 @@ pub fn concurrent_codes_spend_at_most_the_cap_test() {
   let _ = node.stop(b)
 }
 
+// ------------------------------------------------------------ engine faults
+
+/// A daemon with no faults, and the path of its database.
+fn start_honest(mailbox: support.Mailbox) -> #(api.Daemon, String) {
+  let #(daemon, settings) = support.start_daemon(mailbox)
+
+  #(daemon, settings.state_dir <> "/daemon.db")
+}
+
+/// A daemon on a fresh state directory whose engine answers `fate` for the
+/// one job kind `only` and runs every other job normally, so a test faults
+/// the reservation or the release and nothing else, and on one side only.
+fn start_faulted(
+  mailbox: support.Mailbox,
+  only: engine.JobKind,
+  fate: engine.JobFate,
+) -> #(api.Daemon, String) {
+  let directory = support.fresh("faulted_state")
+  let settings =
+    config.Config(
+      ..support.daemon_config(mailbox, directory),
+      engine_faults: Some(fn(kind) {
+        case kind == only {
+          True -> fate
+          False -> engine.Apply
+        }
+      }),
+    )
+  let assert Ok(daemon) = node.start(settings)
+
+  #(daemon, directory <> "/daemon.db")
+}
+
+/// A joiner whose reservation fails before it applies spends nothing: the
+/// run ends `Stalled`, the row was never written, and `m3` (which carries
+/// `confirm_J`) is never sent. The inviter, shown no `m3`, judges nothing:
+/// it ends `Stalled` rather than `ConfirmationFailed` and its own count
+/// does not grow.
+pub fn a_joiner_whose_reservation_fails_before_apply_never_sends_m3_test() {
+  let mailbox = support.start_mailbox()
+  let #(a, _) = support.start_daemon(mailbox)
+  let #(b, b_database) =
+    start_faulted(
+      mailbox,
+      engine.ReserveRendezvousGuess,
+      engine.FailBeforeApply,
+    )
+
+  let assert Ok(invited) = api.invite_code(a, "faulted", offer.AutoApprove, 5)
+
+  assert api.accept_code(b, misheard(invited.code), None, "x", None)
+    == Ok(api.Stalled)
+  assert api.await_code(a, invited.run) == Ok(api.Stalled)
+
+  assert rows(b_database, "rendezvous_failures") == 0
+  assert failures(b, mailbox) == 0
+  assert failures(a, mailbox) == 0
+  assert api.contacts(b) == Ok([])
+  assert rows(mailbox.path, "rendezvous") == 0
+
+  let _ = node.stop(a)
+  let _ = node.stop(b)
+}
+
+/// A joiner whose reservation commits and then reports failure
+/// (`ApplyThenFail`) cannot tell that from a failure before the apply, so
+/// the run treats it as a refusal: `Stalled`, no `m3`, the inviter judges
+/// nothing. The committed row stays counted, one row for a guess never
+/// spent. That over-count is the conservative direction ADR-016's addendum
+/// of 2026-11-28 accepts, and it is asserted here so a change to it is a
+/// decision and not an accident.
+pub fn a_joiner_whose_reservation_applies_then_fails_is_refused_and_counted_test() {
+  let mailbox = support.start_mailbox()
+  let #(a, _) = support.start_daemon(mailbox)
+  let #(b, b_database) =
+    start_faulted(mailbox, engine.ReserveRendezvousGuess, engine.ApplyThenFail)
+
+  let assert Ok(invited) = api.invite_code(a, "lost ack", offer.AutoApprove, 5)
+
+  assert api.accept_code(b, misheard(invited.code), None, "x", None)
+    == Ok(api.Stalled)
+  assert api.await_code(a, invited.run) == Ok(api.Stalled)
+
+  assert rows(b_database, "rendezvous_failures") == 1
+  assert failures(b, mailbox) == 1
+  assert failures(a, mailbox) == 0
+  assert api.contacts(b) == Ok([])
+
+  let _ = node.stop(a)
+  let _ = node.stop(b)
+}
+
+/// An inviter whose reservation fails before it applies never judges the
+/// joiner's `m3`, so it never calls `inviter_release` and sends no `m4`:
+/// the inviter ends `Stalled` with no row, and the joiner, which reserved
+/// honestly and sent `m3`, hears no `m4`, ends `ConfirmationFailed` (its
+/// guess was spent as far as it can tell), pairs with nothing and keeps its
+/// one counted row.
+pub fn an_inviter_whose_reservation_fails_before_apply_sends_no_m4_test() {
+  let mailbox = support.start_mailbox()
+  let #(a, a_database) =
+    start_faulted(
+      mailbox,
+      engine.ReserveRendezvousGuess,
+      engine.FailBeforeApply,
+    )
+  let #(b, b_database) = start_honest(mailbox)
+
+  let assert Ok(invited) = api.invite_code(a, "faulted", offer.AutoApprove, 5)
+
+  // The joiner sent `m3` and hears no `m4` before the inviter closes the
+  // slot; a run that reserved its guess and sent `m3` is always counted.
+  assert api.accept_code(b, invited.code, None, "x", None)
+    == Ok(api.ConfirmationFailed)
+  assert api.await_code(a, invited.run) == Ok(api.Stalled)
+
+  assert rows(a_database, "rendezvous_failures") == 0
+  assert failures(a, mailbox) == 0
+  assert rows(b_database, "rendezvous_failures") == 1
+  assert api.contacts(a) == Ok([])
+  assert api.contacts(b) == Ok([])
+
+  let _ = node.stop(a)
+  let _ = node.stop(b)
+}
+
+/// A release the engine cannot make is ignored. After an honest pairing
+/// whose joiner-side release fails before it applies, both daemons still
+/// pair and the joiner keeps its row, one counted guess that was in fact
+/// verified: the safe direction, since a release never uncounts by mistake.
+/// The inviter, whose release ran, holds none.
+pub fn a_failed_release_leaves_the_pairing_and_the_row_test() {
+  let mailbox = support.start_mailbox()
+  let #(a, a_database) = start_honest(mailbox)
+  let #(b, b_database) =
+    start_faulted(
+      mailbox,
+      engine.ReleaseRendezvousGuess,
+      engine.FailBeforeApply,
+    )
+
+  let assert Ok(invited) = api.invite_code(a, "honest", offer.AutoApprove, 5)
+
+  let assert Ok(api.Paired(contact: Some(at_b))) =
+    api.accept_code(b, invited.code, None, "inviter", None)
+  assert api.await_code(a, invited.run) == Ok(api.Paired(contact: None))
+  assert active(b) == at_b
+  let _ = active(a)
+
+  assert rows(b_database, "rendezvous_failures") == 1
+  assert rows(a_database, "rendezvous_failures") == 0
+
+  let _ = node.stop(a)
+  let _ = node.stop(b)
+}
+
 // ----------------------------------------------------------------- restart
 
 /// A daemon stopped mid-run loses the run: after a restart the run is
