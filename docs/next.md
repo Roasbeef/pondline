@@ -120,11 +120,11 @@ has run over a real Tor network.
 - That Elligator 2's output lies on the curve is tested, not proved. The
   Lean project has no dependencies, and the proof needs finite-field theory
   at the level of Mathlib.
-- Engine failures on a reservation are mapped to a refusal but driven by
-  no daemon test and modelled by neither P nor TLA+; the simulation's engine
-  fault op does reach them.
-- The prompt for a code echoes what is typed and has no test. A pairing
-  registry restart loses its runs and leaves their slots to expire.
+- Engine failures on a reservation are tested in the daemon and reached by
+  the simulation's engine fault op, but modelled by neither P nor TLA+.
+- The code prompt hides what is typed (OTP's raw terminal mode); the raw
+  read itself is checked by hand under a pseudo-terminal, not by a test. A
+  pairing registry restart loses its runs and leaves their slots to expire.
 - A claim carries no credential, so a stranger who guesses a live nameplate
   (one chance in a thousand per try at most) spends that code.
 - Named intro endpoints by DNS (Roasbeef/pondline#9) are decided in
