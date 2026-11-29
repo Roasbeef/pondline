@@ -53,9 +53,21 @@ runner found nothing ready, moved time to the provisioner's timer at
 1000, and released that instead. So `ffi_vm.quiesce` declared the VM idle
 while `api.invite_code`'s op process was still between `BlobStored` and
 its `OpenRendezvous` request. macOS passed, and local double runs had
-passed. Being worked: reproduce the failure under CPU load, find the work
-the idle probe cannot see, fix the probe or the seam, and add a guard.
-Until then, PR #11 should not merge.
+passed.
+
+Diagnosis: `sim_ffi:quiesce` trusted `total_active_tasks_all` reading 1
+on three yields in a row, then confirmed only the *registered*
+processes. The statistic is summed over the run queues without a lock,
+so a process moving between schedulers can be missed, and the op
+process that runs `invite_code` is not registered, so the confirmation
+never looked at it. The fix, in progress in the working tree: confirm
+with two passes over *every* process (`erlang:processes()`), each
+process `waiting` and the `{pid, reductions}` lists identical between
+passes. Reading a process's status does not change its reductions;
+checked by a probe. The `Scan` parameter is gone. Still to do: time the
+corpus with the fix (about 1.5 ms a step, about 1,000 steps a seed),
+hammer seed 18 under CPU load, run `make check`, push, and watch CI.
+Until CI is green on both platforms, PR #11 should not merge.
 
 Otherwise nothing. Branches `logging`, `formal-tla`, `formal-crypto`, `join-secret`,
 `crypto-findings`, `dst-judge`, `pkg-docs` and `gleam-latest` are all merged, and
