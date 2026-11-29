@@ -2,7 +2,8 @@
 #
 # Prove a built (or installed) Pondline release runs on its own: one
 # mailbox and two daemons on loopback, paired, one message sent and
-# received, everything through the release's launchers in an environment
+# received, then a spoken-code pairing (ADR-016) of a third daemon, then a
+# misheard code refused, everything through the release's launchers in an environment
 # with no Erlang, Gleam, Rust or Homebrew reachable.
 #
 #   scripts/release-smoke.sh                  # build/release/<platform>/pondline
@@ -26,7 +27,18 @@
 #      the ticket from standard input (ADR-009), A approves, both become
 #      active;
 #   7. B sends one payload from standard input, A receives the same bytes;
-#   8. every process stops on SIGTERM.
+#   8. spoken-code pairing: a third daemon C, which has paired with nobody,
+#      joins A by a code. A runs `invite create --code --auto-approve` in the
+#      background, the script reads the code from its private output file,
+#      C redeems it from standard input, both commands exit 0, both sides
+#      list the other as active and C's payload reaches A byte for byte;
+#   9. a misheard code: with one word replaced, both sides exit 5
+#      (confirmation_failed) and neither gains a contact;
+#  10. every process stops on SIGTERM.
+#
+# The spoken code is a secret (the words are the PAKE password). It travels
+# from A's output file to C's standard input through a shell variable, is
+# never printed, never in argv, and is sed out of any file shown on failure.
 #
 # Every program runs under `env -i` with PATH=/usr/bin:/bin, so neither an
 # installed Erlang nor anything from Homebrew can stand in for the bundle.
@@ -139,6 +151,59 @@ wait_for() {
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 0.2
   done
+}
+
+# A process that exited stays a zombie until this shell reaps it, so
+# "stopped" means gone or a zombie, not merely unsignalable.
+stopped() {
+  local state
+  state=$(ps -o stat= -p "$1" 2>/dev/null) || return 0
+  case $state in Z*) return 0 ;; *) return 1 ;; esac
+}
+
+# A background command whose output files are private (0600), for programs
+# that print a secret. Standard input is this function's own, so a caller
+# feeds it with a here-string; its pid is in LAST_PID. The files exist
+# before the command runs so they never have a wider mode.
+spawn_private() {
+  local out=$1 err=$2
+  shift 2
+  (umask 077; : >"$T/$out"; : >"$T/$err")
+  (umask 077; exec env -i HOME="$T" PATH=/usr/bin:/bin "$@") \
+    >"$T/$out" 2>"$T/$err" <&0 &
+  LAST_PID=$!
+  PIDS="$PIDS $LAST_PID"
+}
+
+# Wait for a spawn_private command to exit within `limit` seconds and leave
+# its exit status in RC. On expiry it is killed and the run fails: a hang
+# here is a failure, not a stalled CI job.
+await_exit() {
+  local pid=$1 limit=$2 what=$3
+  if ! wait_for "$limit" stopped "$pid"; then
+    kill -KILL "$pid" 2>/dev/null || true
+    fail_with_files "$what did not finish within ${limit}s"
+  fi
+  RC=0
+  wait "$pid" || RC=$?
+  PIDS=${PIDS/ $pid/}
+}
+
+# The code's spelling, kept out of every message. `die` prints no file; this
+# one shows the private output files with the code sed out of them.
+CODE=""
+HEARD=""
+fail_with_files() {
+  printf '[%3ds] FAIL %s\n' $((SECONDS - START)) "$1" >&2
+  local f
+  for f in "$T"/code-*.out "$T"/code-*.err; do
+    [ -f "$f" ] || continue
+    echo "--- $(basename "$f") (code redacted)" >&2
+    # An unset pattern would be `s//<code>/`, which matches nothing useful
+    # and errors, so an unset code is replaced by one that cannot occur.
+    tail -n 20 "$f" | sed -e "s/${CODE:-@none@}/<code>/g" -e "s/${HEARD:-@none@}/<code>/g" >&2
+  done
+  exit 1
 }
 
 pondline() { scrubbed "$PONDLINE" "$@"; }
@@ -270,15 +335,86 @@ MB_STATUS=$(mailbox status --db "$T/mailbox.db" --json) || die "mailbox status -
 echo "$MB_STATUS" | grep -q '"grants":2' || die "mailbox status missing grants=2: $MB_STATUS"
 step "ok   B sent ${#PAYLOAD} bytes by petname; A received same bytes; mailbox status verified"
 
-# ---------------------------------------------------------------- 8. stop
+# ------------------------------------------- 8. spoken-code pairing
 
-# A process that exited stays a zombie until this shell reaps it, so
-# "stopped" means gone or a zombie, not merely unsignalable.
-stopped() {
-  local state
-  state=$(ps -o stat= -p "$1" 2>/dev/null) || return 0
-  case $state in Z*) return 0 ;; *) return 1 ;; esac
+# C has paired with nobody, so this is a first pairing between A and C, and
+# it is the same mailbox. C is set up as B is, with a file grant.
+mailbox grant --db "$T/mailbox.db" --queues 20 --out "$T/c.cap" >/dev/null || die "grant C"
+mkdir -m 700 "$T/c"
+spawn "daemon-c.log" "$PONDLINE" daemon --state-dir "$T/c" \
+  --mailbox "$ADDR" --provision-file "$T/c.cap" --carrier loopback
+wait_for 30 grep -q '^ready ' "$T/daemon-c.log" || die "daemon c did not start"
+
+# `invite create --code` prints the code alone on standard output the moment
+# the daemon answers, then keeps running until the pairing ends. The script
+# reads that one line and keeps it in a variable only.
+spawn_private code-a.out code-a.err "$PONDLINE" invite create \
+  --description "agent C" --budget 10 --auto-approve --code </dev/null
+INVITE_PID=$LAST_PID
+wait_for 30 grep -q . "$T/code-a.out" || fail_with_files "invite create --code printed no code within 30s"
+CODE=$(head -n 1 "$T/code-a.out")
+printf '%s\n' "$CODE" | grep -Eq '^[0-9]{6}-[a-z]+-[a-z]+-[a-z]+$' \
+  || fail_with_files "invite create --code printed something that is not a code"
+
+spawn_private code-c.out code-c.err "$PONDLINE" invite accept --state-dir "$T/c" \
+  --code --stdin --description "agent A" --budget 10 <<<"$CODE"
+await_exit "$LAST_PID" 90 "invite accept --code"
+[ "$RC" -eq 0 ] || fail_with_files "invite accept --code exited $RC, want 0"
+await_exit "$INVITE_PID" 60 "invite create --code"
+[ "$RC" -eq 0 ] || fail_with_files "invite create --code exited $RC, want 0"
+
+phase_of() {
+  pondline contacts list --state-dir "$1" | awk -v name="$2" '
+    index($0, name) { for (i = 1; i <= NF; i++) if ($i == "active" || $i == "pending_approval") { print $i; exit } }'
 }
+code_active() {
+  [ "$(phase_of "$T/.pondline" "agent C")" = active ] && [ "$(phase_of "$T/c" "agent A")" = active ]
+}
+wait_for 60 code_active || fail_with_files "the spoken-code pairing did not become active on both sides"
+
+CODE_PAYLOAD="smoke code $VERSION $COMMIT $$"
+printf '%s' "$CODE_PAYLOAD" | pondline send --state-dir "$T/c" --contact "agent A" --stdin \
+  >/dev/null || die "send by petname from C"
+got=$(pondline receive --contact "agent C" --raw --wait 30 2>"$T/receive-c.err") \
+  || die "receive from C by petname"
+[ "$got" = "$CODE_PAYLOAD" ] || die "A received '$got' from C, C sent '$CODE_PAYLOAD'"
+step "ok   spoken code: A and C paired (auto-approved, both exit 0, both active); C sent ${#CODE_PAYLOAD} bytes, A received same bytes"
+
+# ------------------------------------------------------- 9. misheard code
+
+# A fresh code, and the joiner types the last word wrong: another word that
+# is on the BIP-39 list, so the local decoder accepts it and the mismatch
+# is found by the PAKE, which is the case confirmation_failed is for.
+contacts_count() { pondline contacts list --state-dir "$1" | wc -l | tr -d ' '; }
+A_BEFORE=$(contacts_count "$T/.pondline")
+C_BEFORE=$(contacts_count "$T/c")
+
+spawn_private code-a2.out code-a2.err "$PONDLINE" invite create \
+  --description "agent C2" --budget 10 --auto-approve --code </dev/null
+INVITE_PID=$LAST_PID
+wait_for 30 grep -q . "$T/code-a2.out" || fail_with_files "second invite create --code printed no code within 30s"
+CODE=$(head -n 1 "$T/code-a2.out")
+LAST_WORD=${CODE##*-}
+WRONG=abandon
+[ "$LAST_WORD" != "$WRONG" ] || WRONG=ability
+HEARD="${CODE%-*}-$WRONG"
+[ "$HEARD" != "$CODE" ] || fail_with_files "could not derive a misheard code"
+
+spawn_private code-c2.out code-c2.err "$PONDLINE" invite accept --state-dir "$T/c" \
+  --code --stdin --description "agent A2" --budget 10 <<<"$HEARD"
+await_exit "$LAST_PID" 90 "invite accept --code with a misheard code"
+[ "$RC" -eq 5 ] || fail_with_files "misheard accept exited $RC, want 5"
+await_exit "$INVITE_PID" 60 "invite create --code after a misheard accept"
+[ "$RC" -eq 5 ] || fail_with_files "invite create after a misheard accept exited $RC, want 5"
+
+[ "$(contacts_count "$T/.pondline")" = "$A_BEFORE" ] || fail_with_files "A gained a contact from a misheard code"
+[ "$(contacts_count "$T/c")" = "$C_BEFORE" ] || fail_with_files "C gained a contact from a misheard code"
+CODE=""
+HEARD=""
+step "ok   misheard code: both sides exit 5 (confirmation_failed), no new contact on either"
+
+# ---------------------------------------------------------------- 10. stop
+
 for pid in $PIDS; do kill -TERM "$pid"; done
 for pid in $PIDS; do
   wait_for 10 stopped "$pid" || die "process $pid did not stop on SIGTERM"
@@ -290,5 +426,5 @@ PIDS=""
 if ps -axww -o command= | grep -F -- "$T/" | grep -v grep >/dev/null; then
   die "a process using $T outlived the stop"
 fi
-step "ok   mailbox and both daemons stopped on SIGTERM"
+step "ok   mailbox and all three daemons stopped on SIGTERM"
 step "PASS release smoke ($((SECONDS - START))s)"

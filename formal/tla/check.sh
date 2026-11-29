@@ -3,7 +3,10 @@
 # compares each result with what that configuration is meant to show. A
 # model of the current design must pass; a mutant must fail on the named
 # invariant; the pre-ef9d5c2 fetcher must fail its liveness property
-# (closed_queue_unacked).
+# (closed_queue_unacked); and each RendezvousGuessPre* recall, the failure
+# accounting as it was before reserve-before-the-guess, must fail on the
+# invariant that found it. Rendezvous.tla and RendezvousGuess.tla are plain
+# TLA+ and need no translation.
 # Anything else (an unexpected violation, a deadlock, a TLC error) fails
 # the script.
 #
@@ -43,6 +46,27 @@ Fetcher FetcherMutNoDrain NothingOwedAtRest
 Fetcher FetcherMutDrainOnly liveness
 Fetcher FetcherMutBatch NoAckBeforeCommit
 Fetcher FetcherMutBatchStore StoreAckConsistent
+Rendezvous Rendezvous pass
+Rendezvous RendezvousPlates pass
+Rendezvous RendezvousLive pass
+Rendezvous RendezvousMutReplace FirstClaimStands
+Rendezvous RendezvousMutUnchecked PlateUnique
+Rendezvous RendezvousMutNoCap LiveCap
+Rendezvous RendezvousMutNoExpiry NoUseAfterExpiry
+Rendezvous RendezvousMutOrphan MessagesStayInSlot
+Rendezvous RendezvousMutGoneRetry liveness
+RendezvousGuess RendezvousGuess pass
+RendezvousGuess RendezvousGuessFaults pass
+RendezvousGuess RendezvousGuessFaultsParallel pass
+RendezvousGuess RendezvousGuessPreJoinerSend GuessCounted
+RendezvousGuess RendezvousGuessPreJoinerInterfere GuessCounted
+RendezvousGuess RendezvousGuessPreInviterCrash GuessCounted
+RendezvousGuess RendezvousGuessPreInviterAbandon GuessCounted
+RendezvousGuess RendezvousGuessPreParallel GuessBound
+RendezvousGuess RendezvousGuessMutSplit GuessBound
+RendezvousGuess RendezvousGuessMutRefundAny GuessCounted
+RendezvousGuess RendezvousGuessMutNoRefund PairedLeavesNoRow
+RendezvousGuess RendezvousGuessMutAnyStep OneStepPerIndex
 '
 
 for spec in Scheduler Fetcher; do
@@ -58,7 +82,7 @@ done
 classify() {
     if grep -q '^Error: Invariant .* is violated' "$1"; then
         sed -n 's/^Error: Invariant \(.*\) is violated.*/\1/p' "$1" | head -1
-    elif grep -q 'Temporal properties were violated' "$1"; then
+    elif grep -Eq 'Temporal properties were violated|Temporal property .* was violated' "$1"; then
         echo liveness
     elif grep -q 'Deadlock reached' "$1"; then
         echo deadlock
@@ -69,7 +93,9 @@ classify() {
     fi
 }
 
-echo "$plan" | while read -r spec cfg expect; do
+# The loop runs in a subshell of the pipeline; it marks its own end, so a
+# loop that dies part way (a signal, a killed TLC) cannot read as green.
+echo "$plan" | { while read -r spec cfg expect; do
     [ -z "$spec" ] && continue
 
     # Run only the configurations named on the command line, if any.
@@ -82,8 +108,11 @@ echo "$plan" | while read -r spec cfg expect; do
     fi
 
     out="$meta/$cfg.out"
+    # -noGenerateSpecTE keeps TLC from writing a trace-exploration spec
+    # (*_TTrace_*.tla and .bin) beside the model for every violation.
     java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$workers" \
-        -metadir "$meta/$cfg" -config "$cfg.cfg" "$spec.tla" > "$out" 2>&1
+        -noGenerateSpecTE -metadir "$meta/$cfg" -config "$cfg.cfg" \
+        "$spec.tla" > "$out" 2>&1
 
     got=$(classify "$out")
     states=$(sed -n 's/.* \([0-9][0-9]*\) distinct states found.*/\1/p' "$out" | tail -1)
@@ -103,14 +132,19 @@ echo "$plan" | while read -r spec cfg expect; do
         detail="distinct=$states depth=$depth trace=$trace"
     fi
 
-    printf '%-4s %-24s expect=%-18s got=%-18s %s time=%s\n' \
+    printf '%-4s %-34s expect=%-18s got=%-18s %s time=%s\n' \
         "$verdict" "$cfg" "$expect" "$got" "$detail" "$time"
 
     if [ "$verdict" = FAIL ]; then
         grep -E '^Error|violated|Deadlock' "$out" | head -5
         echo FAIL > "$meta/failed"
     fi
-done
+done; touch "$meta/complete"; }
+
+if [ ! -f "$meta/complete" ]; then
+    echo "check.sh: the run did not reach its last configuration"
+    exit 1
+fi
 
 if [ -f "$meta/failed" ]; then
     echo "check.sh: at least one configuration did not give its expected result"

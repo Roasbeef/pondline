@@ -6,53 +6,69 @@
 %% caller and says why each one has no pure alternative.
 -module(sim_ffi).
 
--export([term_digest/1, quiesce/2, quiet_logger/0, restore_logger/1, cells_new/1, cells_get/2, cells_put/3, cells_add/3,
+-export([term_digest/1, quiesce/1, quiet_logger/0, restore_logger/1, cells_new/1, cells_get/2, cells_put/3, cells_add/3,
          table_new/0, table_put/3, table_take/2, table_get/2, table_delete/1,
-         table_clear/1, unique/0, os_pid/0,
+         table_clear/1, table_size/1, unique/0, os_pid/0,
          monotonic_us/0, registered_role/1, supervisor_children/1,
          install_sink/0, sink_lines/1, uninstall_sink/1, active_tasks/0]).
 
 %% Waits until no process or port but the caller is runnable or running,
 %% across three yields in a row, and then confirms it process by process.
-%% The scheduler statistics do not count a process while it executes a
-%% dirty NIF (every SQLite call, and the code loader's file reads), so the
-%% cheap probe alone can declare quiescence while a commit is still
-%% running. The confirmation reads the status of every registered process
-%% (`registered`): the engines and the coordinator, the only processes
-%% that hold a SQLite connection during a run, are registered, and so are
-%% the code server and the loader. `every` reads every process,
-%% which `erlang:processes()` makes cost half a millisecond, so the runner
-%% asks for it only after it kills something, when an unregistered process
-%% (a lock closing its file) may still be in a NIF. Gives up after MaxSpins
-%% yields.
-quiesce(MaxSpins, Scan) -> quiesce(0, 0, MaxSpins, Scan =:= every).
+%%
+%% The scheduler statistics are a hint and never the verdict. They do not
+%% count a process while it executes a dirty NIF (every SQLite call, and the
+%% code loader's file reads), and they are summed over the run queues
+%% without a lock, so a process moving between schedulers can be missed on
+%% one read. Under load that can happen on three reads in a row: CI once
+%% saw an op process, between a mailbox answer and its next request, read
+%% as idle, and virtual time jumped past the request it was about to make.
+%%
+%% The confirmation reads every process's status and reductions twice, and
+%% passes only if every process was waiting in both passes and the two
+%% passes are identical. A process that ran between its two reads has more
+%% reductions, and a process woken in between by one that then went back
+%% to waiting is either still runnable or has run, so a wake-up that lands
+%% between two reads of one pass cannot hide. A process spawned or ended
+%% in between changes the list. Reading a process's status does not run
+%% it, so a quiet VM gives two equal passes. Two passes over every process
+%% cost about a millisecond and a half per step; the old confirmation read
+%% only the registered processes unless the runner had just killed
+%% something, which left out the op processes and the runs' tasks, and that
+%% was the gap. Gives up after MaxSpins yields.
+quiesce(MaxSpins) -> quiesce(0, 0, MaxSpins).
 
-quiesce(_Stable, Spins, Max, _Deep) when Spins >= Max -> {error, nil};
-quiesce(Stable, Spins, Max, Deep) when Stable >= 3 ->
-    case all_waiting(self(), Deep) of
+quiesce(_Stable, Spins, Max) when Spins >= Max -> {error, nil};
+quiesce(Stable, Spins, Max) when Stable >= 3 ->
+    case confirmed(self()) of
         true -> {ok, Spins};
-        false -> erlang:yield(), quiesce(0, Spins + 1, Max, Deep)
+        false -> erlang:yield(), quiesce(0, Spins + 1, Max)
     end;
-quiesce(Stable, Spins, Max, Deep) ->
+quiesce(Stable, Spins, Max) ->
     erlang:yield(),
     case erlang:statistics(total_active_tasks_all) of
-        1 -> quiesce(Stable + 1, Spins + 1, Max, Deep);
-        _ -> quiesce(0, Spins + 1, Max, Deep)
+        1 -> quiesce(Stable + 1, Spins + 1, Max);
+        _ -> quiesce(0, Spins + 1, Max)
     end.
 
-all_waiting(Self, Deep) ->
-    Pids = case Deep of
-        true -> erlang:processes();
-        false -> [whereis(Name) || Name <- erlang:registered()]
-    end,
-    lists:all(fun(P) ->
-        P =:= Self orelse not is_pid(P) orelse
-            case erlang:process_info(P, status) of
-                {status, waiting} -> true;
-                undefined -> true;
-                _ -> false
-            end
-    end, Pids).
+%% Two identical passes in which every process but the caller was waiting.
+confirmed(Self) ->
+    First = pass(Self),
+    First =/= busy andalso First =:= pass(Self).
+
+%% Every other process with its reductions, or `busy` at the first one
+%% that is not waiting. A process that has exited reads as `undefined` and
+%% is left in the list, so its exit between passes changes the list.
+pass(Self) ->
+    pass(Self, erlang:processes(), []).
+
+pass(_Self, [], Acc) -> Acc;
+pass(Self, [Self | Rest], Acc) -> pass(Self, Rest, Acc);
+pass(Self, [P | Rest], Acc) ->
+    case erlang:process_info(P, [status, reductions]) of
+        [{status, waiting}, {reductions, R}] -> pass(Self, Rest, [{P, R} | Acc]);
+        undefined -> pass(Self, Rest, [{P, gone} | Acc]);
+        _ -> busy
+    end.
 
 active_tasks() -> erlang:statistics(total_active_tasks_all).
 
@@ -63,6 +79,7 @@ cells_add(Ref, I, D) -> atomics:add_get(Ref, I, D).
 
 table_new() -> ets:new(sim_faults, [set, public]).
 table_put(T, K, V) -> ets:insert(T, {K, V}), nil.
+table_size(T) -> ets:info(T, size).
 table_take(T, K) ->
     case ets:take(T, K) of
         [{_, V}] -> {ok, V};

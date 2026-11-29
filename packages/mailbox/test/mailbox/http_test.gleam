@@ -42,6 +42,7 @@ fn start() {
       timer: timer.WallClock,
       interceptor: None,
       store_faults: None,
+      random: None,
     )
   let assert Ok(#(_, running)) = node.start(config)
   let assert Ok(server) =

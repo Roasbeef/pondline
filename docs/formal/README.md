@@ -6,12 +6,15 @@ all. They need tools `make check` does not, so they are not part of that gate.
 
 | Document | Tool | What it covers | Run time |
 | --- | --- | --- | --- |
-| [`lean.md`](lean.md) | Lean 4 | TLV canonicality, padding, retention offers and the retransmit schedule, tied to the Gleam code by conformance vectors that `core`'s tests replay | see the document |
-| [`p.md`](p.md) | P | End-to-end delivery across two daemons and a mailbox, with faults and crash points | see the document |
-| [`tla.md`](tla.md) | PlusCal, TLC | The scheduler's per-run claims and `Held` pacing, and the fetcher's acknowledgement rule | about 25 minutes |
-| [`crypto.md`](crypto.md) | ProVerif | The pairing handshake and the sealed ticket, under broken-primitive and leaked-invitation adversaries; also the Wycheproof and ACVP vectors run through `primitives` | about 23 minutes |
+| [`lean.md`](lean.md) | Lean 4 | TLV canonicality, padding, retention offers, the retransmit schedule, and the spoken-code arithmetic (Kemeleon's round trip and totality, nameplate spelling, word-index slicing, PAKE framing, Elligator 2's reduced output), tied to the Gleam code by conformance vectors that `core`'s tests replay | about 12 seconds cold |
+| [`p.md`](p.md) | P | End-to-end delivery across two daemons and a mailbox, with faults and crash points; the spoken-code rendezvous lifecycle against an active attacker (guess budget, first claim, slot isolation and expiry, the failure count and its cap) | about 20 minutes, and about 3 for the mutants |
+| [`tla.md`](tla.md) | TLA+, PlusCal, TLC | The scheduler's per-run claims and `Held` pacing, the fetcher's acknowledgement rule, the rendezvous slot table, and the spoken-code guess count under crashes, deadlines and concurrent runs | about 28 minutes |
+| [`crypto.md`](crypto.md) | ProVerif | The pairing handshake, the sealed ticket, and pairing by spoken code (CPaceOQUAKE and the ticket hand-off), under broken-primitive and leaked-secret adversaries; also the Wycheproof and ACVP vectors run through `primitives` | about 24 minutes |
 
-Every model is judged the same way: its checker must pass on the design, and
+The P and TLA+ models of the spoken-code rendezvous found that the failure
+count as first built let a guess go uncounted (ADR-016, addendum of
+2026-11-28). Both keep that count as recall cases that must fail, and check
+the reserve and refund design the daemon now runs. Every model is judged the same way: its checker must pass on the design, and
 each property must fail on a broken variant, so a property that cannot fail
 does not count. All of these results hold within each document's stated model
 and bounds, which that document lists. They do not prove the implementation

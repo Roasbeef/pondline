@@ -52,23 +52,47 @@ pub type Sent {
   Sent(message: BitArray, contact: BitArray, state: String)
 }
 
-/// One daemon offer row.
+/// One daemon offer row. The description is the operator's label, which
+/// the sim makes unique per op, so a spoken-code run's offer is found by
+/// the label its op gave it.
 pub type Offer {
   Offer(
     invitation: BitArray,
     phase: String,
+    description: String,
     inbox_queue: BitArray,
     blob: BitArray,
   )
 }
 
-/// One daemon relationship row.
+/// One daemon relationship row. `invitation` is set on a joiner's row and
+/// names the invitation it redeemed (ADR-011).
 pub type Relationship {
   Relationship(
     contact: BitArray,
     phase: String,
     inbox_queue: BitArray,
+    invitation: Option(BitArray),
     blob: BitArray,
+  )
+}
+
+/// One failed spoken-code confirmation a daemon recorded (ADR-016): the
+/// rendezvous endpoint it is counted against and when, by the daemon's
+/// clock, in unix seconds.
+pub type Failure {
+  Failure(seq: Int, endpoint: String, at: Int)
+}
+
+/// One rendezvous slot the mailbox holds (ADR-016): its identifier, its
+/// nameplate, the hash of the claimant's read capability once claimed, and
+/// its expiry in unix seconds by the mailbox's clock.
+pub type Slot {
+  Slot(
+    rendezvous: BitArray,
+    nameplate: Int,
+    claimant_read: Option(BitArray),
+    expires_at: Int,
   )
 }
 
@@ -195,14 +219,16 @@ pub fn offers(connection: Connection) -> List(Offer) {
   let row = {
     use invitation <- decode.field(0, decode.bit_array)
     use phase <- decode.field(1, decode.string)
-    use inbox_queue <- decode.field(2, decode.bit_array)
-    use blob <- decode.field(3, decode.bit_array)
-    decode.success(Offer(invitation:, phase:, inbox_queue:, blob:))
+    use description <- decode.field(2, decode.string)
+    use inbox_queue <- decode.field(3, decode.bit_array)
+    use blob <- decode.field(4, decode.bit_array)
+    decode.success(Offer(invitation:, phase:, description:, inbox_queue:, blob:))
   }
 
   read(
     connection,
-    "SELECT invitation, phase, inbox_queue, blob FROM offers ORDER BY rowid",
+    "SELECT invitation, phase, description, inbox_queue, blob FROM offers
+     ORDER BY rowid",
     row,
   )
 }
@@ -219,14 +245,71 @@ pub fn relationships(connection: Connection) -> List(Relationship) {
     use contact <- decode.field(0, decode.bit_array)
     use phase <- decode.field(1, decode.string)
     use inbox_queue <- decode.field(2, decode.bit_array)
-    use blob <- decode.field(3, decode.bit_array)
-    decode.success(Relationship(contact:, phase:, inbox_queue:, blob:))
+    use invitation <- decode.field(3, decode.optional(decode.bit_array))
+    use blob <- decode.field(4, decode.bit_array)
+    decode.success(Relationship(
+      contact:,
+      phase:,
+      inbox_queue:,
+      invitation:,
+      blob:,
+    ))
   }
 
   read(
     connection,
-    "SELECT contact, phase, inbox_queue, blob FROM relationships
+    "SELECT contact, phase, inbox_queue, invitation, blob FROM relationships
      ORDER BY rowid",
+    row,
+  )
+}
+
+/// Every failed spoken-code confirmation a daemon has recorded, oldest
+/// first.
+///
+/// ## Examples
+///
+/// ```gleam
+/// tables.rendezvous_failures(keeper)
+/// // -> [Failure(seq: 1, endpoint: "aaaa…d.onion:80", at: 1_800_000_012)]
+/// ```
+pub fn rendezvous_failures(connection: Connection) -> List(Failure) {
+  let row = {
+    use seq <- decode.field(0, decode.int)
+    use endpoint <- decode.field(1, decode.string)
+    use at <- decode.field(2, decode.int)
+    decode.success(Failure(seq:, endpoint:, at:))
+  }
+
+  read(
+    connection,
+    "SELECT seq, endpoint, at FROM rendezvous_failures ORDER BY seq",
+    row,
+  )
+}
+
+/// Every rendezvous slot the mailbox holds, expired ones the sweep has not
+/// reached included.
+///
+/// ## Examples
+///
+/// ```gleam
+/// tables.slots(mailbox_keeper)
+/// // -> [Slot(rendezvous: <<..>>, nameplate: 482_719, ..)]
+/// ```
+pub fn slots(connection: Connection) -> List(Slot) {
+  let row = {
+    use rendezvous <- decode.field(0, decode.bit_array)
+    use nameplate <- decode.field(1, decode.int)
+    use claimant_read <- decode.field(2, decode.optional(decode.bit_array))
+    use expires_at <- decode.field(3, decode.int)
+    decode.success(Slot(rendezvous:, nameplate:, claimant_read:, expires_at:))
+  }
+
+  read(
+    connection,
+    "SELECT rendezvous_id, nameplate, claimant_read_hash, expires_at
+     FROM rendezvous ORDER BY rendezvous_id",
     row,
   )
 }

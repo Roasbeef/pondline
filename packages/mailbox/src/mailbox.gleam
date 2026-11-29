@@ -576,6 +576,7 @@ fn serve(
       timer: timer.WallClock,
       interceptor: None,
       store_faults: None,
+      random: None,
     ))
   use #(_supervisor, running) <- result.try(result.replace_error(
     started,

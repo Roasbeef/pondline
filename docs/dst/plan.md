@@ -72,3 +72,34 @@ held rows (3035697), the carrier re-bootstrap (3035697), the description
 bound (42d4f6f), and expired-message payloads (42d4f6f). The
 hypotheses H1 (clock skew) and H2 (repeated ids) join the table once the
 harness finds them.
+
+## Spoken codes (ADR-016)
+
+Added after the ten items, to bring pairing by spoken code under the same
+harness. Nothing about the method changed; what it needed:
+
+- **Ops**, appended to the op table so every corpus byte keeps its meaning
+  (`seed.op_count` 21 to 26): an operator who reads a code out
+  (`CodeInvite`), one who enters it exactly or with one word misheard
+  (`CodeAccept`), a stranger who claims a live nameplate and either guesses
+  or walks away (`Stranger`), and an engine fault on the two rendezvous
+  jobs. The runner hands a code across as it hands invitation files
+  across.
+- **One production seam**: the mailbox's nameplate draw read the system's
+  randomness, so a seed could not replay. `mailbox/node.Config.random`
+  (production `None`, the system CSPRNG) now carries the seed's.
+- **The fake ML-KEM** made keys of repeated random bytes, which Kemeleon
+  refuses (a coefficient of 3329 or more), so honest runs would have
+  failed for the harness's reason. Its keys are now well-formed FIPS 203
+  keys, and encapsulation depends on the whole key, so a misheard word
+  fails OQUAKE's agreement as ML-KEM's implicit rejection would, not only
+  CPace's (`test/sim/suite_test.gleam`).
+- **Properties.** Safety, on the wire: `code_cap`, `one_body_per_index`
+  (so `m4` is released at most once), `m4_gated` and `first_claim_stands`.
+  Safety, in the store: `code_contact` and `guess_bound`, and after the
+  heal the counting rule's `failure_counted`, `honest_uncounted` and
+  `failures_kept`. Liveness: `code_paired` and `code_misheard`, with the
+  counted excuse `code_run_faulted` for a run a fault touched.
+- **Mutation.** Each wire and store property was shown to catch a one-line
+  mutant in production code on a named seed (the package's `CLAUDE.md`
+  and the change's report list them).

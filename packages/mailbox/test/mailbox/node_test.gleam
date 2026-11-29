@@ -25,6 +25,7 @@ fn start(sweep_period_ms: Int, clock_key: String) -> #(node.Node, String) {
       timer: timer.WallClock,
       interceptor: None,
       store_faults: None,
+      random: None,
     )
   let assert Ok(#(_, running)) = node.start(config)
 
@@ -227,6 +228,7 @@ pub fn an_orderly_shutdown_closes_the_store_test() {
           timer: timer.WallClock,
           interceptor: None,
           store_faults: None,
+          random: None,
         )
       let assert Ok(#(supervisor, _)) = node.start(config)
 

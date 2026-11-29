@@ -92,7 +92,7 @@ pub fn summary(report: Report) -> String {
 ///
 /// ```gleam
 /// list.length(sim.corpus())
-/// // -> 18
+/// // -> 29
 /// ```
 pub fn corpus() -> List(String) {
   [
@@ -143,6 +143,42 @@ pub fn corpus() -> List(String) {
     // fetcher spun on them and the mailbox held them until retention; a
     // repeat now marks its row unacknowledged and the next round names it.
     "00001003000850040108500000000108500201020008501400000008c0",
+    // Spoken codes (ADR-016), from here on. Honest, automatic approval: A
+    // reads a code out, B enters it, both end paired and a message
+    // crosses each way.
+    "00000015000850160108500850000000010850020102000850",
+    // Honest under operator approval: B's code accept, then A approves.
+    "010000150008501601085005000850000000010850020102000850",
+    // One word misheard: confirmation fails and is counted on both sides,
+    // and no contact is made.
+    "0000001500085017010850085008c0",
+    // A stranger claims first and guesses: the inviter counts the guess and
+    // B's claim is refused at no cost.
+    "000000150008501800085016010850085008c0",
+    // A stranger claims and walks away: B's claim on the claimed slot is
+    // refused, and the inviter's slot ends never claimed.
+    "0000001500085018041601085008c0",
+    // The cap: three misheard runs, then both daemons refuse new codes.
+    "0000001500085017010850085015000850170108500850150008501701085008501500085015010850160108500850",
+    // A restarted mid-run: the run is lost by design, counted as an excuse.
+    "000004150008501200160108500850",
+    // Network delay around a misheard run.
+    "00100015000850170108500850085008c0",
+    // A dropped request during an honest code run.
+    "0008001500085016010c0508500850",
+    // Found by this harness on the code before the reservation rule: A's
+    // record of a misheard code's failed confirmation fails in the engine
+    // before applying (`ReserveRendezvousGuess` armed `FailBeforeApply`),
+    // and the guess went uncounted (`failure_counted`). Now the guess is
+    // reserved before it is judged, and a refused reservation stalls the
+    // run unjudged.
+    "00040015000850190617010850085008c0",
+    // Found the same way: two codes open at once at two failures, and a
+    // stranger guessing at each. Each run had passed the count before
+    // either recorded, so A held four guesses (`guess_bound`). Now the
+    // reservation counts and inserts under one write lock, and the second
+    // guess is refused unjudged.
+    "000000150008501701085008501500085017010850085015000850150008501800085018010850085008c0",
   ]
 }
 

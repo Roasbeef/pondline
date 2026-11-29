@@ -80,3 +80,27 @@ pub fn the_generator_is_a_function_of_its_seed_test() {
 
   assert first == second
 }
+
+/// The spoken-code ops sit past every byte the corpus uses (ADR-016), so
+/// op bytes below 21 keep their meaning.
+pub fn the_spoken_code_ops_decode_past_the_old_table_test() {
+  let script = seed.decode(<<0, 255, 255, 21, 0, 22, 1, 23, 17, 24, 4, 20, 0>>)
+
+  assert script.ops
+    == [
+      seed.CodeInvite(party: seed.A),
+      seed.CodeAccept(party: seed.B, pick: 0, heard: seed.Exact),
+      seed.CodeAccept(party: seed.B, pick: 2, heard: seed.Misheard(word: 3)),
+      seed.Stranger(pick: 0, intent: seed.WalksAway),
+      seed.RestoreMailbox,
+    ]
+}
+
+/// A code op is an operator's or a stranger's, never a fault, so masking
+/// every class leaves it; only the code engine fault turns honest, here an
+/// advance of 60 ms.
+pub fn a_masked_seed_keeps_its_code_ops_test() {
+  let script = seed.decode(<<0, 0, 0, 21, 1, 25, 1>>)
+
+  assert script.ops == [seed.CodeInvite(party: seed.B), seed.Advance(ms: 60)]
+}

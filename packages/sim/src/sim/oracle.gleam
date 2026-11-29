@@ -7,6 +7,18 @@
 //// so a check that passes says the state on disk is right, which is what a
 //// restart resumes from.
 ////
+//// ## Flow
+////
+//// `read_node` → `safety` → `liveness` → `code_pairings`
+////
+//// 1. `read_node` reads one daemon's tables, decoding blobs through the
+////    cache, and the runner builds a `View` of both daemons and the mailbox.
+//// 2. `safety` runs after every step that wrote: the per-node books, then
+////    `never_resurrected`, `code_contact` and `guess_bound` over the view.
+//// 3. `liveness` runs after the heal: the outbox, deliveries, queues,
+////    offers and pairings, then the spoken-code checks, `code_pairings`,
+////    `failure_counted`, `honest_uncounted` and `failures_kept`.
+////
 //// ## Safety, one named check each
 ////
 //// - `budget_books`: each relationship's `used` equals its ready and
@@ -22,12 +34,26 @@
 ////   (ADR-011).
 //// - `never_resurrected`: the mailbox never stores an envelope it has
 ////   tombstoned.
+//// - `code_contact` (ADR-016): no contact is established from a spoken-code
+////   run whose claimant entered other words than the inviter's: the offer
+////   the run minted is never consumed, and the joiner holds no relationship
+////   that redeemed it.
+//// - `guess_bound` (ADR-016): a daemon never holds more than
+////   `limits.max_rendezvous_failures` reserved guesses inside the window at
+////   one endpoint, however many runs go at once.
 ////
 //// Three more are checked by the runner at the moment a request is
 //// written, against the store at that instant: no `Append` whose bytes are
 //// not a committed outbox row, no `Ack` of an envelope without a committed
 //// `Processed` row, and at most one `Append` per envelope in flight per
-//// daemon.
+//// daemon. Four about spoken codes are checked by `sim/code_ledger` as
+//// requests are written and answered: `one_body_per_index` (each side of a
+//// run stores one body at each index, so the hand-off `m4` is released at
+//// most once), `m4_gated` (no `m4` for a run whose codes differ),
+//// `first_claim_stands` (a slot is bound to its first claimant and its
+//// messages served to nobody else) and `code_cap` (a daemon with
+//// `limits.max_rendezvous_failures` failures in the window opens and claims
+//// nothing).
 ////
 //// ## Liveness, after the heal phase
 ////
@@ -45,6 +71,23 @@
 ////   the first relationship (ADR-011), so no second joiner waits unpaired.
 //// - `ops_returned`: every operator call returned, and none accepted an
 ////   input past a limit.
+//// - `code_paired` and `code_misheard` (ADR-016): a code run whose joiner
+////   entered the code while its slot was live and unclaimed, with neither
+////   side at the cap, ends `paired` on both sides when the words were
+////   exact, and `confirmation failed` on both when one was misheard.
+//// Three more are safety properties of the failure count, checked here,
+//// after the heal, because a reservation and its release are engine jobs
+//// that follow the wire by a step or more, and the rows carry no run.
+//// `sim/code_ledger`'s module doc gives the counting rule they read:
+////
+//// - `failure_counted`: each daemon holds at least `min(cap, owed)` rows,
+////   where `owed` is every run the wire or an op shows past a reservation
+////   with no release, a restart between them included.
+//// - `honest_uncounted`: in a seed with no fault at all, no daemon holds
+////   more rows than it owes, so an honest pairing leaves none.
+//// - `failures_kept`: a row deleted inside its window was a release. Rows
+////   carry no run, so it is checked by count: no daemon has lost more
+////   in-window rows than the wire shows it releasing for runs that paired.
 ////
 //// ## Excuses
 ////
@@ -54,9 +97,15 @@
 //// - `corrupted_fetch`: a message, receipt or handshake lost because a
 ////   fetch response carrying it was a lie, so the reader dropped and
 ////   acknowledged what the mailbox held intact.
+//// - `code_run_faulted`: a code run that did not end as `code_paired` or
+////   `code_misheard` expects, during which a fault was armed, fired or
+////   standing (the excuse names them). A restart loses a run by design
+////   (ADR-016, "The run is not durable"), and a lie or a lost answer may
+////   end it, so these runs are counted rather than held to the property.
 
 import core/crypto/suite.{type Suite}
 import core/id
+import core/limits
 import core/relationship
 import core/snapshot
 import gleam/bit_array
@@ -69,6 +118,7 @@ import gleam/set.{type Set}
 import gleam/string
 import sim/ops
 import sim/tables
+import sim/world
 import sqlight.{type Connection}
 
 /// One daemon's durable state.
@@ -85,6 +135,10 @@ pub type Node {
     decoded: Dict(BitArray, relationship.Relationship),
     /// Rows that did not decode, by table and key.
     undecodable: List(String),
+    /// Every failed spoken-code confirmation it has recorded.
+    failures: List(tables.Failure),
+    /// Its clock, in unix seconds, when the view was read.
+    now: Int,
   )
 }
 
@@ -112,7 +166,81 @@ pub type Facts {
     /// Envelope ids handed to a reader inside a fetch response the runner
     /// lied about.
     corrupted: Set(BitArray),
+    /// Every confirmation failure a daemon has been seen to record, by
+    /// node: what `failures_kept` holds the store to.
+    failures_seen: Set(#(String, tables.Failure)),
+    /// Every spoken-code run with a claimant whose code the runner knows.
+    code_runs: List(CodeRun),
+    /// Every code run the liveness checks hold to an ending.
+    code_pairings: List(CodePairing),
+    /// Every failed confirmation a daemon owes its durable count.
+    owed: List(Owed),
+    /// Every reservation the wire shows a daemon releasing for a run that
+    /// paired.
+    released: List(Owed),
+    /// Whether any fault touched the seed at all.
+    conditions: Conditions,
   )
+}
+
+/// Whether a seed met any fault: an op of a fault class, or the network
+/// held back.
+pub type Conditions {
+  Fair
+  Faulted
+}
+
+/// Whether a run's claimant entered the inviter's words.
+pub type Match {
+  SameCode
+  DifferentCode
+}
+
+/// What the safety checks need of one spoken-code run (ADR-016).
+pub type CodeRun {
+  CodeRun(
+    /// The label of the offer the run minted at the inviter.
+    label: String,
+    /// The inviter's node.
+    inviter: String,
+    /// The claimant's node: a daemon's, or `s` for a stranger.
+    joiner: String,
+    /// Whether the claimant entered the inviter's words.
+    codes: Match,
+  )
+}
+
+/// The ending a code run is held to on both sides.
+pub type Expect {
+  /// The words were exact: both sides end `paired`.
+  BothPaired
+
+  /// A word was misheard: both sides end `confirmation failed`.
+  BothFailed
+}
+
+/// One code run the liveness checks hold to an ending: the joiner entered
+/// the code while its slot was live and unclaimed, and neither side was at
+/// the cap.
+pub type CodePairing {
+  CodePairing(
+    /// The two ops, for the detail.
+    detail: String,
+    /// The ending both sides owe.
+    expect: Expect,
+    /// How the inviter's op ended, if it did.
+    inviter: Option(world.Outcome),
+    /// How the joiner's op ended, if it did.
+    joiner: Option(world.Outcome),
+    /// The faults armed, fired or standing while the run went on.
+    faults: List(String),
+  )
+}
+
+/// A failed confirmation a daemon must have counted: the node and the run's
+/// slot.
+pub type Owed {
+  Owed(node: String, run: BitArray)
 }
 
 /// A broken property: which check, and a value-free description.
@@ -151,13 +279,14 @@ pub fn new_cache() -> Cache {
 /// ## Examples
 ///
 /// ```gleam
-/// oracle.read_node("a", keeper, suite, cache)
+/// oracle.read_node("a", keeper, suite, cache, 1_800_000_000)
 /// ```
 pub fn read_node(
   name: String,
   connection: Connection,
   decoder: Suite,
   cache: Cache,
+  now: Int,
 ) -> #(Node, Cache) {
   let rows = tables.relationships(connection)
   let offers = tables.offers(connection)
@@ -202,6 +331,8 @@ pub fn read_node(
       rows:,
       decoded: dict.from_list(decoded),
       undecodable: list.append(bad_rows, bad_offers),
+      failures: tables.rendezvous_failures(connection),
+      now:,
     )
   #(node, cache)
 }
@@ -283,7 +414,15 @@ pub fn safety(view: View, facts: Facts) -> #(List(Violation), List(Excuse)) {
       ])
     })
 
-  #(list.append(per_node, never_resurrected(view, facts)), [])
+  #(
+    list.flatten([
+      per_node,
+      never_resurrected(view, facts),
+      code_contact(view, facts),
+      guess_bound(view),
+    ]),
+    [],
+  )
 }
 
 /// Each relationship's budget agrees with its deliveries.
@@ -391,6 +530,103 @@ fn never_resurrected(view: View, facts: Facts) -> List(Violation) {
   })
 }
 
+/// The daemon a node name stands for, if it is one.
+fn node_named(view: View, name: String) -> Result(Node, Nil) {
+  case name {
+    "a" -> Ok(view.a)
+    "b" -> Ok(view.b)
+    _ -> Error(Nil)
+  }
+}
+
+/// No contact from a run whose codes differ (ADR-016). The ticket is the
+/// only way to the invitation a code run minted, and only a run whose
+/// confirmation matched releases it, so its offer must stay unconsumed and
+/// no relationship at the claimant may name it.
+fn code_contact(view: View, facts: Facts) -> List(Violation) {
+  list.flat_map(facts.code_runs, fn(run) {
+    let offer =
+      node_named(view, run.inviter)
+      |> result.try(fn(inviter) {
+        list.find(inviter.offers, fn(row) { row.description == run.label })
+      })
+
+    // Only a run whose words differ is held here, and only once its offer
+    // is in the store; a refused or never-minted offer contacts nobody.
+    case run.codes, offer {
+      DifferentCode, Ok(offer) -> {
+        // A consumed offer means some joiner redeemed its invitation.
+        let consumed = case offer.phase {
+          "consumed" -> [
+            Violation(
+              "code_contact",
+              run.inviter
+                <> " consumed the offer of "
+                <> run.label
+                <> " though its codes differed",
+            ),
+          ]
+          _ -> []
+        }
+
+        // A stranger keeps no store; a daemon claimant's rows are read.
+        let joined = case node_named(view, run.joiner) {
+          Ok(joiner) ->
+            joiner.rows
+            |> list.filter(fn(row) { row.invitation == Some(offer.invitation) })
+            |> list.map(fn(_) {
+              Violation(
+                "code_contact",
+                run.joiner
+                  <> " redeemed the invitation of "
+                  <> run.label
+                  <> " though its codes differed",
+              )
+            })
+          Error(Nil) -> []
+        }
+
+        list.append(consumed, joined)
+      }
+
+      DifferentCode, Error(Nil) | SameCode, _ -> []
+    }
+  })
+}
+
+/// The rows inside a node's window at each endpoint.
+fn in_window(node: Node) -> Dict(String, Int) {
+  let since = node.now - limits.rendezvous_failure_window_seconds
+
+  list.filter(node.failures, fn(row) { row.at > since })
+  |> list.fold(dict.new(), fn(acc, row) {
+    dict.upsert(acc, row.endpoint, fn(found) { option.unwrap(found, 0) + 1 })
+  })
+}
+
+/// No daemon holds more reserved guesses inside the window at one endpoint
+/// than the cap, whatever runs went at once (ADR-016's bound).
+fn guess_bound(view: View) -> List(Violation) {
+  list.flat_map([view.a, view.b], fn(node) {
+    dict.to_list(in_window(node))
+    |> list.sort(fn(x, y) { string.compare(x.0, y.0) })
+    |> list.filter_map(fn(pair) {
+      // At the cap is allowed; past it a guess went unrefused.
+      case pair.1 > limits.max_rendezvous_failures {
+        True ->
+          Ok(Violation(
+            "guess_bound",
+            node.name
+              <> " holds "
+              <> int.to_string(pair.1)
+              <> " guesses inside the window",
+          ))
+        False -> Error(Nil)
+      }
+    })
+  })
+}
+
 // ---------------------------------------------------------------- liveness
 
 /// Every liveness check after the heal phase.
@@ -413,6 +649,7 @@ pub fn liveness(view: View, facts: Facts) -> #(List(Violation), List(Excuse)) {
     list.map(pairs, fn(pair) { delivered_and_receipted(pair.0, pair.1, facts) })
     |> merge
   let drained = queues_drained(view)
+  let #(coded, faulted) = code_pairings(facts)
 
   #(
     list.flatten([
@@ -422,9 +659,146 @@ pub fn liveness(view: View, facts: Facts) -> #(List(Violation), List(Excuse)) {
       list.flat_map([view.a, view.b], offers_opened),
       pairing,
       ops_returned(facts),
+      coded,
+      failure_counted(view, facts),
+      honest_uncounted(view, facts),
+      failures_kept(view, facts),
     ]),
-    list.flatten([lied, accepts, corrupted]),
+    list.flatten([lied, accepts, corrupted, faulted]),
   )
+}
+
+/// Every code run held to an ending ended so on both sides, or a fault
+/// excuses it. The check name says which ending was owed.
+fn code_pairings(facts: Facts) -> #(List(Violation), List(Excuse)) {
+  list.fold(facts.code_pairings, #([], []), fn(acc, pairing) {
+    // The ending owed names the check.
+    let #(check, owed) = case pairing.expect {
+      BothPaired -> #("code_paired", world.CodePaired)
+      BothFailed -> #("code_misheard", world.CodeFailed)
+    }
+
+    let ended = Some(world.Coded(owed))
+    let detail =
+      pairing.detail
+      <> " ended "
+      <> string.inspect(pairing.inviter)
+      <> " / "
+      <> string.inspect(pairing.joiner)
+
+    // Both sides ending as owed passes; a fault excuses anything else.
+    case pairing.inviter == ended && pairing.joiner == ended, pairing.faults {
+      True, _ -> acc
+      False, [] -> #([Violation(check, detail), ..acc.0], acc.1)
+      False, faults -> #(acc.0, [
+        Excuse(
+          "code_run_faulted",
+          detail <> " under " <> string.join(faults, ", "),
+        ),
+        ..acc.1
+      ])
+    }
+  })
+}
+
+/// How many distinct runs a list names on one node.
+fn runs_on(listed: List(Owed), node: Node) -> Int {
+  list.filter(listed, fn(owed) { owed.node == node.name })
+  |> list.unique
+  |> list.length
+}
+
+/// Each daemon holds at least `min(cap, owed)` rows. A reservation is
+/// refused only at the cap, so below it every run past a reservation
+/// without a release is a row. The window is a day and a run lasts hours
+/// of virtual time, so no owed row can have aged out.
+fn failure_counted(view: View, facts: Facts) -> List(Violation) {
+  list.filter_map([view.a, view.b], fn(node) {
+    let owed = runs_on(facts.owed, node)
+    let due = int.min(owed, limits.max_rendezvous_failures)
+    let counted = list.length(node.failures)
+
+    // Fewer rows than that is a guess the cap never saw.
+    case counted < due {
+      True ->
+        Ok(Violation(
+          "failure_counted",
+          node.name
+            <> " counted "
+            <> int.to_string(counted)
+            <> " of "
+            <> int.to_string(owed)
+            <> " guesses owed",
+        ))
+      False -> Error(Nil)
+    }
+  })
+}
+
+/// In a seed no fault touched, every row is a run's unreleased guess, so a
+/// daemon holds no more rows than it owes: an honest pairing releases what
+/// it reserved and leaves nothing.
+fn honest_uncounted(view: View, facts: Facts) -> List(Violation) {
+  // Under a fault a crash may leave a paired run's row, which the rule allows.
+  case facts.conditions {
+    Faulted -> []
+
+    Fair ->
+      list.filter_map([view.a, view.b], fn(node) {
+        let owed = runs_on(facts.owed, node)
+        let counted = list.length(node.failures)
+
+        // More rows than guesses owed is a pairing that left one behind.
+        case counted > owed {
+          True ->
+            Ok(Violation(
+              "honest_uncounted",
+              node.name
+                <> " holds "
+                <> int.to_string(counted)
+                <> " rows for "
+                <> int.to_string(owed)
+                <> " guesses owed",
+            ))
+          False -> Error(Nil)
+        }
+      })
+  }
+}
+
+/// A row leaves the store inside its window only as the release of its own
+/// run after that run paired. Rows carry no run, so the check is by count:
+/// the in-window rows a daemon was once seen to hold and holds no more are
+/// at most the releases the wire shows it making.
+fn failures_kept(view: View, facts: Facts) -> List(Violation) {
+  list.filter_map([view.a, view.b], fn(node) {
+    let since = node.now - limits.rendezvous_failure_window_seconds
+    let lost =
+      set.to_list(facts.failures_seen)
+      |> list.count(fn(seen) {
+        let #(name, row) = seen
+        name == node.name
+        && row.at > since
+        && !list.contains(node.failures, row)
+      })
+    let released = runs_on(facts.released, node)
+
+    // A row lost inside its window with no pairing to release it is a
+    // guess the cap forgot.
+    case lost > released {
+      True ->
+        Ok(Violation(
+          "failures_kept",
+          node.name
+            <> " lost "
+            <> int.to_string(lost)
+            <> " rows inside the window with "
+            <> int.to_string(released)
+            <> " releases",
+        ))
+      False -> Error(Nil)
+    }
+  })
 }
 
 /// Concatenates per-node results.

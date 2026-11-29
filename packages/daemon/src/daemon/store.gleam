@@ -93,6 +93,11 @@
 ////    `put_record`.
 //// 4. `due` and `record_send` are what the scheduler reads and updates after
 ////    a commit, and `unacked` and `mark_acked` what the fetchers do.
+//// 5. `rendezvous_failures`, `reserve_rendezvous_guess` and
+////    `release_rendezvous_guess` keep the count of spoken-code guesses per
+////    rendezvous endpoint (schema 6, ADR-016): reserved before a guess can
+////    be spent, released only on a verified success. It is the one piece
+////    of rendezvous state a daemon stores.
 
 import core/crypto/suite.{type Suite}
 import core/envelope.{type Padded}
@@ -115,6 +120,7 @@ import core/time.{type Instant, Instant}
 import daemon/internal/sql_param.{type Param}
 import daemon/schema
 import daemon/sql
+import gleam/bool
 import gleam/dynamic/decode
 import gleam/int
 import gleam/list
@@ -403,6 +409,26 @@ pub type InvitationFile {
 
   /// The offer is consumed or expired, or there is none.
   FileGone
+}
+
+/// One spoken-code guess reserved against the durable cap (ADR-016): the
+/// row `reserve_rendezvous_guess` inserted. Only this module builds one,
+/// so `release_rendezvous_guess` can delete only a row a reservation made,
+/// never another run's.
+pub opaque type Reservation {
+  Reservation(seq: Int)
+}
+
+/// What `reserve_rendezvous_guess` decided.
+pub type Guess {
+  /// A row was inserted and counts from now until it is released or leaves
+  /// the window.
+  Reserved(reservation: Reservation)
+
+  /// `limits.max_rendezvous_failures` rows already fall inside the window
+  /// at that endpoint, so nothing was inserted and the guess must not be
+  /// spent.
+  CapReached
 }
 
 // -------------------------------------------------------------- lifecycle
@@ -1910,6 +1936,111 @@ pub fn incident_count(store: Store) -> Result(Int, Error) {
   use rows <- result.try(query(store, sql.incident_count()))
 
   Ok(first_or(list.map(rows, fn(row) { row.total }), 0))
+}
+
+// ------------------------------------------------------------ rendezvous
+
+/// How many spoken-code guesses (ADR-016) stand at a rendezvous endpoint
+/// inside the window that ends at `now`,
+/// `limits.rendezvous_failure_window_seconds` long: every reservation not
+/// released by a verified success, whether its run failed its confirmation,
+/// stalled after reserving, crashed or is still going. The endpoint is its
+/// text, as `endpoint.to_string` spells it. This count, with the time of
+/// each reservation, is the only rendezvous state the daemon keeps.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.rendezvous_failures(store, "127.0.0.1:4000", now)
+/// // -> Ok(0)
+/// ```
+pub fn rendezvous_failures(
+  store: Store,
+  endpoint: String,
+  now: Instant,
+) -> Result(Int, Error) {
+  let since = now.unix_seconds - limits.rendezvous_failure_window_seconds
+
+  use rows <- result.try(query(
+    store,
+    sql.rendezvous_failure_count(endpoint:, since:),
+  ))
+
+  Ok(first_or(list.map(rows, fn(row) { row.total }), 0))
+}
+
+/// Reserves one spoken-code guess at a rendezvous endpoint, at `now`, or
+/// refuses it when the cap is reached (ADR-016, addendum of 2026-11-28). A run
+/// calls it before its guess can be spent: the inviter before it judges
+/// the joiner's confirmation, the joiner before it sends its own. The row
+/// is the count from that moment, so a run that crashes, is cut off at a
+/// deadline or is starved by a hostile mailbox has already been counted,
+/// and only a verified success takes the row back.
+///
+/// One `BEGIN IMMEDIATE` transaction prunes the rows that left the window,
+/// counts the endpoint's rows and inserts the new one. The write lock is
+/// held from the count to the insert, so two runs at one endpoint, on this
+/// connection or another, cannot both read a count below the cap and both
+/// insert past it: at most `limits.max_rendezvous_failures` reservations
+/// stand inside one window. A refusal commits only the prune.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.reserve_rendezvous_guess(store, "127.0.0.1:4000", now)
+/// // -> Ok(Reserved(reservation))
+/// ```
+pub fn reserve_rendezvous_guess(
+  store: Store,
+  endpoint: String,
+  now: Instant,
+) -> Result(Guess, Error) {
+  let since = now.unix_seconds - limits.rendezvous_failure_window_seconds
+
+  use <- transaction(store)
+  use _ <- result.try(write(store, sql.prune_rendezvous_failures(since:)))
+  use rows <- result.try(query(
+    store,
+    sql.rendezvous_failure_count(endpoint:, since:),
+  ))
+
+  // The count and the insert share the transaction's write lock, which is
+  // the whole of the cap's guarantee under concurrency.
+  let standing = first_or(list.map(rows, fn(row) { row.total }), 0)
+  use <- bool.guard(standing >= limits.max_rendezvous_failures, Ok(CapReached))
+
+  use inserted <- result.try(query(
+    store,
+    sql.reserve_rendezvous_guess(endpoint:, at: now.unix_seconds),
+  ))
+
+  // `RETURNING seq` answers one row for the one insert; none would be a
+  // broken database, never a reason to spend the guess unreserved.
+  case inserted {
+    [row, ..] -> Ok(Reserved(Reservation(seq: row.seq)))
+    [] -> Error(Corrupt("a reserved guess returned no row"))
+  }
+}
+
+/// Deletes the row a reservation inserted, after the other side proved it
+/// held the words, so a pairing that succeeded spends nothing of the cap.
+/// Deleting a row already pruned, or released, is a no-op. A release that
+/// fails leaves the row counted, which costs an honest pairing one place
+/// under the cap and never lets a guess through.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.release_rendezvous_guess(store, reservation)
+/// // -> Ok(Nil)
+/// ```
+pub fn release_rendezvous_guess(
+  store: Store,
+  reservation: Reservation,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write(store, sql.release_rendezvous_guess(seq: reservation.seq))
 }
 
 // ------------------------------------------------------------------ meta

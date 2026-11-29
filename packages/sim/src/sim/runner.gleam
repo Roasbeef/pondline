@@ -55,17 +55,34 @@
 //// 4. `heal` clears every fault and lets time run in chunks until the
 ////    liveness check passes or the heal budget is spent.
 //// 5. `snapshot` collects the trace and every table for the double run.
+////
+//// ## Spoken codes
+////
+//// A pairing by spoken code (ADR-016) is followed by `sim/code_ledger`,
+//// which the loop feeds at four points: `spawn_op` reads the world as a
+//// code op starts (`code_start`: the cap, the slot, the faults standing)
+//// and hands a joiner the code from the pool, `requested` gives it every
+//// request as it is written, `integrate` every answer the mailbox gives
+//// before any lie, and `answer` every answer handed intact to a live
+//// reader. `perform` counts every fault op, so the ledger can tell a run
+//// that met a fault from one that did not.
 
 import core/capability
 import core/crypto/suite as core_suite
-import core/endpoint
+import core/endpoint.{type Endpoint}
 import core/envelope
 import core/id
+import core/limits
 import core/mailbox/protocol.{type Response}
+import core/pairing_code
+import core/secret
 import daemon/api
 import daemon/config
 import daemon/engine
+import daemon/mailbox_client
 import daemon/node as daemon_node
+import daemon/pairing
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
@@ -78,6 +95,7 @@ import gleam/string
 import mailbox/node as mailbox_node
 import mailbox/service
 import mailbox/store as mailbox_store
+import sim/code_ledger.{type Ledger}
 import sim/forge
 import sim/internal/ffi_vm.{type Table}
 import sim/net
@@ -181,14 +199,15 @@ type Parked {
     key: String,
     node: String,
     sender: Pid,
+    tag: String,
     wire: Subject(Wire),
     read: net.Read,
   )
 }
 
-/// A released request, by id.
+/// A released request, by id, with its writer's ordering role.
 type Request {
-  Request(node: String, wire: Subject(Wire), read: net.Read)
+  Request(node: String, tag: String, wire: Subject(Wire), read: net.Read)
 }
 
 /// One event the runner may release now.
@@ -269,6 +288,10 @@ type State {
     files: List(File),
     mailbox_kills: Int,
     aborted: Option(String),
+    ledger: Ledger,
+    fault_events: Int,
+    failures_seen: Set(#(String, tables.Failure)),
+    endpoint: String,
   )
 }
 
@@ -337,7 +360,17 @@ fn setup(bytes: BitArray, script: Script, options: Options) -> State {
   // inserts, so it is installed before the mailbox node starts.
   restore.install(mailbox_keeper)
 
-  let mailbox = start_mailbox(the_world, mailbox_uri, holder, mailbox_keeper)
+  // The mailbox draws its nameplates from the seed, as the daemons draw
+  // their identifiers, so a replayed seed opens every slot under the
+  // nameplate it drew the first time.
+  let mailbox =
+    start_mailbox(
+      the_world,
+      mailbox_uri,
+      holder,
+      mailbox_keeper,
+      mailbox_suite.random,
+    )
   let a = new_daemon(the_world, bytes, seed.A, run_id, root, provision)
   let b = new_daemon(the_world, bytes, seed.B, run_id, root, provision)
   let handles = ffi_vm.table_new()
@@ -388,7 +421,23 @@ fn setup(bytes: BitArray, script: Script, options: Options) -> State {
     files: [],
     mailbox_kills: 0,
     aborted: None,
+    ledger: code_ledger.new(),
+    fault_events: 0,
+    failures_seen: set.new(),
+    endpoint: endpoint.to_string(mailbox_endpoint()),
   )
+}
+
+/// The one mailbox both daemons are configured with: an onion address the
+/// simulated dialer never resolves. It is also each daemon's rendezvous,
+/// so it is the endpoint every failed confirmation is counted against.
+fn mailbox_endpoint() -> Endpoint {
+  let assert Ok(address) =
+    endpoint.parse_onion(string.repeat("a", 55) <> "d.onion")
+    as "the mailbox's onion address parses"
+  let assert Ok(port) = endpoint.port(80) as "port 80 is a port"
+
+  endpoint.Onion(address:, port:)
 }
 
 /// A shared-cache in-memory SQLite URI, unique to this run and node.
@@ -413,6 +462,7 @@ fn start_mailbox(
   uri: String,
   holder: mailbox_store.Store,
   keeper: sqlight.Connection,
+  random: fn(Int) -> BitArray,
 ) -> Mailbox {
   let assert Ok(#(started, running)) =
     mailbox_node.start(mailbox_node.Config(
@@ -423,6 +473,7 @@ fn start_mailbox(
       timer: world.timer_source(the_world, "m"),
       interceptor: Some(world.mailbox_interceptor(the_world)),
       store_faults: Some(world.mailbox_store_hook(the_world)),
+      random: Some(random),
     ))
     as "the mailbox tree starts"
 
@@ -452,15 +503,11 @@ fn new_daemon(
     as "the provisioning file can be written"
   let assert Ok(keeper) = sqlight.open(uri) as "the keeper connection opens"
 
-  let assert Ok(address) =
-    endpoint.parse_onion(string.repeat("a", 55) <> "d.onion")
-    as "the mailbox's onion address parses"
-  let assert Ok(port) = endpoint.port(80) as "port 80 is a port"
   let base =
     config.new(
       directory,
       config.Mailbox(
-        endpoint: endpoint.Onion(address:, port:),
+        endpoint: mailbox_endpoint(),
         provisioning_file: provisioning,
       ),
       endpoint.TorOnly,
@@ -519,6 +566,13 @@ fn apply(state: State, index: Int, op: Op) -> State {
 /// Carries out one op.
 fn perform(state: State, index: Int, op: Op) -> State {
   let faults = state.world.faults
+
+  // A fault op is counted before it acts, so a code run that overlaps it
+  // is told apart from one on a fair network (`sim/code_ledger`).
+  let state = case is_fault(op) {
+    True -> State(..state, fault_events: state.fault_events + 1)
+    False -> state
+  }
 
   // Faults are armed in the shared table; world ops act at once; the rest
   // run in a process of their own.
@@ -589,6 +643,37 @@ fn perform(state: State, index: Int, op: Op) -> State {
   }
 }
 
+/// Whether an op is a fault: anything that arms, fires or stands a fault,
+/// or stops a process. Operator and agent calls, limits included, are not.
+fn is_fault(op: Op) -> Bool {
+  case op {
+    seed.ArmStore(..)
+    | seed.ArmEngine(..)
+    | seed.ArmLoss(..)
+    | seed.ToggleMailbox
+    | seed.ArmLie(..)
+    | seed.SetSkew(..)
+    | seed.Forge(..)
+    | seed.Restart(..)
+    | seed.Kill(..)
+    | seed.RestoreMailbox -> True
+
+    seed.Send(..)
+    | seed.Burst(..)
+    | seed.Consume(..)
+    | seed.Invite(..)
+    | seed.Accept(..)
+    | seed.Approve(..)
+    | seed.End(..)
+    | seed.Raise(..)
+    | seed.Advance(..)
+    | seed.Exceed(..)
+    | seed.CodeInvite(..)
+    | seed.CodeAccept(..)
+    | seed.Stranger(..) -> False
+  }
+}
+
 /// Restores the mailbox from its backup (`sim/restore`). The envelopes it
 /// brings back lose their tombstones, so the runner stops holding the
 /// mailbox to them: `never_resurrected` is about a mailbox that brings an
@@ -618,17 +703,20 @@ fn target_name(target: seed.Target) -> String {
 /// Starts an op's process, or lets time pass if the op has nothing to do.
 fn spawn_op(state: State, index: Int, op: Op) -> State {
   let #(file, state) = file_for(state, op)
+  let #(code, state) = code_for(state, index, op)
   let inbox = state.world.inbox
   let env =
     ops.Env(
       handles: state.handles,
       sleep: sleeper(state.world, "op"),
       mode: state.script.mode,
+      inbox:,
+      stranger: stranger(state),
     )
 
-  // An op with no body (an accept with no file to redeem) is an honest
-  // short wait instead.
-  case ops.body(env, index, op, file) {
+  // An op with no body (an accept with no file to redeem, a code entry
+  // with no code) is an honest short wait instead.
+  case ops.body(env, index, op, file, code) {
     Error(Nil) -> pump(state, state.now + 100)
 
     Ok(body) -> {
@@ -643,6 +731,198 @@ fn spawn_op(state: State, index: Int, op: Op) -> State {
         ops: dict.insert(state.ops, index, #(op, None)),
       )
     }
+  }
+}
+
+/// The code a code op enters, taken from the pool, and the ledger told how
+/// the op starts. An inviter enters nothing; a joiner enters the other
+/// daemon's code as it heard it; a stranger guesses words of its own at a
+/// recent code's nameplate.
+fn code_for(state: State, index: Int, op: Op) -> #(Result(String, Nil), State) {
+  // Each code op takes its code its own way; any other op takes none.
+  case op {
+    seed.CodeInvite(party:) -> file_code(state, index, party, op, Error(Nil))
+
+    seed.CodeAccept(party:, pick:, heard:) -> {
+      let inviter = seed.party_name(seed.other(party))
+      let #(given, ledger) = code_ledger.take(state.ledger, inviter, pick)
+      let entered =
+        result.map(given, fn(pair) { #(pair.0, hear(pair.1, heard)) })
+      file_code(State(..state, ledger:), index, party, op, entered)
+    }
+
+    seed.Stranger(pick:, ..) -> {
+      let entered =
+        code_ledger.recent(state.ledger, pick)
+        |> result.map(fn(found) { #(found.0, guess(state, index, found.1)) })
+      let start =
+        code_ledger.Start(
+          cap: code_ledger.BelowCap,
+          slot: code_ledger.Unknown,
+          faults: state.fault_events,
+          standing: [],
+        )
+      let ledger =
+        code_ledger.dispatched(state.ledger, index, "s", op, entered, start)
+
+      #(result.map(entered, fn(pair) { pair.1 }), State(..state, ledger:))
+    }
+
+    _ -> #(Error(Nil), state)
+  }
+}
+
+/// Files a daemon's code op with the ledger, its start read from the world
+/// before its process runs, and returns the text it enters.
+fn file_code(
+  state: State,
+  index: Int,
+  party: Party,
+  op: Op,
+  entered: Result(#(BitArray, String), Nil),
+) -> #(Result(String, Nil), State) {
+  let start = code_start(state, party, entered)
+  let node = seed.party_name(party)
+  let ledger =
+    code_ledger.dispatched(state.ledger, index, node, op, entered, start)
+
+  #(result.map(entered, fn(pair) { pair.1 }), State(..state, ledger:))
+}
+
+/// The code as a joiner's operator heard it: exact, or with one word heard
+/// as another word on the list, which passes the local check.
+fn hear(text: String, heard: seed.Hearing) -> String {
+  // A misheard word is replaced by a different word, never by itself.
+  case heard, string.split(text, "-") {
+    seed.Misheard(word:), [plate, ..words] -> {
+      let words =
+        list.index_map(words, fn(spoken, position) {
+          case position + 1 == word, spoken {
+            True, "abandon" -> "ability"
+            True, _ -> "abandon"
+            False, _ -> spoken
+          }
+        })
+      string.join([plate, ..words], "-")
+    }
+
+    seed.Misheard(..), [] | seed.Exact, _ -> text
+  }
+}
+
+/// A stranger's guess at a code: the nameplate it learned, and three words
+/// drawn from a suite of its own.
+fn guess(state: State, index: Int, text: String) -> String {
+  let assert Ok(known) = pairing_code.decode(text)
+    as "a code the daemon issued decodes"
+  let guesser = suite.new(state.seed, "guess" <> int.to_string(index))
+  let guessed = pairing_code.generate(guesser, pairing_code.nameplate(known))
+  let assert Ok(spelled) =
+    bit_array.to_string(secret.expose(pairing_code.encode(guessed)))
+    as "a pairing code is text"
+
+  spelled
+}
+
+/// How a code op starts, read from the world before its process runs:
+/// whether its daemon is at the cap, whether a joiner's slot is live and
+/// unclaimed with time for a whole run, and the faults so far.
+fn code_start(
+  state: State,
+  party: Party,
+  entered: Result(#(BitArray, String), Nil),
+) -> code_ledger.Start {
+  let daemon = daemon_of(state, party)
+  let now = world.clock(state.world, daemon.name)().unix_seconds
+  let window = now - limits.rendezvous_failure_window_seconds
+  let counted =
+    tables.rendezvous_failures(daemon.keeper)
+    |> list.count(fn(row) { row.endpoint == state.endpoint && row.at > window })
+
+  // At the cap the daemon must refuse the op before it opens or claims.
+  let cap = case counted >= limits.max_rendezvous_failures {
+    True -> code_ledger.AtCap
+    False -> code_ledger.BelowCap
+  }
+
+  // A joiner's slot must be live and unclaimed with room for a claimed
+  // run's lifetime, read by the mailbox's own clock.
+  let mailbox_now = world.clock(state.world, "m")().unix_seconds
+
+  // Only a joiner has a slot to read.
+  let slot = case entered {
+    Error(Nil) -> code_ledger.Unknown
+    Ok(#(run, _)) ->
+      case
+        list.find(tables.slots(state.mailbox.keeper), fn(row) {
+          row.rendezvous == run
+        })
+      {
+        Ok(tables.Slot(claimant_read: None, expires_at:, ..))
+          if expires_at - mailbox_now >= slot_margin_seconds
+        -> code_ledger.Waiting
+        _ -> code_ledger.Unavailable
+      }
+  }
+
+  code_ledger.Start(
+    cap:,
+    slot:,
+    faults: state.fault_events,
+    standing: standing_faults(state),
+  )
+}
+
+/// How long before its expiry a slot still counts as waiting for a joiner:
+/// an unfaulted run finishes in well under a virtual second, so this only
+/// keeps a slot that expires mid-run out of the liveness property.
+const slot_margin_seconds = 30
+
+/// The faults standing now: armed and not yet fired, a skew, the mailbox
+/// down, the network held back.
+fn standing_faults(state: State) -> List(String) {
+  let cells = state.world.cells
+  let skewed =
+    [world.skew_a_cell, world.skew_b_cell, world.skew_mailbox_cell]
+    |> list.any(fn(cell) { ffi_vm.cells_get(cells, cell) != 0 })
+
+  [
+    #(ffi_vm.table_size(state.world.faults) > 0, "armed faults"),
+    #(skewed, "clock skew"),
+    #(ffi_vm.cells_get(cells, world.mailbox_down_cell) == 1, "mailbox down"),
+    #(state.delay == Holding, "network delay"),
+  ]
+  |> list.filter_map(fn(pair) {
+    case pair.0 {
+      True -> Ok(pair.1)
+      False -> Error(Nil)
+    }
+  })
+}
+
+/// A stranger for the op with this index: a suite of its own and one call
+/// to the mailbox over a dialer of its own, node `s`, whose requests and
+/// timers park with the runner like a daemon's.
+fn stranger(state: State) -> fn(Int) -> ops.Stranger {
+  let the_world = state.world
+  let bytes = state.seed
+  let at = mailbox_endpoint()
+  let dialer = world.dialer(the_world, "s")
+
+  fn(index) {
+    let link =
+      pairing.Link(
+        call: fn(request, timeout) {
+          mailbox_client.call(dialer, at, "stranger", request, timeout)
+          |> result.replace_error(Nil)
+        },
+        clock: world.poll_clock(the_world, "s"),
+      )
+
+    ops.Stranger(
+      suite: suite.new(bytes, "stranger" <> int.to_string(index)),
+      link:,
+    )
   }
 }
 
@@ -757,7 +1037,7 @@ fn restart(state: State, party: Party) -> State {
 
   // The old tree finishes dying, its lock closing in an unregistered
   // process, before the new one takes the lock.
-  let state = settle_with(state, ffi_vm.Every)
+  let state = settle(state)
   let handle = start_tree(daemon.config)
   let state = trace(state, "restart " <> daemon.name)
 
@@ -792,7 +1072,7 @@ fn kill_daemon_child(state: State, party: Party, role: String) -> State {
 
     False -> {
       kill_role(api.supervisor(daemon.handle), role)
-      let state = settle_with(state, ffi_vm.Every)
+      let state = settle(state)
       let state = trace(state, "kill " <> daemon.name <> " " <> role)
       with_daemon(state, Daemon(..daemon, kills: daemon.kills + 1))
     }
@@ -807,7 +1087,7 @@ fn kill_mailbox_child(state: State, role: String) -> State {
 
     False -> {
       kill_role(state.mailbox.supervisor, role)
-      let state = settle_with(state, ffi_vm.Every)
+      let state = settle(state)
       let state = trace(state, "kill m " <> role)
       State(..state, mailbox_kills: state.mailbox_kills + 1)
     }
@@ -857,15 +1137,12 @@ fn jump(state: State, to: Int) -> State {
 }
 
 /// Waits for quiescence, drains every report, and checks safety if
-/// anything was written.
+/// anything was written. Quiescence is confirmed over every process, so a
+/// kill's dying processes and an op between two requests are both waited
+/// for.
 fn settle(state: State) -> State {
-  settle_with(state, ffi_vm.Registered)
-}
-
-/// `settle`, confirming quiescence over `scan`.
-fn settle_with(state: State, scan: ffi_vm.Scan) -> State {
   // A VM that never quiesces is a harness fault; the run stops.
-  case ffi_vm.quiesce(50_000_000, scan) {
+  case ffi_vm.quiesce(50_000_000) {
     Error(Nil) -> abort(state, "the VM never became quiescent")
 
     Ok(_) -> {
@@ -936,10 +1213,32 @@ fn integrate(state: State, inbound: Inbound) -> State {
       State(..state, timers: [timer, ..state.timers])
     }
 
-    world.Answered(id:, response:) ->
+    world.Answered(id:, response:) -> {
+      let state = served(state, id, response)
       State(..state, answers: dict.insert(state.answers, id, response))
+    }
 
     world.Finished(op:, outcome:) -> finished(state, op, outcome)
+
+    world.Issued(op:, run:, code:) -> {
+      let ledger = code_ledger.issued(state.ledger, op, run, code)
+      trace(State(..state, ledger:), "issued op" <> int.to_string(op))
+    }
+  }
+}
+
+/// Shows the code ledger the mailbox's own answer to a released request,
+/// before any lie the runner may tell its reader.
+fn served(state: State, id: Int, response: Response) -> State {
+  // Only a request that decoded has an answer worth following.
+  case dict.get(state.requests, id) {
+    Ok(Request(node:, tag:, read: net.Decoded(request), ..)) -> {
+      let #(ledger, found) =
+        code_ledger.served(state.ledger, node, tag, request, response)
+      add_violations(State(..state, ledger:), found)
+    }
+
+    _ -> state
   }
 }
 
@@ -984,7 +1283,6 @@ fn requested(
   let #(seq, state) = next_seq(state, content)
   let key = content <> "|" <> pad(seq)
   let state = request_checks(state, node, read)
-  let parked = Parked(key:, node:, sender:, wire:, read:)
 
   // A process the runner did not spawn takes its first request's key as
   // its ordering role. Several of a run's tasks share their actor's role
@@ -996,11 +1294,26 @@ fn requested(
     False -> dict.insert(state.who, sender, "net:" <> key)
   }
 
-  State(
-    ..state,
-    who:,
-    sends: [parked, ..state.sends],
-    wires: dict.insert(state.wires, wire, key),
+  let tag = tag_of(State(..state, who:), sender, "net:" <> key)
+  let parked = Parked(key:, node:, sender:, tag:, wire:, read:)
+
+  // The code ledger sees every request as it is written, against what it
+  // knows of the run at that instant.
+  let #(ledger, found) = case read {
+    net.Decoded(request) ->
+      code_ledger.written(state.ledger, node, tag, request)
+    net.Undecodable(_) -> #(state.ledger, [])
+  }
+
+  add_violations(
+    State(
+      ..state,
+      who:,
+      ledger:,
+      sends: [parked, ..state.sends],
+      wires: dict.insert(state.wires, wire, key),
+    ),
+    found,
   )
 }
 
@@ -1008,12 +1321,22 @@ fn requested(
 /// committed outbox row's bytes and is the only one in flight for its
 /// envelope; an `Ack` names only committed `Processed` rows.
 fn request_checks(state: State, node: String, read: net.Read) -> State {
-  // The writer's keeper connection is the store the request must agree with.
-  let daemon = case node {
-    "a" -> state.a
-    _ -> state.b
+  // The writer's keeper connection is the store the request must agree with;
+  // a stranger keeps no store and writes neither kind.
+  case node {
+    "a" -> committed_checks(state, state.a, node, read)
+    "b" -> committed_checks(state, state.b, node, read)
+    _ -> state
   }
+}
 
+/// `request_checks` against one daemon's store.
+fn committed_checks(
+  state: State,
+  daemon: Daemon,
+  node: String,
+  read: net.Read,
+) -> State {
   // Only appends and acks carry a claim about committed state.
   case read {
     net.Decoded(protocol.Append(queue: _, envelope:, ciphertext:, ..)) -> {
@@ -1146,7 +1469,9 @@ fn finished(state: State, index: Int, outcome: world.Outcome) -> State {
     Error(Nil) -> state.ops
   }
 
-  let state = State(..state, ops:)
+  let ledger =
+    code_ledger.finished(state.ledger, index, outcome, state.fault_events)
+  let state = State(..state, ops:, ledger:)
 
   // Only an invitation file feeds a later op.
   case outcome, entry {
@@ -1326,7 +1651,13 @@ fn send(state: State, key: String) -> State {
   let #(found, rest) = list.partition(state.sends, fn(send) { send.key == key })
   let assert [parked, ..] = found as "a ready request is parked"
   let id = state.next_request
-  let request = Request(node: parked.node, wire: parked.wire, read: parked.read)
+  let request =
+    Request(
+      node: parked.node,
+      tag: parked.tag,
+      wire: parked.wire,
+      read: parked.read,
+    )
   let state =
     State(
       ..state,
@@ -1412,8 +1743,18 @@ fn answer(state: State, id: Int) -> State {
     }
 
     Error(Nil), _ -> {
+      let alive = wire_alive(request.wire)
       process.send(request.wire, world.Data(net.frame(response)))
-      trace(answered_wire(state, request.wire), label)
+
+      // An answer handed intact to a reader still alive to act on it is
+      // the moment a code run's verdict is decided (`sim/code_ledger`).
+      let ledger = case alive, request.read {
+        True, net.Decoded(decoded) ->
+          code_ledger.delivered(state.ledger, decoded, response)
+        _, _ -> state.ledger
+      }
+
+      trace(answered_wire(State(..state, ledger:), request.wire), label)
     }
   }
 }
@@ -1429,6 +1770,11 @@ fn appended(read: net.Read) -> Result(BitArray, Nil) {
     | net.Decoded(protocol.DeleteQueue(..))
     | net.Decoded(protocol.PutBlob(..))
     | net.Decoded(protocol.GetBlob(..))
+    | net.Decoded(protocol.OpenRendezvous(..))
+    | net.Decoded(protocol.ClaimRendezvous(..))
+    | net.Decoded(protocol.RendezvousSend(..))
+    | net.Decoded(protocol.RendezvousFetch(..))
+    | net.Decoded(protocol.CloseRendezvous(..))
     | net.Undecodable(_) -> Error(Nil)
   }
 }
@@ -1445,6 +1791,11 @@ fn batch_envelopes(response: Response) -> List(BitArray) {
     | protocol.QueueDeleted
     | protocol.BlobStored(..)
     | protocol.SealedBlob(..)
+    | protocol.RendezvousOpened(..)
+    | protocol.RendezvousClaimed(..)
+    | protocol.RendezvousSent
+    | protocol.RendezvousMessages(..)
+    | protocol.RendezvousClosed
     | protocol.Refused(..) -> []
   }
 }
@@ -1472,6 +1823,12 @@ fn response_name(response: Response) -> String {
     protocol.QueueDeleted -> "deleted"
     protocol.BlobStored(..) -> "blob_stored"
     protocol.SealedBlob(..) -> "sealed_blob"
+    protocol.RendezvousOpened(..) -> "rendezvous_opened"
+    protocol.RendezvousClaimed(..) -> "rendezvous_claimed"
+    protocol.RendezvousSent -> "rendezvous_sent"
+    protocol.RendezvousMessages(messages:) ->
+      "rendezvous_messages " <> int.to_string(list.length(messages))
+    protocol.RendezvousClosed -> "rendezvous_closed"
     protocol.Refused(reason:) -> "refused " <> string.inspect(reason)
   }
 }
@@ -1504,9 +1861,12 @@ fn trace(state: State, line: String) -> State {
 
 /// Reads every node's tables at this instant.
 fn view(state: State) -> #(oracle.View, State) {
+  let a_now = world.clock(state.world, "a")().unix_seconds
+  let b_now = world.clock(state.world, "b")().unix_seconds
   let #(a, cache) =
-    oracle.read_node("a", state.a.keeper, state.decoder, state.cache)
-  let #(b, cache) = oracle.read_node("b", state.b.keeper, state.decoder, cache)
+    oracle.read_node("a", state.a.keeper, state.decoder, state.cache, a_now)
+  let #(b, cache) =
+    oracle.read_node("b", state.b.keeper, state.decoder, cache, b_now)
   let current =
     oracle.View(
       a:,
@@ -1545,6 +1905,18 @@ fn facts(state: State) -> oracle.Facts {
     unexpected: list.sort(unexpected, fn(x, y) { int.compare(x.0, y.0) }),
     tombstoned: state.tombstoned,
     corrupted: state.corrupted,
+    failures_seen: state.failures_seen,
+    code_runs: code_ledger.runs(state.ledger),
+    code_pairings: code_ledger.pairings(state.ledger, state.fault_events),
+    owed: code_ledger.owed(state.ledger, state.fault_events),
+    released: code_ledger.released(state.ledger),
+    conditions: case
+      state.fault_events == 0
+      && !list.contains(state.script.enabled, seed.NetDelay)
+    {
+      True -> oracle.Fair
+      False -> oracle.Faulted
+    },
   )
 }
 
@@ -1564,14 +1936,17 @@ fn party_of(op: Op) -> Result(Party, Nil) {
     | seed.ArmLoss(party:, ..)
     | seed.ArmLie(party:, ..)
     | seed.Forge(party:, ..)
-    | seed.Restart(party:) -> Ok(party)
+    | seed.Restart(party:)
+    | seed.CodeInvite(party:)
+    | seed.CodeAccept(party:, ..) -> Ok(party)
 
     seed.Advance(..)
     | seed.ArmStore(..)
     | seed.ToggleMailbox
     | seed.SetSkew(..)
     | seed.Kill(..)
-    | seed.RestoreMailbox -> Error(Nil)
+    | seed.RestoreMailbox
+    | seed.Stranger(..) -> Error(Nil)
   }
 }
 
@@ -1582,7 +1957,17 @@ fn safety(state: State) -> State {
     list.fold(current.tombstones, state.tombstoned, fn(acc, row) {
       set.insert(acc, #(row.queue, row.envelope))
     })
-  let state = State(..state, tombstoned:)
+
+  // Every failure a daemon has recorded is remembered, so a later step
+  // that finds one gone inside its window is caught (`failures_kept`).
+  let failures_seen =
+    [current.a, current.b]
+    |> list.fold(state.failures_seen, fn(acc, node) {
+      list.fold(node.failures, acc, fn(acc, row) {
+        set.insert(acc, #(node.name, row))
+      })
+    })
+  let state = State(..state, tombstoned:, failures_seen:)
   let #(violations, excuses) = oracle.safety(current, facts(state))
 
   record(state, violations, excuses)
@@ -1688,9 +2073,12 @@ fn snapshot(state: State) -> List(String) {
     })
   let daemon_tables = [
     "relationships", "offers", "outbox", "processed", "deliveries",
-    "sent_messages", "audit", "meta",
+    "sent_messages", "audit", "meta", "rendezvous_failures",
   ]
-  let mailbox_tables = ["grants", "queues", "envelopes", "tombstones"]
+  let mailbox_tables = [
+    "grants", "queues", "envelopes", "tombstones", "rendezvous",
+    "rendezvous_messages",
+  ]
   let dumps =
     list.flatten([
       list.flat_map(daemon_tables, fn(table) {
@@ -1724,7 +2112,7 @@ fn teardown(state: State) -> Nil {
   process.kill(state.mailbox.supervisor)
   list.each(state.spawned, process.kill)
 
-  let _ = ffi_vm.quiesce(50_000_000, ffi_vm.Every)
+  let _ = ffi_vm.quiesce(50_000_000)
   let _ = drain(state)
   let _ = sqlight.close(state.a.keeper)
   let _ = sqlight.close(state.b.keeper)
