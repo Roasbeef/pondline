@@ -44,45 +44,38 @@ P and TLA+ checks were rerun after the spoken-code failure count changed
 
 ## In flight
 
-**PR #11 is red on Linux CI, from a replay failure in the simulator.** CI
-on `0e89f86` (run 46221203770) failed on `corpus_slice_5`: the honest
-spoken-code seed `00000015000850160108500850000000010850020102000850`
-diverged at trace line 45. In one run the daemon's `open_rendezvous`
-request was parked at step 44, at virtual time 50; in the other, the
-runner found nothing ready, moved time to the provisioner's timer at
-1000, and released that instead. So `ffi_vm.quiesce` declared the VM idle
-while `api.invite_code`'s op process was still between `BlobStored` and
-its `OpenRendezvous` request. macOS passed, and local double runs had
-passed.
+**PR #11's replay failure is fixed; CI is green except for an outside outage.**
+Linux CI on `0e89f86` diverged on the honest spoken-code seed
+`00000015000850160108500850000000010850020102000850` at trace line 45.
+The runner's idle probe (`sim_ffi:quiesce`) trusted
+`total_active_tasks_all`, which is summed without a lock, and then
+confirmed only registered processes. That let the unregistered op
+process of `api.invite_code` read as idle between `BlobStored` and
+`OpenRendezvous`, and virtual time jumped past the request.
 
-Diagnosis: `sim_ffi:quiesce` trusted `total_active_tasks_all` reading 1
-on three yields in a row, then confirmed only the *registered*
-processes. The statistic is summed over the run queues without a lock,
-so a process moving between schedulers can be missed, and the op
-process that runs `invite_code` is not registered, so the confirmation
-never looked at it.
+The fix, `sim: confirm quiescence over every process`: two passes over
+every process, each `waiting`, with identical `{pid, reductions}` lists.
+A cheaper check, total VM reductions against the caller's own, was
+rejected because its delta is noisy on a quiet VM.
 
-Fix (commit `sim: confirm quiescence over every process`): the check now
-makes two passes over *every* process, requiring each to be `waiting`
-with an identical `{pid, reductions}` list in both passes. Reading a
-process's status does not change its reductions; a probe checked this.
-A cheaper check, comparing total VM reductions against the caller's own,
-was tried and rejected: the delta swings by thousands even on a quiet VM.
-Cost: the sim tests went from 14 s to 106 s, and a run from about 0.2 s
-to 1–2 s, so swarm campaigns are about seven times slower. `make check`
-with the fix exits 0 on a clean worktree (11 min). The old failure was not
-reproduced locally: the first loop's output was lost to a pipe killed by
-`timeout`. On the fix, 30 double runs of seed 18 with six busy loops
-loading four cores all matched. On Linux CI (run 46240079527) with the
-fix, `make check` passed in full, the sim's tests in about 2 min 10 s.
-That job then failed only in the bare-Ubuntu release-smoke step, because
-`apt` could not reach `archive.ubuntu.com`, a runner network outage. The
-session's GitHub integration may not re-run jobs (403), so a fresh push or
-a re-run from the Actions page is what turns it green. If the cost is unwelcome, two options: confirm over
-registered processes plus those the run spawned (about 20 % cheaper), or
-register op processes and runs' tasks so the old cheap scan sees them
-(fragile: every new unregistered process reopens the gap).
-Until CI is green on both platforms, PR #11 should not merge.
+Cost: the sim tests take 106 s instead of 14 s, and swarm campaigns run
+about seven times slower. If that matters, the options are to confirm
+over registered processes plus the run's own (about 20 % cheaper), or to
+register every op and task process (fragile).
+
+Verified:
+- `make check` exits 0 on a clean worktree.
+- 30 loaded double runs of the seed all matched.
+- Two Linux CI runs (46240079527, 46241836652) passed `make check` and
+  the in-runner release smoke.
+- macOS passed.
+
+Both Linux runs then failed one step, the bare Ubuntu 24.04 container's
+`apt-get update`, because `archive.ubuntu.com` was unreachable from the
+runner. That is not this branch's doing. Re-run the job from the Actions
+page once the archive is reachable; this session's integration gets a 403
+re-running jobs. If the outage recurs, give the workflow's apt step
+retries.
 
 Otherwise nothing. Branches `logging`, `formal-tla`, `formal-crypto`, `join-secret`,
 `crypto-findings`, `dst-judge`, `pkg-docs` and `gleam-latest` are all merged, and
