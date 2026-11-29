@@ -156,8 +156,8 @@ stateDiagram-v2
 
 `abort` records a `runner` violation. It fires when the VM never becomes
 quiescent, when a run releases more than `max_steps` (400,000) events
-(`sim/runner.gleam:96`), or when one virtual instant holds more than
-`max_steps_per_instant` (20,000) (`sim/runner.gleam:99`), which is how a
+(`sim/runner.gleam:114`), or when one virtual instant holds more than
+`max_steps_per_instant` (20,000) (`sim/runner.gleam:117`), which is how a
 livelock is reported.
 
 ## Pipeline: one step of the event loop
@@ -189,9 +189,12 @@ Determinism rests on what this loop controls, so the rules below are the part
 to take from it.
 
 1. **Quiesce.** `sim_ffi:quiesce` waits for `total_active_tasks_all` to read 1
-   across three yields, then confirms that every registered process is
-   `waiting`, because the statistic does not count a process inside a dirty
-   NIF and every SQLite call is one. After a kill it confirms every process.
+   across three yields. It then confirms with two passes over every process,
+   requiring every process to be `waiting` with the same reductions in both.
+   The statistic is only a hint: it does not count a process inside a dirty
+   NIF, and every SQLite call is one. It is also summed without a lock, so a
+   process moving between schedulers can be missed, which once let an
+   unregistered op process read as idle on CI.
 2. **Drain.** `integrate` files each `Inbound`. A parcel joins its sender's
    queue, an arming joins the wheel at `now + delay`, a request runs its
    three checks (`request_checks`) and joins `sends`, an answer joins
@@ -252,12 +255,12 @@ clock, which differs by a millisecond between two runs of one seed.
 A seed is a byte string, so a campaign can draw one and a failure can print
 one. Byte 0 is the mode (`% 4`: approval and budget), bytes 1 and 2 a
 little-endian fault mask, and the rest two-byte ops (op byte, argument byte),
-at most `max_ops` (48) (`sim/seed.gleam:37`). The op byte selects by `% op_count`
-(21) (`sim/seed.gleam:42`). An op whose class is masked is an honest send or a
+at most `max_ops` (48) (`sim/seed.gleam:39`). The op byte selects by `% op_count`
+(26) (`sim/seed.gleam:48`). An op whose class is masked is an honest send or a
 short advance, so a seed keeps making progress. `swarm.draw` makes `3 + 2n`
 bytes with `n` from 8 to 47.
 
-| Op byte `% 21` | Op | Class |
+| Op byte `% 26` | Op | Class |
 | --- | --- | --- |
 | 0, 1 | `Send`, `Burst` | always |
 | 2 to 5 | `Consume`, `Invite`, `Accept`, `Approve` | always |
@@ -275,18 +278,29 @@ bytes with `n` from 8 to 47.
 | 18 | `Restart` | `Restarts` |
 | 19 | `Kill` | `Kills` |
 | 20 | `RestoreMailbox` | `Restore` |
+| 21 | `CodeInvite` (ADR-016) | always |
+| 22, 23 | `CodeAccept`, exact or with one word misheard | always |
+| 24 | `Stranger`, which guesses or walks away | always |
+| 25 | `ArmEngine` on `RendezvousFailures` or `ReserveRendezvousGuess` | `Engine` |
+
+Ops 21 to 25 went on the end of the table, so op bytes below 21 kept their
+meaning and so did every corpus seed. A `CodeInvite` reports its code to the
+runner with an `Issued` message and waits for its run; a `CodeAccept` takes
+the other daemon's oldest unentered code from `sim/code_ledger`'s pool, as an
+`Accept` takes a file; a `Stranger` claims a recent code's nameplate with
+capabilities of its own over node `s`'s dialer.
 
 `NetDelay` has no op: the class turns on the holding rule in `choose`. World
 ops (`Advance`, the arms, `Forge`, `Restart`, `Kill`, `RestoreMailbox`) act in
 the runner; the rest run in a process `spawn_op` starts, because a call blocks
 on an engine whose job the runner has not released. `send`, `invite` and
-`accept` retry `attempts` (3) times (`sim/ops.gleam:46`), `retry_ms` (500) apart
-(`sim/ops.gleam:49`), under an idempotency key. `api.send_with_key` always gets
+`accept` retry `attempts` (3) times (`sim/ops.gleam:68`), `retry_ms` (500) apart
+(`sim/ops.gleam:71`), under an idempotency key. `api.send_with_key` always gets
 no lifetime, so every message lives for the full retention.
 
-Time is a bound on what a seed reaches. `advance_ms` (`sim/seed.gleam:518`)
+Time is a bound on what a seed reaches. `advance_ms` (`sim/seed.gleam:567`)
 moves at most 156,000 ms, so 48 ops and the 900,000 ms `heal_budget_ms`
-(`sim/runner.gleam:102`) bound a run at 8,388 virtual seconds, and skew adds
+(`sim/runner.gleam:120`) bound a run at 8,388 virtual seconds, and skew adds
 at most 600. That is below the 86,400 s `invitation_window_seconds`
 (`limits.gleam:16`), and below the 601,200 s a sender's message lives
 (`message_retention_seconds` minus `retention_slack_seconds`,
@@ -312,12 +326,15 @@ the hook that hits it.
 | `Peer` | none: `forge_op` runs at once | the real mailbox and receiver | `RepeatId`, `StrayAccept`, `StrayReject`, `Garbage` |
 | `Limits` | none: `ops.exceed` | `daemon/api` | Eleven inputs at or past a limit |
 | `Restarts` | none: `restart` | the supervisor killed | A new tree over the same stores |
-| `Kills` | none: `kill` | one child, by registered role | The supervisor's restart; at most two per incarnation of `daemon.kills` (`sim/runner.gleam:790`), and two on the mailbox |
+| `Kills` | none: `kill` | one child, by registered role | The supervisor's restart; at most two per incarnation of `daemon.kills` (`sim/runner.gleam:1070`), and two on the mailbox |
 | `Restore` | none: `restore_mailbox` | the mailbox's tables | Every tombstoned envelope back at its old `seq` |
 
-`seed.job_kinds` (`sim/seed.gleam:583`) lists 23 of the engine's 27 kinds: an
-`ArmEngine` never aims at `Retransmit`, `Incidents`, `IncidentCount` or
-`DrainingInboxes`.
+`seed.job_kinds` (`sim/seed.gleam:635`) lists 23 of the engine's kinds: an
+`ArmEngine` from op 11 never aims at `Retransmit`, `Incidents`,
+`IncidentCount`, `DrainingInboxes` or `ReleaseRendezvousGuess`. ADR-016's
+`RendezvousFailures` and `ReserveRendezvousGuess` are reached by op 25
+instead, which has its own op so that adding them did not move any corpus
+seed's engine fault.
 
 ## The oracle
 
@@ -343,21 +360,33 @@ resumes from is right.
 | `pairings_settled` | liveness | No relationship is `joining`; `awaiting` only with a `pending` peer |
 | `ops_returned` | liveness | Every op returned, and none accepted an input past a limit |
 | `trees_alive` | final | All three supervisors are alive |
+| `code_cap` | at write | A daemon at `max_rendezvous_failures` failures opens and claims no slot |
+| `one_body_per_index` | at write | Each side of a code run sends one body at each index, so `m4` is released at most once |
+| `m4_gated` | at write | No `m4` for a run whose claimant entered other words |
+| `first_claim_stands` | at answer | A slot is bound to its first claimant, and its messages go to no other reader |
+| `code_contact` | safety | A run whose codes differ consumes no offer and starts no joiner's relationship |
+| `guess_bound` | safety | No daemon holds more than `max_rendezvous_failures` guesses inside the window |
+| `code_paired`, `code_misheard` | liveness | A code entered while its slot was live and unclaimed, neither side at the cap, ends paired on both sides, or confirmation failed on both if misheard |
+| `failure_counted` | after heal | Each daemon holds at least `min(cap, owed)` rows for the runs the wire and the ops show past a reservation without a release |
+| `honest_uncounted` | after heal | In a seed no fault touched, no daemon holds more rows than it owes |
+| `failures_kept` | after heal | Rows lost inside the window are at most the releases the wire shows |
 
-Two excuses exist, each counted and printed by the swarm. `lied_append` matches
+Three excuses exist, each counted and printed by the swarm. `lied_append` matches
 a failed row whose `Append` response was a lie. `corrupted_fetch` matches a
 message, receipt or handshake whose envelope reached its reader in a
-lied-about `Batch`.
+lied-about `Batch`. `code_run_faulted` matches a code run held to an
+ending that did not reach it while a fault was armed, fired or standing.
 
 The heal phase clears armed faults, brings the mailbox up, zeroes skews, stops
 holding the network and lets time run in rounds of `heal_round_ms` (5,000)
-(`sim/runner.gleam:105`). It restarts, reconnects and resets nothing, so a stall
+(`sim/runner.gleam:123`). It restarts, reconnects and resets nothing, so a stall
 a fault caused is still a stall when liveness reads it.
 
 Determinism is checked by `sim.double_run`, which runs a seed twice and compares
 snapshots: the event trace, op outcomes, sorted log lines, and a digest of each
-row of the listed tables. The list (`sim/runner.gleam:1689`) holds eight daemon
-tables and four mailbox tables. `fingerprints`, `incidents`, `attempts`,
+row of the listed tables. The list (`sim/runner.gleam:2077`) holds nine daemon
+tables and six mailbox tables, `rendezvous_failures`, `rendezvous` and
+`rendezvous_messages` among them. `fingerprints`, `incidents`, `attempts`,
 `send_keys` and `blobs` are not in it, so a divergence only those tables show
 is not detected.
 
@@ -403,7 +432,7 @@ prints `157 passed, no failures`.
 
 The three misses are harness gaps, each for a different reason.
 
-- **Processed id and digest.** The arm (`engine.gleam:1049`) needs one envelope
+- **Processed id and digest.** The arm (`engine.gleam:1120`) needs one envelope
   id to arrive with different bytes after a `Processed` row exists. The only
   source is a `Corrupt` lie on a `Batch` followed by the intact copy being
   fetched again, so the mailbox must keep the envelope past a corrupted round.
@@ -413,7 +442,7 @@ The three misses are harness gaps, each for a different reason.
   anywhere defends it.
 - **Carrier.** The runner starts each daemon with `tor: None`, so the carrier is
   `Unused`, never subscribes to the sidecar and never reaches `followed`
-  (`carrier.gleam:347`). `workers_test` is what defends the fix.
+  (`carrier.gleam:394`). `workers_test` is what defends the fix.
 - **Expired payloads.** The arm (`relationship.gleam:930`) needs a message past
   its `expires_at`, and the bound in "Seeds and ops" leaves a run about 590,000
   virtual seconds short. `sim/forge` also seals with the full lifetime
@@ -601,8 +630,14 @@ Three rules follow.
 ## Known gaps
 
 - Not driven: the Tor carrier, the local API socket and CLI, mist and
-  `mailbox/http`, `node.stop`, pairing by ticket, and the sweeper's expiry of
-  envelopes.
+  `mailbox/http`, `node.stop`, pairing by ticket alone (a ticket is driven
+  only as a spoken code's hand-off), a `--rendezvous` other than the
+  joiner's own mailbox, and the sweeper's expiry of envelopes.
+- A byzantine mailbox can alter one answer but cannot serve two different
+  bodies at one rendezvous index, so the drivers' first-message rule is
+  exercised only by `one_body_per_index` catching a side that steps again.
+  The failure rows carry no run, so the counting checks are by count per
+  daemon.
 - Not reached in the measurements above: end-to-end retransmit, quarantine,
   offer and message expiry, the digest-mismatch arm.
 - An at-limit input that is refused passes (`ops.exceed`).

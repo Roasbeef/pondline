@@ -57,6 +57,13 @@ fn replay(bytes: BitArray, verbose: runner.Verbosity) -> Nil {
     <> int.to_string(report.virtual_ms)
     <> " virtual ms",
   )
+
+  // Each op's outcome is a line of the snapshot; it says how a code run
+  // ended on each side, which the trace alone does not.
+  report.snapshot
+  |> list.filter(fn(line) { string.starts_with(line, "op ") })
+  |> list.each(fn(line) { io.println("outcome " <> line) })
+
   list.each(report.violations, fn(found) {
     io.println("VIOLATION " <> found.check <> ": " <> found.detail)
   })

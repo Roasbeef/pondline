@@ -34,3 +34,5 @@ docs/adr/012-logging-and-crash-reports.md|Decisions|012 Logging and crash report
 docs/adr/013-embedded-bundle-no-join-secret.md|Decisions|013 Embedded bundle
 docs/adr/014-the-name-is-pondline.md|Decisions|014 The name
 docs/adr/015-grant-tokens-and-daemon-config.md|Decisions|015 Grant tokens and config
+docs/adr/016-spoken-pairing-codes.md|Decisions|016 Spoken pairing codes
+docs/adr/017-named-intro-endpoints.md|Decisions|017 Named intro endpoints

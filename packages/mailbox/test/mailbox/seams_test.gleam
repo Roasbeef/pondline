@@ -1,7 +1,9 @@
 //// The simulation seams of a mailbox node: unset, they are production; set,
 //// each one reaches the boundary it claims to.
 
+import core/id
 import core/mailbox/protocol
+import core/nameplate
 import core/time
 import gleam/erlang/process
 import gleam/list
@@ -29,6 +31,7 @@ fn start(
       timer: source,
       interceptor:,
       store_faults:,
+      random: None,
     ))
 
   #(running, path)
@@ -170,6 +173,48 @@ pub fn a_store_fault_fails_the_coordinator_transaction_test() {
       support.random(43),
       5000,
     )
+
+  support.remove_files(path)
+}
+
+/// A set randomness source is what a nameplate is drawn from, so a
+/// simulation that replays a seed opens every slot under the nameplate it
+/// drew the first time. Four bytes holding 123456 are below the draw's
+/// biased tail and taken as they are.
+pub fn an_injected_random_source_draws_the_nameplate_test() {
+  let path = support.fresh_path()
+  let assert Ok(#(_, running)) =
+    node.start(node.Config(
+      path:,
+      sweep_period_ms: 60_000,
+      clock: fn() { now },
+      names: node.new_names(),
+      timer: timer.WallClock,
+      interceptor: None,
+      store_faults: None,
+      random: Some(support.random(123_456)),
+    ))
+  let assert Ok(Ok(provision)) =
+    coordinator.create_grant(
+      mail.direct(running.names.coordinator),
+      5,
+      support.random(44),
+      5000,
+    )
+  let assert Ok(slot) = id.from_bytes(<<1:size(128)>>)
+
+  let assert protocol.RendezvousOpened(nameplate: drawn, ..) =
+    node.handle(
+      running,
+      protocol.OpenRendezvous(
+        provision:,
+        rendezvous: slot,
+        read: cap(21),
+        append: cap(22),
+        lifetime_seconds: 600,
+      ),
+    )
+  assert nameplate.to_int(drawn) == 123_456
 
   support.remove_files(path)
 }

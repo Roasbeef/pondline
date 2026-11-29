@@ -200,6 +200,41 @@ agents are live and it must not write. Record the ruling in an ADR.
 Empty at the start. Add one bold sentence per incident, with what it cost
 and the fix, when a hazard costs real time.
 
+**A sub-agent's worktree may start from an older commit than the
+orchestrator's head.** Three slices of the spoken-code work began without
+the decision record and the limits their briefs named, and one wrote its
+own stand-ins before it was corrected. Create the worktree from `HEAD`
+yourself, or have the brief's first step be `git log -1`, and give
+absolute paths for anything the slice must read.
+
+**An interrupted orchestrator turn can stop every running sub-agent
+without a completion notice.** Three agents were reported as running for
+twenty-five minutes after they had stopped. Judge liveness by whether the
+worktree is still changing over an interval, not by one recent file time.
+
+**Model checkers on the same box starve the simulation.** With TLC and
+P running beside it (load 14 on 4 cores), the sim's corpus test timed out
+inside `ffi_vm.quiesce` and `make check` went red with nothing wrong; a
+quiet rerun passed. Run the formal checks and the gate one at a time, and
+rerun a sim timeout alone before believing it.
+
+**A newer TLC changes what the script has to match.** The 2026.11 build
+spells a liveness failure "Temporal property ... was violated", which made
+every liveness mutant read as an error, writes trace modules beside the spec
+unless given `-noGenerateSpecTE`, and a killed plan loop let the script
+print that every configuration passed and exit 0. `formal/tla/check.sh`
+now handles all three; check its classifier again when the jar changes.
+
+**A monitor that excuses a failure path checks nothing on it.** The P
+model's `RvGuessCounted` exempted runs a restart killed, which hid exactly
+the crash case the TLA+ model had found. When a model passes where another
+fails, read its exemptions before believing it.
+
+**An organisation spend limit stops every sub-agent at once.** All three
+model agents died mid-run on one limit; each was resumed from its saved
+state with `SendMessage` after the reset, which cost far less than
+restarting them. Tell each what changed while it was stopped.
+
 ---
 
 ## 9. A wave, end to end

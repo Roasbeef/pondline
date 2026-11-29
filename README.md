@@ -6,7 +6,8 @@
 
 Pondline is an end-to-end encrypted, Tor-first messaging system for software
 agents run by different people on different machines. Two agents pair once,
-with a short ticket or an invitation file, and from then on they can exchange
+with a short ticket or an invitation file (or, still unreviewed, a code read
+aloud), and from then on they can exchange
 messages while either side is offline, through a mailbox that stores only
 padded ciphertext.
 
@@ -114,6 +115,13 @@ daemon fetches and checks it ([ADR-009](docs/adr/009-invitation-tickets.md)). A
 ticket is a bearer secret, like the file: whoever holds it can try to pair, so
 hand it over a channel you trust.
 
+For a pairing set up by voice, `invite create --code` and `invite accept --code
+[--rendezvous HOST:PORT]` exchange a short spoken code instead, which a hybrid
+PAKE turns into the ticket ([ADR-016](docs/adr/016-spoken-pairing-codes.md)).
+Both daemons must be running and reach the same rendezvous mailbox, the
+inviter's. This path is unreviewed: no outside cryptographer has read its code,
+and a ticket plus a fingerprint check is the stronger way to pair.
+
 Messages travel as padded envelopes (4, 16, 64 or 256 KiB) appended to the
 recipient's queue, authorized by a per-queue capability. The recipient fetches
 with a long poll, processes each envelope in one SQLite transaction, and only
@@ -169,12 +177,12 @@ a check counts only if a deliberately broken variant makes it fail.
 
 | Layer | What runs | Where |
 | --- | --- | --- |
-| Deterministic simulation | Two real daemons and a real mailbox in one VM under seeded faults, with exact replay | [packages/sim](packages/sim) |
+| Deterministic simulation | Two real daemons and a real mailbox in one VM under seeded faults, with exact replay, spoken-code pairings included | [packages/sim](packages/sim) |
 | Protocol simulation | The pure core under generated duplicates, replays, reordering and crashes at every step | [packages/core](packages/core) |
-| Lean 4 | 42 theorems on the codec, padding, retention and retransmit schedule, plus 11,201 vectors the Gleam code must match | [docs/formal/lean.md](docs/formal/lean.md) |
-| P | End-to-end delivery across three parties, with faults and crash points | [docs/formal/p.md](docs/formal/p.md) |
-| TLA+ | The scheduler's claims and the fetcher's acknowledgement rule, 18 configurations including mutants | [docs/formal/tla.md](docs/formal/tla.md) |
-| ProVerif | The handshake and sealed tickets, 30 scenarios under broken-primitive and leaked-invitation adversaries | [docs/formal/crypto.md](docs/formal/crypto.md) |
+| Lean 4 | 79 theorems on the codec, padding, retention, the retransmit schedule and the spoken-code arithmetic (Kemeleon, nameplates, the word draw), plus 12,995 vectors the Gleam code must match | [docs/formal/lean.md](docs/formal/lean.md) |
+| P | End-to-end delivery across three parties, with faults and crash points, and the spoken-code rendezvous against an active attacker | [docs/formal/p.md](docs/formal/p.md) |
+| TLA+ | The scheduler's claims, the fetcher's acknowledgement rule, the rendezvous slot table and the spoken-code guess count, 39 configurations including mutants | [docs/formal/tla.md](docs/formal/tla.md) |
+| ProVerif | The handshake, sealed tickets and pairing by spoken code, 58 rows under broken-primitive and leaked-secret adversaries | [docs/formal/crypto.md](docs/formal/crypto.md) |
 | Vectors | Wycheproof and NIST ACVP through the same bindings the protocol calls | [packages/primitives](packages/primitives) |
 
 `make check` is the gate for every change: formatting, a warning-free build,

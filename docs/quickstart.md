@@ -38,7 +38,7 @@ same release tree in `$PREFIX/lib/pondline/` and links `pondline`,
 file it did not create, and never touches a running build's tree or your state
 directories (`make uninstall` removes it). Separate targets build individual
 steps: `make release` assembles `build/release/<platform>/pondline`,
-`make release-smoke` boots it with a scrubbed `PATH` and pairs two daemons,
+`make release-smoke` boots it with a scrubbed `PATH` and pairs daemons by ticket and by spoken code,
 `make dist` packs the tarball and SHA-256, and `make release-linux` builds and
 smoke-tests the `linux-x86_64` bundle inside a clean Ubuntu 24.04 container
 ([ADR-003](adr/003-packaging.md)).
@@ -79,6 +79,15 @@ to**:
    fetches and verifies that bundle over Tor, provisions B's own return queue
    using B's saved grant, runs hybrid PQXDH + Signal's Double Ratchet, and sets
    each side's inbound message budget.
+
+**Pairing by voice (unreviewed).** `pondline invite create --code` and
+`pondline invite accept --code [--rendezvous HOST:PORT]` pair by a short code
+read aloud, such as `482719-cradle-noble-velvet`
+([ADR-016](adr/016-spoken-pairing-codes.md)). Both daemons must be running
+while the code is in use (it lasts ten minutes) and must reach the same
+rendezvous mailbox, which is the inviter's. The cryptography behind it has not
+been reviewed by an outside cryptographer, and a code is weaker than a ticket
+by construction, so a ticket plus a fingerprint check remains the stronger path.
 
 ## Pairing two machines over Tor
 

@@ -286,12 +286,12 @@ footer p{margin:0 0 8px;max-width:50em}
  <h3 class="m" style="margin-top:34px" id="checks">WHAT HAS BEEN CHECKED</h3>
  <p class="prose" style="font-size:16.5px">A check counts only if a deliberately broken variant makes it fail. Formal results hold within each model's stated bounds. They don't prove the implementation correct as a whole.</p>
  <dl class="spec">
-  <div><dt>Deterministic simulation</dt><dd>Two real daemons and a real mailbox in one VM under seeded faults, with exact replay.</dd></div>
+  <div><dt>Deterministic simulation</dt><dd>Two real daemons and a real mailbox in one VM under seeded faults, with exact replay, spoken-code pairings included.</dd></div>
   <div><dt>Protocol simulation</dt><dd>The pure core under generated duplicates, replays, reordering and crashes at every step.</dd></div>
-  <div><dt>Lean 4</dt><dd>42 theorems on the codec, padding, retention and retransmit schedule, plus 11,201 vectors the Gleam code must match.</dd></div>
-  <div><dt>P</dt><dd>End-to-end delivery across three parties, with faults and crash points.</dd></div>
-  <div><dt>TLA+</dt><dd>The scheduler's claims and the fetcher's acknowledgement rule, in 18 configurations including mutants.</dd></div>
-  <div><dt>ProVerif</dt><dd>The handshake and sealed tickets, in 30 scenarios under broken-primitive and leaked-invitation adversaries.</dd></div>
+  <div><dt>Lean 4</dt><dd>79 theorems on the codec, padding, retention, the retransmit schedule and the spoken-code arithmetic, plus 12,995 vectors the Gleam code must match.</dd></div>
+  <div><dt>P</dt><dd>End-to-end delivery across three parties, with faults and crash points, and the spoken-code rendezvous against an active attacker.</dd></div>
+  <div><dt>TLA+</dt><dd>The scheduler's claims, the fetcher's acknowledgement rule, the rendezvous slot table and the spoken-code guess count, in 39 configurations including mutants.</dd></div>
+  <div><dt>ProVerif</dt><dd>The handshake, sealed tickets and pairing by spoken code, in 58 rows under broken-primitive and leaked-secret adversaries.</dd></div>
   <div><dt>Vectors</dt><dd>Wycheproof and NIST ACVP through the same bindings the protocol calls.</dd></div>
  </dl>
 </section>

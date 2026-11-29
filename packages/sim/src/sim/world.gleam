@@ -103,6 +103,12 @@ pub type Inbound {
 
   /// An operator op finished, with what the runner needs to know of it.
   Finished(op: Int, outcome: Outcome)
+
+  /// A `CodeInvite` op's daemon answered with a spoken code (ADR-016):
+  /// the run's slot identifier and the code's text, which the runner hands
+  /// to a later `CodeAccept` as it hands invitation files across. Sent
+  /// while the op goes on to wait for the run to end.
+  Issued(op: Int, run: BitArray, code: String)
 }
 
 /// What an operator op came to.
@@ -130,6 +136,26 @@ pub type Outcome {
 
   /// A call that answered something the op did not expect.
   Other(text: String)
+
+  /// A pairing by spoken code ended, for the side the op drove (ADR-016).
+  Coded(ending: CodeEnding)
+}
+
+/// How a pairing by spoken code ended for one side: `daemon/api`'s
+/// `PairingOutcome`, without the joiner's contact, which the oracle reads
+/// from the store instead.
+pub type CodeEnding {
+  /// The hand-off completed.
+  CodePaired
+
+  /// The inviter's slot ended with nobody's first message.
+  CodeNeverClaimed
+
+  /// The run stopped before any confirmation verdict.
+  CodeStalled
+
+  /// The confirmation failed, the one ending that is counted.
+  CodeFailed
 }
 
 /// Where a fault is armed.

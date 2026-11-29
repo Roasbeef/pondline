@@ -3,6 +3,7 @@
 
 import core/endpoint
 import core/id
+import core/limits
 import core/offer
 import core/plan.{Plan}
 import core/relationship
@@ -14,6 +15,7 @@ import daemon/node
 import daemon/store
 import daemon/support
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
@@ -92,6 +94,7 @@ pub fn a_populated_first_schema_migrates_test() {
        DROP INDEX relationships_by_invitation;
        ALTER TABLE relationships DROP COLUMN invitation;
        DROP TABLE send_keys;
+       DROP TABLE rendezvous_failures;
        PRAGMA user_version=1;",
       connection,
     )
@@ -109,6 +112,114 @@ pub fn a_populated_first_schema_migrates_test() {
   let assert Ok(connection) = sqlight.open(path)
   assert outbox_rows(connection) == Ok(rows_before)
   let assert Ok(Nil) = sqlight.close(connection)
+}
+
+/// Reserved spoken-code guesses count per endpoint inside the window that
+/// ends now, and a reservation prunes those that left it (ADR-016).
+pub fn rendezvous_failures_count_inside_their_window_test() {
+  let #(opened, _) = open()
+  let window = limits.rendezvous_failure_window_seconds
+  let here = "127.0.0.1:4000"
+  let there = "127.0.0.1:4001"
+  let later = Instant(at.unix_seconds + window)
+
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, here, at)
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, here, at)
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, there, at)
+
+  assert store.rendezvous_failures(opened, here, at) == Ok(2)
+  assert store.rendezvous_failures(opened, there, at) == Ok(1)
+
+  // The last second inside the window still counts; the next does not.
+  let edge = Instant(later.unix_seconds - 1)
+  assert store.rendezvous_failures(opened, here, edge) == Ok(2)
+  assert store.rendezvous_failures(opened, here, later) == Ok(0)
+
+  // A reservation made once the old ones left the window prunes them.
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, there, later)
+  assert store.rendezvous_failures(opened, here, at) == Ok(0)
+  assert store.rendezvous_failures(opened, there, later) == Ok(1)
+  let assert Ok(Nil) = store.close(opened)
+}
+
+/// At `limits.max_rendezvous_failures` standing reservations the next is
+/// refused and writes nothing; another endpoint is unaffected, and a
+/// release, which a verified success makes, gives exactly one place back.
+pub fn a_reservation_past_the_cap_is_refused_and_a_release_frees_one_test() {
+  let #(opened, _) = open()
+  let here = "127.0.0.1:4000"
+  let cap = limits.max_rendezvous_failures
+
+  let reservations =
+    list.map(list.repeat(Nil, cap), fn(_) {
+      let assert Ok(store.Reserved(reservation)) =
+        store.reserve_rendezvous_guess(opened, here, at)
+      reservation
+    })
+
+  assert store.reserve_rendezvous_guess(opened, here, at)
+    == Ok(store.CapReached)
+  assert store.rendezvous_failures(opened, here, at) == Ok(cap)
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, "127.0.0.1:4001", at)
+
+  // A release deletes its own row only, and twice is as good as once.
+  let assert [first, ..] = reservations
+  let assert Ok(Nil) = store.release_rendezvous_guess(opened, first)
+  let assert Ok(Nil) = store.release_rendezvous_guess(opened, first)
+  assert store.rendezvous_failures(opened, here, at) == Ok(cap - 1)
+
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, here, at)
+  assert store.reserve_rendezvous_guess(opened, here, at)
+    == Ok(store.CapReached)
+  let assert Ok(Nil) = store.close(opened)
+}
+
+/// One more reservation than the cap, made at once from as many
+/// connections to one file, yields exactly the cap: the count and the
+/// insert share one `BEGIN IMMEDIATE` transaction, so no two of them read
+/// the same count below the cap.
+pub fn concurrent_reservations_never_pass_the_cap_test() {
+  let #(opened, path) = open()
+  let here = "127.0.0.1:4000"
+  let cap = limits.max_rendezvous_failures
+  let answers = process.new_subject()
+  let ready = process.new_subject()
+
+  // Every racer opens its connection first and waits for the start, so the
+  // reservations begin together rather than in the order of the spawns.
+  list.each(list.repeat(Nil, cap + 1), fn(_) {
+    process.spawn(fn() {
+      let go = process.new_subject()
+      let assert Ok(own) = store.open(path, suite.suite())
+      process.send(ready, go)
+      let assert Ok(Nil) = process.receive(go, 10_000)
+      process.send(answers, store.reserve_rendezvous_guess(own, here, at))
+      let assert Ok(Nil) = store.close(own)
+    })
+  })
+
+  let starts =
+    list.map(list.repeat(Nil, cap + 1), fn(_) {
+      let assert Ok(go) = process.receive(ready, 10_000)
+      go
+    })
+  list.each(starts, fn(go) { process.send(go, Nil) })
+
+  let guesses =
+    list.map(starts, fn(_) {
+      let assert Ok(Ok(guess)) = process.receive(answers, 10_000)
+      guess
+    })
+
+  assert list.count(guesses, fn(guess) { guess == store.CapReached }) == 1
+  assert store.rendezvous_failures(opened, here, at) == Ok(cap)
+  let assert Ok(Nil) = store.close(opened)
 }
 
 fn outbox_rows(connection: sqlight.Connection) -> Result(Int, sqlight.Error) {

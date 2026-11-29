@@ -94,6 +94,7 @@ pub fn start_mailbox_with(
       timer: timer.WallClock,
       interceptor:,
       store_faults: None,
+      random: None,
     ))
   let assert Ok(server) =
     mailbox_http.start(

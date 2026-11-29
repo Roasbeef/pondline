@@ -20,6 +20,9 @@ export PATH="$PATH:$HOME/.dotnet/tools"
 if [ -z "${DOTNET_ROOT:-}" ] && [ -d "$HOME/.dotnet" ]; then
   export DOTNET_ROOT="$HOME/.dotnet"
 fi
+if ! command -v dotnet >/dev/null 2>&1 && [ -n "${DOTNET_ROOT:-}" ]; then
+  export PATH="$PATH:$DOTNET_ROOT"
+fi
 
 seed=20261101
 dll="PGenerated/PChecker/net8.0/Pondline.dll"
@@ -44,6 +47,34 @@ cases=(
   "cxRestore 3000 DeliveredAndReceipted|QueuesDrain"
   "cxBlock 3000 DeliveredAndReceipted"
   "cxLateRetry 5000 QueuesDrain|DeliveredAndReceipted"
+
+  # The rendezvous (ADR-016): PTst/rv_judge.p. Each names its monitor
+  # (rv_safety.p) by its assertion text. The cxRv* cases are recalls of the
+  # failure count before the reserve design (docs/formal/p.md, "What the
+  # model found").
+  "mutRvSecond 1000 verdicts against code"
+  "mutRvNoCheck 300 without a matching confirmation"
+  "mutRvReseal 300 sealed the hand-off a second time"
+  "mutRvAcceptAny 1000 no holder of its code released"
+  "mutRvClaimReplace 300 a second claim replaced the holder"
+  "mutRvOwnSide 300 served side [0-9]+ its own message"
+  "mutRvNeither 300 a capability of neither side acted"
+  "mutRvNoExpiry 300 after it expired"
+  "mutRvStalePlate 300 an expired slot of the same nameplate"
+  "mutRvCountAll 300 counted run [0-9]+, which ended"
+  "mutRvJoinerNoCount 300 saw no m4, and did not count it"
+  "mutRvNoCap 300 started a rendezvous with [0-9]+ failures"
+  "mutRvUnbounded 300 outlived its slot|RvRunsEnd"
+  "mutRvRefundAny 300 gave back its reservation without verifying"
+  "mutRvReserveLate 1000 without counting it"
+  "mutRvNoAtomic 1000 reserved a failure row .* past the cap"
+  "mutRvForever 300 RvRunsEnd"
+  "cxRvAttInviter 1000 without counting it"
+  "cxRvMitm 1000 without counting it"
+  "cxRvAbandon 1000 without counting it"
+  "cxRvCrash 2000 without counting it"
+  "cxRvPastCap 1000 failed guesses against daemon"
+  "cxRvConc 2000 failed guesses against daemon"
 )
 
 if [ "${1:-}" != "--no-compile" ]; then
