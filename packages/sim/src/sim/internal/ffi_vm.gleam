@@ -178,6 +178,18 @@ pub fn table_delete(table: Table(key, value)) -> Nil
 @external(erlang, "sim_ffi", "table_clear")
 pub fn table_clear(table: Table(key, value)) -> Nil
 
+/// How many entries the table holds: for the fault table, how many faults
+/// are armed and not yet fired.
+///
+/// ## Examples
+///
+/// ```gleam
+/// ffi_vm.table_size(table)
+/// // -> 0
+/// ```
+@external(erlang, "sim_ffi", "table_size")
+pub fn table_size(table: Table(key, value)) -> Int
+
 /// A positive integer no other call in this VM returns. Used only for names
 /// that never reach a snapshot, such as a run's in-memory database names.
 ///

@@ -16,13 +16,14 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
 | Component | Real | Simulated |
 | --- | --- | --- |
 | Daemon trees (`daemon/node`: engine, store, scheduler, fetchers, fetch manager, provisioner, carrier, status, events, lock, the pairing registry) | all of it, started with `node.start` | nothing |
-| Mailbox tree (`mailbox/node`: coordinator, notifier, sweeper, `service`, the long poll) | all of it | nothing |
-| Operator and agent | `daemon/api` calls from op processes | which calls, from the seed |
+| Mailbox tree (`mailbox/node`: coordinator, notifier, sweeper, `service`, the long poll, the rendezvous slots) | all of it | the nameplate draw's randomness, from the seed through `node.Config.random` |
+| Operator and agent | `daemon/api` calls from op processes, spoken codes included (`invite_code`, `await_code`, `accept_code`) | which calls, from the seed; how a code was heard |
+| A stranger on a nameplate (ADR-016) | `daemon/pairing.run_joiner` and `mailbox_client` over a dialer of its own (node `s`) | its capabilities and guessed words, from the seed |
 | HTTP | the client's framing (`mailbox_client`, `core/http1`) and the mailbox codec | mist; `sim/net` frames the server side as `mailbox/http` does |
 | Network | `transport.Dialer` seam | `world.dialer`: requests and responses park with the runner |
 | Stores | SQLite with full strictness | shared-cache in-memory databases kept alive by a keeper connection |
 | Clocks and timers | weft's `Injected` timer source, `weft/poll` | one virtual clock in `atomics`, a timer wheel in the runner |
-| Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, X25519, Ed25519 | `sim/suite`: entropy from seed and counter; fake ML-KEM and ML-DSA at real sizes |
+| Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, X25519, Ed25519, the whole CPaceOQUAKE run and Kemeleon | `sim/suite`: entropy from seed and counter; fake ML-KEM (keys that pass FIPS 203's modulus check, so Kemeleon round-trips them) and ML-DSA at real sizes |
 | Cross-actor mail | `daemon/mail`, `mailbox/mail` handles | interceptors park every parcel |
 
 ## Key Types
@@ -31,11 +32,33 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
   (`% 4`: approval × budget), bytes 1–2 a little-endian fault mask over
   `FaultClass` (`StoreDaemon`, `StoreMailbox`, `Engine`, `NetLoss`,
   `NetDelay`, `MailboxDown`, `Byzantine`, `Skew`, `Peer`, `Limits`,
-  `Restarts`, `Kills`, `Restore`), then two-byte ops (`op % 21`, argument).
+  `Restarts`, `Kills`, `Restore`), then two-byte ops (`op % 26`, argument).
   A masked op is an honest send or a short advance. `mask_off` clears
-  classes. `op_count` went from 20 to 21 for `RestoreMailbox`; every corpus
-  op byte is below 20, so the corpus kept its meaning, while a swarm seed
-  drawn from the same generator seed now decodes differently.
+  classes. New ops only ever go on the end of the table: `op_count` went
+  from 20 to 21 for `RestoreMailbox` (every corpus op byte then below 20)
+  and from 21 to 26 for spoken codes (every corpus op byte then below 21),
+  so the corpus kept its meaning each time, while a swarm seed drawn from
+  the same generator seed decodes differently. The spoken-code ops
+  (ADR-016) are 21 `CodeInvite(party)`, 22 `CodeAccept(party, pick,
+  Exact)`, 23 `CodeAccept(party, pick, Misheard(word))`, 24
+  `Stranger(pick, intent)` (`Guesses` runs the joiner's half with guessed
+  words, `WalksAway` leaves the slot claimed and silent) and 25, the
+  `Engine` class's fault on the two rendezvous jobs (`RendezvousFailures`,
+  `ReserveRendezvousGuess`), which has its own op because `job_kinds` is
+  indexed by the argument and adding them there would have moved every
+  corpus seed's engine fault. Only op 25 is gated: a code op is an
+  operator's or a stranger's, not a fault.
+- `sim/code_ledger` (ADR-016): what the runner knows about every code
+  run, keyed by its slot identifier, and the checks that read the wire.
+  The runner feeds it at dispatch (`dispatched`, with a `Start`: the cap,
+  whether a joiner's slot was `Waiting`, the faults so far and standing),
+  as requests are written (`written`), as the mailbox answers before any
+  lie (`served`), and as an answer reaches a live reader intact
+  (`delivered`). It keeps the pool of codes (`issued`, `take`, `recent`)
+  the way the runner keeps invitation files, marks the points of a run the
+  counting rule turns on (the inviter handed `m3`, its `m4`, its close; the
+  joiner's `m3`, the `m4` it opens), and gives the oracle `runs`,
+  `pairings`, `owed` and `released`.
 - `sim/restore`: the `Restore` class. `install` adds a `sim_backup` table
   and a trigger to the mailbox's database before the node starts, so
   every envelope the mailbox inserts is copied inside its own
@@ -46,7 +69,9 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
   `never_resurrected` does not blame the mailbox for the harness's
   restore.
 - `sim/world`: `World` (inbox, `Cells`, fault `Table`), the `Inbound` message
-  every seam reports with, and one builder per seam.
+  every seam reports with (`Issued(op, run, code)` is a `CodeInvite`'s
+  code, sent while the op waits for its run), the `Outcome` an op ends
+  with (`Coded(CodeEnding)` for a code run), and one builder per seam.
 - `sim/runner`: `run(seed, Options) -> Report` (violations, excuses, the
   snapshot, steps, virtual time).
 - `sim/oracle`: `View`, `Facts`, `safety`, `liveness`, `Violation`, `Excuse`.
@@ -77,8 +102,9 @@ inside its step.
 
 - **Exact replay.** Every corpus and regression seed runs twice and the
   snapshots (event trace, op outcomes, log lines, a digest of every row of
-  the eight daemon and four mailbox tables `runner.snapshot` lists, which
-  leave out `fingerprints`, `incidents`, `attempts`, `send_keys` and
+  the nine daemon and six mailbox tables `runner.snapshot` lists, which
+  include `rendezvous_failures`, `rendezvous` and `rendezvous_messages`
+  and leave out `fingerprints`, `incidents`, `attempts`, `send_keys` and
   `blobs`) must be identical (`test/sim/corpus_test.gleam`);
   `sim/swarm --double` does the same over a campaign.
 - **Quiescence sees dirty NIFs.** `erlang:statistics(total_active_tasks_all)`
@@ -103,12 +129,25 @@ inside its step.
   `lied_append` (a failed row whose `Append` response was a lie) and
   `corrupted_fetch` (a message, receipt or handshake whose envelope reached
   its reader in a lied-about fetch response, which the reader dropped and
-  acknowledged). `sim/oracle`'s module doc is the reference. Removed as
+  acknowledged), and `code_run_faulted` (a spoken-code run held to an
+  ending that did not reach it while a fault was armed, fired or standing,
+  the excuse naming them: ADR-016's run is lost with its daemon by design).
+  `sim/oracle`'s module doc is the reference. Removed as
   fixed: `h4_retried_send` and `h4_retried_accept` (ADR-011; the ops send
   each payload tag as its idempotency key with `api.send_with_key`, and an
   accept is keyed by its invitation) and `closed_queue_unacked` (the
   fetcher acknowledges before it checks liveness, and the fetch manager
   drains retired queues a restart left owing).
+- **Spoken codes are checked on the wire and in the store.** At write and
+  answer time (`sim/code_ledger`): `code_cap`, `one_body_per_index` (so
+  `m4` is released at most once), `m4_gated` and `first_claim_stands`. In
+  the store, after every write: `code_contact` and `guess_bound`. After the
+  heal: `code_paired` and `code_misheard` (liveness), and the three
+  counting checks, `failure_counted` (at least `min(cap, owed)` rows),
+  `honest_uncounted` (in a seed no fault touched, no more rows than owed)
+  and `failures_kept` (rows lost inside the window at most the releases
+  the wire shows). The counting rule is the daemon's reserve-then-release
+  (`sim/code_ledger`'s module doc).
 - **Kill budget.** At most two kills per daemon incarnation and two on the
   mailbox, so the supervisors' wall-clock restart intensity never decides a
   run.
@@ -138,12 +177,12 @@ Fixed so far:
   default deadline (`now + retention`) was refused `BadDeadline`, which the
   scheduler treated as permanent (`outbox_settled`). The sender's slack
   below the mailbox's maximum and the retried, shortened offers fixed it;
-  the seed is the corpus's second-to-last entry.
+  the seed is the corpus entry commented "H1".
 - H2 (ADR-010): a byzantine peer repeats a message id; the receiver's commit
   failed on `UNIQUE (contact, message_id)`, the envelope was never
   acknowledged and every later one on that queue waited behind it
   (`queues_drained`). The core now ignores the repeat and records an
-  incident; the seed is the corpus's second-to-last entry.
+  incident; the seed is the corpus entry commented "H2".
 - The P model's counterexample (ADR-010, addendum): a mailbox restored from
   a backup serves envelopes the receiver already acknowledged. The engine
   answered each `Repeat` and the fetcher never named it again, so the
@@ -151,7 +190,41 @@ Fixed so far:
   (`queues_drained`). Found by the P model first; the `restore` class was
   added to make the swarm see it, and it finds it blind on the pre-fix
   code. A repeat now marks its row unacknowledged; the seed is the
-  corpus's last entry.
+  corpus entry commented "The P model's counterexample".
+- Two ADR-016 counting findings, made against the code before the
+  reserve-then-release rule, which fixed both; the seeds are the corpus's
+  last two entries. A misheard code's failed confirmation went uncounted
+  when the engine failed the record before applying it
+  (`00040015000850190617010850085008c0`, `failure_counted`); and two codes
+  open at once at two failures, each passing the count before either
+  recorded, left A holding four guesses inside the window
+  (`000000150008501701085008501500085017010850085015000850150008501800085018010850085008c0`,
+  `guess_bound`).
+
+## Spoken-code mutants
+
+Each new check was shown to catch a one-line mutant of production code on
+a corpus seed, then the mutant was reverted (the change's report has the
+commands):
+
+- `core/pairing_code.password` ignores the words: the misheard seed
+  pairs, `m4_gated`, `code_contact` (both sides) and `code_misheard`.
+- `core/rendezvous.inviter_release` skips the `confirm_J` check: the
+  misheard seed, `m4_gated` and `code_misheard`.
+- `mailbox/service.claim_rendezvous` binds a second claim on a claimed
+  slot: the walks-away seed, `first_claim_stands`.
+- `daemon/api.check_failures` refuses only past the cap: the cap seed,
+  `code_cap` three times.
+- `daemon/pairing.linger` re-runs the inviter's steps: the honest
+  operator-approval seed, `one_body_per_index`.
+- `daemon/pairing.joiner_steps` releases its reservation before sending
+  `m3`: the misheard seed, `failure_counted` and `failures_kept`.
+- the inviter never releases on a match: the honest seed,
+  `honest_uncounted`.
+- `daemon/store.reserve_rendezvous_guess` admits a guess at the cap: the
+  two-codes-at-once seed, `guess_bound`.
+- the same function prunes every row: two misheard runs,
+  `failure_counted` and `failures_kept`.
 
 ## Known gaps
 
@@ -159,16 +232,19 @@ Fixed so far:
   local API socket and CLI, mist, `node.stop`'s lock wait (the runner kills
   the supervisor itself), the sweeper's expiry of envelopes (virtual time
   never reaches retention).
-- Pairing by ticket (ADR-009) is not driven: the runner pairs by file, and
-  `PutBlob`/`GetBlob` appear only as names in traces and as variants the
-  byzantine mailbox's wrong-kind answer covers.
-- Pairing by spoken code (ADR-016) is not driven. The five rendezvous
-  requests and their answers appear only in `sim/net.describe`, the
-  runner's trace names and its total matches; no op opens or claims a
-  slot, so the pairing registry in each daemon tree is never given a run.
-  `seed.job_kinds` leaves out the engine's two rendezvous jobs
-  (`RendezvousFailures`, `RecordRendezvousFailure`), and the mailbox's
-  nameplate draw would read the system's randomness, not the seed.
+- Pairing by ticket (ADR-009) is driven only as a spoken code's hand-off:
+  `invite_code` stores the blob and `accept_code` fetches it. No op pairs
+  by `invite create --ticket` alone.
+- Spoken codes (ADR-016): the runner hands a code across only to the other
+  daemon's own mailbox (no `--rendezvous`); a byzantine mailbox can
+  corrupt, truncate or replace one answer but cannot serve two different
+  bodies at one index, so the drivers' first-message rule is exercised
+  only through `one_body_per_index` catching a side that steps again; the
+  failure rows carry no run, so the counting checks are by count per
+  daemon; and an inviter handed `m3` is owed a row from the wire only when
+  no fault touched its op, because a reservation the engine failed looks
+  on the wire like a judged guess (an op that reports `confirmation
+  failed` is owed a row whatever the faults).
 - A store fault is armed per node and fires on the next transactions, so
   which job it hits depends on the schedule, not on its kind.
 - The swarm draws op arguments uniformly; ops that need an earlier op's

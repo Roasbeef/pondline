@@ -23,7 +23,9 @@
 //// 1. `decode` splits the header from the ops.
 //// 2. `decode_ops` reads two bytes at a time through `op_of`.
 //// 3. `op_of` picks the op by `byte % op_count` and its arguments from the
-////    second byte, or the honest stand-in when the class is masked.
+////    second byte, or the honest stand-in when the class is masked. The
+////    spoken-code ops (ADR-016) are an operator's and a stranger's, not
+////    faults, so only their engine fault is gated.
 
 import core/mailbox/protocol
 import daemon/engine
@@ -36,10 +38,14 @@ import gleam/string
 /// The most ops one seed runs.
 pub const max_ops = 48
 
-/// How many distinct ops the op byte selects among. Every corpus seed's op
-/// bytes are below 20, so raising this from 20 to 21 for `RestoreMailbox`
-/// kept their meaning.
-pub const op_count = 21
+/// How many distinct ops the op byte selects among. It has only grown, and
+/// each new op went on the end of the table, so a corpus seed keeps its
+/// meaning as long as every op byte in it is below the count it was
+/// written under: 20 to 21 for `RestoreMailbox`, when every corpus op byte
+/// was below 20, and 21 to 26 for the spoken-code ops (ADR-016), when every
+/// corpus op byte was below 21. A swarm seed drawn from the same generator
+/// seed decodes differently after each change.
+pub const op_count = 26
 
 /// One of the two daemons.
 pub type Party {
@@ -308,6 +314,17 @@ pub type Ending {
   Decline
 }
 
+/// How a joiner's operator heard the spoken code read to them (ADR-016).
+pub type Hearing {
+  /// Word for word.
+  Exact
+
+  /// With word `word` (1 to 3) heard as another word on the list, which
+  /// passes the local check, spends the code and must fail the PAKE's
+  /// confirmation on both sides.
+  Misheard(word: Int)
+}
+
 /// One step of the script.
 pub type Op {
   /// The agent sends one message of `size` bytes to its `contact`th
@@ -372,6 +389,32 @@ pub type Op {
   /// acknowledgements: every envelope it has tombstoned comes back at its
   /// old place in its queue (`sim/restore`).
   RestoreMailbox
+
+  /// The operator creates an invitation and a spoken code for it
+  /// (`invite create --code`, ADR-016), hands the code to the runner the
+  /// way an operator reads it out, and waits for the run to end.
+  CodeInvite(party: Party)
+
+  /// The operator enters, as `heard`, the `pick`th code the other daemon
+  /// read out that nobody has entered yet (`invite accept --code`).
+  CodeAccept(party: Party, pick: Int, heard: Hearing)
+
+  /// A stranger who learned a nameplate claims the slot of the `pick`th
+  /// most recent code, entered or not, with capabilities of its own. If its
+  /// claim stands it acts on `intent`. Before the joiner it spends the
+  /// code; after the joiner it must be refused.
+  Stranger(pick: Int, intent: Intent)
+}
+
+/// What a stranger whose claim stands does next.
+pub type Intent {
+  /// Runs the joiner's half with words it guessed: a spent guess the
+  /// inviter counts.
+  Guesses
+
+  /// Nothing: the slot stays claimed and silent until its shortened
+  /// expiry, so a later claim meets a live, claimed slot.
+  WalksAway
 }
 
 /// A decoded seed.
@@ -480,7 +523,13 @@ fn op_of(op: Int, arg: Int, enabled: List(FaultClass)) -> Op {
     17 -> gated(Limits, fn() { Exceed(party:, limit: limit_of(arg / 2)) })
     18 -> gated(Restarts, fn() { Restart(party:) })
     19 -> gated(Kills, fn() { Kill(victim: victim_of(arg)) })
-    _ -> gated(Restore, fn() { RestoreMailbox })
+    20 -> gated(Restore, fn() { RestoreMailbox })
+    21 -> CodeInvite(party:)
+    22 -> CodeAccept(party:, pick: arg / 2 % 3, heard: Exact)
+    23 ->
+      CodeAccept(party:, pick: arg / 2 % 3, heard: Misheard(1 + arg / 8 % 3))
+    24 -> Stranger(pick: arg % 4, intent: intent_of(arg / 4))
+    _ -> gated(Engine, fn() { arm_code_engine(arg) })
   }
 }
 
@@ -579,7 +628,10 @@ fn unwrap_kind(found: Result(engine.JobKind, Nil)) -> engine.JobKind {
   }
 }
 
-/// Every engine job kind, in declaration order.
+/// Every engine job kind an `ArmEngine` op picks by its argument, in
+/// declaration order. The two spoken-code jobs are left out and reached
+/// by their own op instead (`arm_code_engine`), so this list, and with it
+/// every corpus seed's engine fault, is unchanged.
 pub fn job_kinds() -> List(engine.JobKind) {
   [
     engine.Invite,
@@ -606,6 +658,34 @@ pub fn job_kinds() -> List(engine.JobKind) {
     engine.MarkAcked,
     engine.OutboxPending,
   ]
+}
+
+/// A stranger's intent from an index: half guess, half walk away.
+fn intent_of(index: Int) -> Intent {
+  case index % 2 {
+    0 -> Guesses
+    _ -> WalksAway
+  }
+}
+
+/// An engine fault on one of the two jobs a spoken-code run asks of the
+/// engine, from its argument byte. They have an op of their own because
+/// `job_kinds` is indexed by the argument, so adding them there would have
+/// changed which job every corpus seed's engine fault hits.
+fn arm_code_engine(arg: Int) -> Op {
+  // The second bit picks the job.
+  let kind = case arg / 2 % 2 {
+    0 -> engine.RendezvousFailures
+    _ -> engine.ReserveRendezvousGuess
+  }
+
+  // The third bit: does the job run before it fails?
+  let fate = case arg / 4 % 2 {
+    0 -> engine.ApplyThenFail
+    _ -> engine.FailBeforeApply
+  }
+
+  ArmEngine(party: party_of(arg), kind:, fate:)
 }
 
 /// A network loss from its argument byte.

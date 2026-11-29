@@ -8,7 +8,7 @@
 
 -export([term_digest/1, quiesce/2, quiet_logger/0, restore_logger/1, cells_new/1, cells_get/2, cells_put/3, cells_add/3,
          table_new/0, table_put/3, table_take/2, table_get/2, table_delete/1,
-         table_clear/1, unique/0, os_pid/0,
+         table_clear/1, table_size/1, unique/0, os_pid/0,
          monotonic_us/0, registered_role/1, supervisor_children/1,
          install_sink/0, sink_lines/1, uninstall_sink/1, active_tasks/0]).
 
@@ -63,6 +63,7 @@ cells_add(Ref, I, D) -> atomics:add_get(Ref, I, D).
 
 table_new() -> ets:new(sim_faults, [set, public]).
 table_put(T, K, V) -> ets:insert(T, {K, V}), nil.
+table_size(T) -> ets:info(T, size).
 table_take(T, K) ->
     case ets:take(T, K) of
         [{_, V}] -> {ok, V};

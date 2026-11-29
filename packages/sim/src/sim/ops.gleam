@@ -21,18 +21,40 @@
 //// An input past a limit that the daemon accepts comes back as `Other`,
 //// which the oracle fails: a limit is a MUST of the spec.
 ////
+//// ## Spoken codes
+////
+//// A pairing by spoken code (ADR-016) is three ops. `code_invite` calls
+//// `api.invite_code`, hands the code's text and the run's slot to the
+//// runner with an `Issued` report, as an operator reads the code out, and
+//// then waits in `api.await_code` for the run the daemon's pairing
+//// registry owns. `code_accept` enters the text the runner gives it, which
+//// the runner has already made exact or misheard, with `api.accept_code`.
+//// `stranger` is a third claimant built from production parts: it claims
+//// the slot with capabilities of its own over a dialer of its own (node
+//// `s`), and if the claim stands runs `pairing.run_joiner` with words it
+//// guessed, counting nothing. None of the three retries: a code is one
+//// run, and an operator who wants another makes a new code.
+////
 //// ## Flow
 ////
 //// 1. `body` maps an op to the closure its process runs.
 //// 2. `send_tags`, `invite`, `accept` and `exceed` are the calls with
 ////    retries or limits; the rest call the API once.
+//// 3. `code_invite`, `code_accept` and `stranger` are the spoken-code
+////    ops, whose endings `coded` names.
 
+import core/crypto/suite.{type Suite}
+import core/field
 import core/id
 import core/limits
+import core/mailbox/protocol
 import core/offer
+import core/pairing_code
 import core/secret
 import daemon/api
+import daemon/pairing
 import gleam/bit_array
+import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
 import gleam/option.{None}
@@ -58,17 +80,29 @@ pub type Env {
     sleep: fn(Int) -> Nil,
     /// The production configuration.
     mode: Mode,
+    /// Where a `CodeInvite` reports its code.
+    inbox: Subject(world.Inbound),
+    /// A stranger's suite and its way to the rendezvous, for the op with
+    /// this index.
+    stranger: fn(Int) -> Stranger,
   )
+}
+
+/// What a stranger claimant needs: entropy of its own, and one call to the
+/// rendezvous mailbox over a connection of its own.
+pub type Stranger {
+  Stranger(suite: Suite, link: pairing.Link)
 }
 
 /// The closure an op's process runs, or `Error(Nil)` for an op that does
 /// not call the API. `index` makes payload tags and labels unique; `file`
-/// is the invitation an `Accept` (or a limit on one) redeems.
+/// is the invitation an `Accept` (or a limit on one) redeems, and `code`
+/// the text a `CodeAccept` enters or a `Stranger` guesses with.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// ops.body(env, 3, seed.Consume(seed.A), Error(Nil))
+/// ops.body(env, 3, seed.Consume(seed.A), Error(Nil), Error(Nil))
 /// // -> Ok(fn() { .. })
 /// ```
 pub fn body(
@@ -76,6 +110,7 @@ pub fn body(
   index: Int,
   op: Op,
   file: Result(BitArray, Nil),
+  code: Result(String, Nil),
 ) -> Result(fn() -> Outcome, Nil) {
   // Ops that act on the world rather than through the API have no body.
   case op {
@@ -111,6 +146,18 @@ pub fn body(
 
     seed.Exceed(party:, limit:) ->
       Ok(fn() { exceed(env, index, party, limit, file) })
+
+    seed.CodeInvite(party:) -> Ok(fn() { code_invite(env, index, party) })
+
+    // An entry with no code to enter, or a stranger with no nameplate to
+    // claim, is the runner's short wait instead.
+    seed.CodeAccept(party:, ..) ->
+      result.map(code, fn(text) {
+        fn() { code_accept(env, index, party, text) }
+      })
+
+    seed.Stranger(intent:, ..) ->
+      result.map(code, fn(text) { fn() { stranger(env, index, text, intent) } })
 
     seed.Advance(..)
     | seed.ArmStore(..)
@@ -499,7 +546,8 @@ fn past(outcome: Outcome) -> Outcome {
     | world.Done
     | world.Refused(_)
     | world.Unavailable
-    | world.Other(_) -> outcome
+    | world.Other(_)
+    | world.Coded(_) -> outcome
   }
 }
 
@@ -559,6 +607,145 @@ fn one_send(
 
       sent_outcome([#(tag, answer, unavailable)])
     }
+  }
+}
+
+/// Creates an invitation with a spoken code, reports the code, and waits
+/// for the run to end. The wait reads the current handle, so after a
+/// restart it asks a registry that never heard of the run, which answers
+/// `NotFound`: ADR-016's run does not survive its daemon.
+fn code_invite(env: Env, index: Int, party: Party) -> Outcome {
+  // The run's mode decides whether the joiner needs the operator's approval.
+  let approval = case env.mode.approval {
+    seed.Automatic -> offer.AutoApprove
+    seed.ByOperator -> offer.OperatorApproves
+  }
+
+  // The label is unique to the op, so the oracle finds this run's offer.
+  let invited =
+    handle(env, party)
+    |> result.try(fn(daemon) {
+      api.invite_code(daemon, code_label(index), approval, env.mode.budget)
+    })
+
+  // Only a code that exists is read out; then the op waits for its run.
+  case invited {
+    Error(error) -> failure(error)
+
+    Ok(invited) -> {
+      let assert Ok(text) = bit_array.to_string(secret.expose(invited.code))
+        as "a pairing code is text"
+      process.send(
+        env.inbox,
+        world.Issued(op: index, run: id.to_bytes(invited.run), code: text),
+      )
+
+      let ended =
+        handle(env, party)
+        |> result.try(fn(daemon) { api.await_code(daemon, invited.run) })
+      coded(ended)
+    }
+  }
+}
+
+/// The offer label a `CodeInvite` op gives its invitation, which is how
+/// the oracle finds the offer a code run minted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// ops.code_label(7)
+/// // -> "code 7"
+/// ```
+pub fn code_label(index: Int) -> String {
+  "code " <> int.to_string(index)
+}
+
+/// Enters a spoken code at the joiner's daemon, against its own mailbox.
+fn code_accept(env: Env, index: Int, party: Party, text: String) -> Outcome {
+  let description = "code accept " <> int.to_string(index)
+
+  handle(env, party)
+  |> result.try(fn(daemon) {
+    api.accept_code(daemon, secret.new(<<text:utf8>>), None, description, None)
+  })
+  |> coded
+}
+
+/// A third claimant on the nameplate `text` names. Its claim carries
+/// capabilities only it holds. A claim that stands either walks away,
+/// leaving the slot claimed and silent, or runs the joiner's half with the
+/// guessed words, whose failure is counted by nobody, since a stranger
+/// keeps no count. A guess that pairs is `Other`: it has one chance in
+/// 2^33, so it is a finding, not luck.
+fn stranger(
+  env: Env,
+  index: Int,
+  text: String,
+  intent: seed.Intent,
+) -> Outcome {
+  let Stranger(suite:, link:) = env.stranger(index)
+  let assert Ok(guess) = pairing_code.decode(text)
+    as "the runner hands a stranger a well-formed code"
+  let assert Ok(read) = field.fresh_capability(suite)
+    as "the stranger's suite draws a capability"
+  let assert Ok(append) = field.fresh_capability(suite)
+    as "the stranger's suite draws a capability"
+
+  let claim =
+    protocol.ClaimRendezvous(
+      nameplate: pairing_code.nameplate(guess),
+      read:,
+      append:,
+    )
+
+  // A refused claim is the first claim standing, or a slot that is gone;
+  // only a claim the mailbox bound to the stranger goes on to a run.
+  case link.call(claim, pairing.call_ms), intent {
+    Ok(protocol.RendezvousClaimed(..)), seed.WalksAway -> world.Done
+
+    Ok(protocol.RendezvousClaimed(rendezvous:, ..)), seed.Guesses -> {
+      let slot = pairing.Slot(rendezvous:, read:, append:)
+      let lifetime = limits.rendezvous_claimed_seconds * 1000
+
+      // A stranger keeps no count, so every reservation is granted.
+      let uncounted =
+        pairing.Ledger(reserve: fn() { Ok(Nil) }, release: fn(_) { Nil })
+
+      // A stranger's guess that pairs is the finding; any ending is not.
+      case pairing.run_joiner(suite, link, slot, guess, lifetime, uncounted) {
+        Ok(_) -> world.Other("a stranger's guessed words paired")
+        Error(ending) -> world.Coded(ending_of(ending))
+      }
+    }
+
+    Ok(protocol.Refused(reason)), _ ->
+      world.Refused("claim refused " <> string.inspect(reason))
+
+    Ok(_), _ ->
+      world.Other("the rendezvous answered a claim with something else")
+
+    Error(Nil), _ -> world.Unavailable
+  }
+}
+
+/// A spoken-code call's answer as an outcome.
+fn coded(answer: Result(api.PairingOutcome, api.ApiError)) -> Outcome {
+  case answer {
+    Ok(api.Paired(..)) -> world.Coded(world.CodePaired)
+    Ok(api.NeverClaimed) -> world.Coded(world.CodeNeverClaimed)
+    Ok(api.Stalled) -> world.Coded(world.CodeStalled)
+    Ok(api.ConfirmationFailed) -> world.Coded(world.CodeFailed)
+    Error(error) -> failure(error)
+  }
+}
+
+/// A run driver's ending as an outcome's.
+fn ending_of(ending: pairing.Ending) -> world.CodeEnding {
+  case ending {
+    pairing.NeverClaimed -> world.CodeNeverClaimed
+    pairing.Stalled -> world.CodeStalled
+    pairing.ConfirmationFailed -> world.CodeFailed
   }
 }
 
