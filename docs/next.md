@@ -39,8 +39,9 @@ P and TLA+ checks were rerun after the spoken-code failure count changed
 
 Nothing. PR #11 merged with CI green except the bare Ubuntu 24.04
 release-smoke step, which failed twice because `apt-get update` could not
-reach `archive.ubuntu.com` (an outage, not the branch). The first `main`
-run after the merge is the check that it has cleared.
+reach `archive.ubuntu.com` (an outage, not the branch). It has cleared:
+`main` at `6b6c326` is green on every job (CI run 46247403993, and the
+Pages build).
 
 Branch `dst-depth` is unmerged, unreviewed and still uses the old name: 14 commits
 of harness fixes and uncommitted doc edits, with its campaign logs in a session
