@@ -6,10 +6,12 @@ so nobody re-litigates them, what is deliberately left open, and how to
 verify a change. Rewrite it when you finish a body of work.
 
 It is deliberately not a history; the git log and the commit bodies carry
-how each change was reviewed. This edition was written 2026-11-14 on
-branch `ccr-0ad8b239-6a8knz`, which adds spoken pairing codes (ADR-016) on
-top of `main` at `a1be404`. Its claims about that work were checked against
-the branch; the rest stands as the 2026-11-02 edition left it.
+how each change was reviewed. This edition was written 2026-11-14 and
+updated 2026-11-29 on branch `ccr-0ad8b239-6a8knz` (PR #11), which adds
+spoken pairing codes (ADR-016) and records the named intro endpoint decision
+(ADR-017) on top of `main` as of PR #12. Its claims about that work were
+checked against the branch; the rest stands as the 2026-11-02 edition left
+it.
 
 The previous edition's three unmerged worktrees have landed, its
 `join_secret` and crypto items are closed, and its DST judging is done. Its
@@ -22,8 +24,9 @@ is now the first item below.
 ## Where the tree is
 
 `make check` and `make release-smoke` exit 0 on Gleam 1.19.2. `make formal` runs
-Lean, P, TLC and ProVerif; each check last passed on the code it models, and no
-modelled code has changed since except line positions.
+Lean, P, TLC and ProVerif; each check last passed on the code it models. The
+P and TLA+ checks were rerun after the spoken-code failure count changed
+(ADR-016, addendum of 2026-11-28); the P check takes about 20 minutes now.
 
 | Body of work | Where it stands |
 | --- | --- |
@@ -33,9 +36,9 @@ modelled code has changed since except line positions.
 | Daemon (`packages/daemon`) | Engine, scheduler, fetchers, provisioner, carrier, local API, CLI. ADRs 006, 008, 009, 010, 011. |
 | Logging (`packages/telemetry`) | Typed logfmt over `logger`; OTP's reports are rebuilt from their shape; send payloads and invitation files travel as `Secret` (ADR-012). |
 | Tor (`packages/tor`, `native/pondline-tor`) | Arti sidecar over an Erlang port (ADR-001). |
-| Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay. Judged; see item 1 below and `docs/architecture/sim.md`. |
+| Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay, spoken-code pairings under faults (29 corpus seeds). Judged; see item 1 below and `docs/architecture/sim.md`. |
 | Packaging | Self-contained release, install, dist, `pondline-update` and CI/release workflows (ADR-003). macOS arm64 and Linux x86_64 built and smoke-tested. |
-| Formal (`docs/formal/README.md`) | Lean, P, TLA+ (18 configurations) and ProVerif (58 rows, 28 of them the spoken-code exchange). Mutants fail as expected in each. |
+| Formal (`docs/formal/README.md`) | Lean, P (delivery and the spoken-code rendezvous), TLA+ (39 configurations, 21 of them the rendezvous) and ProVerif (58 rows, 28 of them the spoken-code exchange). Mutants fail as expected in each. |
 | Spoken pairing codes (ADR-016) | `invite create --code` and `invite accept --code`: a six-digit nameplate and three words, the password of the CPaceOQUAKE hybrid PAKE, run over a rendezvous slot at the inviter's mailbox, handing off a ticket. On the branch, unmerged. See "Spoken pairing codes" below for what is implemented, tested and assumed. |
 | Docs | Every package has an architecture `README.md`; `docs/architecture/system.md` covers the whole. The top README and `docs/quickstart.md` are for outside readers. |
 
@@ -78,6 +81,18 @@ encoding is a bijection onto its byte strings; one spelling per nameplate; no
 modulo bias in the word draw; one parse for the framed public context. The
 transcriptions are tied to the Gleam by 12 995 conformance vectors.
 
+**Found by the models.** The failure count as first built let a guess at
+the code go uncounted: a joiner whose `m3` send was refused or whose `m4`
+wait was interfered with ended `Stalled`, an inviter closed the slot before
+recording, the registry's deadline or a crash could fall in between, a
+failed record was dropped, and runs side by side all passed a cap read at
+the start. The TLA+ guess model found it, the P model and two hand-written
+simulation seeds reproduce it, and the daemon now reserves a row before a
+guess can be spent and refunds it only on a verified success (ADR-016,
+addendum of 2026-11-28; spec §4.4). Each daemon gives at most three failed
+guesses per endpoint in 24 hours. The cost: an honest run that stalls after
+reserving is counted too.
+
 **Found by the proofs.** The Kemeleon draft's inclusive range for the random
 multiple lets one polynomial value sum to exactly 2^3128, which 391 bytes
 cannot hold. `core/crypto/kemeleon` now stops one short, which differs from
@@ -93,29 +108,32 @@ than a Diffie-Hellman oracle, which ProVerif does not terminate on. **No
 outside cryptographer has read any of it.** The quickstart mentions the
 commands and does not recommend them.
 
-**Not run on this branch.** The P and TLA+ checks, `make release
-release-smoke`, and anything over a real Tor network. The Lean and ProVerif
-checks were run in full.
+**Run on this branch.** Every formal check: Lean and ProVerif in full, the
+TLA+ script in full (39 configurations, exit 0) and the P check and judge
+(exit 0). CI ran `make release release-smoke` on both platforms. Nothing
+has run over a real Tor network.
 
 **Follow-ups, none started.**
 
 - An outside review of ADR-016, the key schedule and the timing argument.
   This gates recommending the feature.
-- A P model of the slot lifecycle (claims, expiry, the first-message rule,
-  the guess budget, the failure cap). One was started and stopped unfinished
-  and unverified; nothing of it is on the branch.
 - That Elligator 2's output lies on the curve is tested, not proved. The
   Lean project has no dependencies, and the proof needs finite-field theory
   at the level of Mathlib.
-- Simulation coverage: `node.Config` does not carry the nameplate
-  randomness, `seed.job_kinds` lacks the two new engine jobs, and no seed
-  opens a rendezvous.
+- Engine failures on a reservation are mapped to a refusal but driven by
+  no daemon test and modelled by neither P nor TLA+; the simulation's engine
+  fault op does reach them.
 - The prompt for a code echoes what is typed and has no test. A pairing
   registry restart loses its runs and leaves their slots to expire.
 - A claim carries no credential, so a stranger who guesses a live nameplate
   (one chance in a thousand per try at most) spends that code.
-- Named intro endpoints by DNS (Roasbeef/pondline#9), which would also let
-  a code find a self-hosted rendezvous.
+- Named intro endpoints by DNS (Roasbeef/pondline#9) are decided in
+  ADR-017 and not built: the requester brings its own ticket, sealed to a
+  hybrid intro key a DNSSEC-signed record names. Building it needs a crypto
+  profile amendment for the sealed box and a spec §4.1 amendment first.
+- The Elligator 2 map and Kemeleon run on BEAM bignums, whose timing
+  depends on password-derived values. A native helper in Rust, beside the
+  Tor sidecar, is the remedy if review asks for it; it needs its own ADR.
 
 ## What to do next
 
@@ -202,7 +220,7 @@ None of these is unfinished work somebody forgot.
   then the packages pin weft by git ref.
 - **Spoken pairing codes** (Roasbeef/pondline#1): built on the branch, not
   reviewed outside, not recommended. The follow-ups are listed above.
-- **Named intro endpoints** (Roasbeef/pondline#9): research.
+- **Named intro endpoints** (Roasbeef/pondline#9): decided (ADR-017), not built.
 - **Initiator deniability** (Roasbeef/pondline#2): sketched for a CryptoProfileV2,
   which is also where `CT || PQSPK` goes into the HKDF info
   (`docs/crypto-profile-v1.md` §10).
