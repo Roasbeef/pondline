@@ -107,11 +107,18 @@ inside its step.
   and leave out `fingerprints`, `incidents`, `attempts`, `send_keys` and
   `blobs`) must be identical (`test/sim/corpus_test.gleam`);
   `sim/swarm --double` does the same over a campaign.
-- **Quiescence sees dirty NIFs.** `erlang:statistics(total_active_tasks_all)`
-  does not count a process inside a dirty NIF, and every SQLite call is one;
-  `ffi_vm.quiesce` also checks that every registered process is `waiting`
-  (every process, after a kill or restart). Without it, about one seed in
-  ten diverged.
+- **Quiescence is confirmed over every process.**
+  `erlang:statistics(total_active_tasks_all)` does not count a process
+  inside a dirty NIF (every SQLite call is one), and it is summed over the
+  run queues without a lock, so it can miss a process moving between
+  schedulers. `ffi_vm.quiesce` treats it as a hint and then reads every
+  process's status and reductions twice, passing only when every process
+  was `waiting` in both passes and the passes are identical. Reading the
+  registered processes alone missed dirty NIFs in about one seed in ten
+  before it was added. Later, on a loaded CI runner, it missed the
+  unregistered op process of `api.invite_code` between `BlobStored` and its
+  `OpenRendezvous`, so time jumped and the honest spoken-code seed
+  diverged. The two passes cost about 1.5 ms a step.
 - **Keys are content, not arrival order.** Parcels are keyed by sender role
   (`op<n>`, `req<n>`, `forge<n>`, `net:<its first request>` for a run's
   task, or the seam's label), target, label and a sequence per that stem;

@@ -189,9 +189,12 @@ Determinism rests on what this loop controls, so the rules below are the part
 to take from it.
 
 1. **Quiesce.** `sim_ffi:quiesce` waits for `total_active_tasks_all` to read 1
-   across three yields, then confirms that every registered process is
-   `waiting`, because the statistic does not count a process inside a dirty
-   NIF and every SQLite call is one. After a kill it confirms every process.
+   across three yields. It then confirms with two passes over every process,
+   requiring every process to be `waiting` with the same reductions in both.
+   The statistic is only a hint: it does not count a process inside a dirty
+   NIF, and every SQLite call is one. It is also summed without a lock, so a
+   process moving between schedulers can be missed, which once let an
+   unregistered op process read as idle on CI.
 2. **Drain.** `integrate` files each `Inbound`. A parcel joins its sender's
    queue, an arming joins the wheel at `now + delay`, a request runs its
    three checks (`request_checks`) and joins `sends`, an answer joins

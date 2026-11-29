@@ -4,8 +4,10 @@
 ////
 //// - `quiesce` asks the schedulers whether anything but the caller is
 ////   runnable (`erlang:statistics(total_active_tasks_all)`), then confirms
-////   it with every process's status, because the statistics do not count a
-////   process while it runs a dirty NIF, and every SQLite call is one. No
+////   it with two identical passes over every process's status and
+////   reductions, because the statistics do not count a process while it
+////   runs a dirty NIF, and every SQLite call is one, and are summed without
+////   a lock, so they can miss a process moving between schedulers. No
 ////   message protocol can answer "nothing else is running" without being
 ////   one more thing that runs.
 //// - `Cells` are `atomics`: the virtual clock and the per-node skew are
@@ -40,28 +42,18 @@ pub type Sink
 /// A saved OTP logger level.
 pub type LogLevel
 
-/// How thoroughly `quiesce` confirms what the scheduler statistics say.
-pub type Scan {
-  /// Every registered process is waiting: the processes that hold a
-  /// SQLite connection, and the code server and loader.
-  Registered
-
-  /// Every process is waiting. Half a millisecond, so only after a kill.
-  Every
-}
-
 /// Waits until nothing but the caller is runnable, across three yields in a
-/// row, and the processes `scan` names are all waiting. `Error(Nil)` after
-/// `max_spins` yields without that.
+/// row, and two passes over every process find each one waiting with the
+/// same reductions. `Error(Nil)` after `max_spins` yields without that.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// ffi_vm.quiesce(1_000_000, ffi_vm.Registered)
+/// ffi_vm.quiesce(1_000_000)
 /// // -> Ok(spins)
 /// ```
 @external(erlang, "sim_ffi", "quiesce")
-pub fn quiesce(max_spins: Int, scan: Scan) -> Result(Int, Nil)
+pub fn quiesce(max_spins: Int) -> Result(Int, Nil)
 
 /// How many processes and ports are runnable or running right now.
 ///

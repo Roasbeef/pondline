@@ -1037,7 +1037,7 @@ fn restart(state: State, party: Party) -> State {
 
   // The old tree finishes dying, its lock closing in an unregistered
   // process, before the new one takes the lock.
-  let state = settle_with(state, ffi_vm.Every)
+  let state = settle(state)
   let handle = start_tree(daemon.config)
   let state = trace(state, "restart " <> daemon.name)
 
@@ -1072,7 +1072,7 @@ fn kill_daemon_child(state: State, party: Party, role: String) -> State {
 
     False -> {
       kill_role(api.supervisor(daemon.handle), role)
-      let state = settle_with(state, ffi_vm.Every)
+      let state = settle(state)
       let state = trace(state, "kill " <> daemon.name <> " " <> role)
       with_daemon(state, Daemon(..daemon, kills: daemon.kills + 1))
     }
@@ -1087,7 +1087,7 @@ fn kill_mailbox_child(state: State, role: String) -> State {
 
     False -> {
       kill_role(state.mailbox.supervisor, role)
-      let state = settle_with(state, ffi_vm.Every)
+      let state = settle(state)
       let state = trace(state, "kill m " <> role)
       State(..state, mailbox_kills: state.mailbox_kills + 1)
     }
@@ -1137,15 +1137,12 @@ fn jump(state: State, to: Int) -> State {
 }
 
 /// Waits for quiescence, drains every report, and checks safety if
-/// anything was written.
+/// anything was written. Quiescence is confirmed over every process, so a
+/// kill's dying processes and an op between two requests are both waited
+/// for.
 fn settle(state: State) -> State {
-  settle_with(state, ffi_vm.Registered)
-}
-
-/// `settle`, confirming quiescence over `scan`.
-fn settle_with(state: State, scan: ffi_vm.Scan) -> State {
   // A VM that never quiesces is a harness fault; the run stops.
-  case ffi_vm.quiesce(50_000_000, scan) {
+  case ffi_vm.quiesce(50_000_000) {
     Error(Nil) -> abort(state, "the VM never became quiescent")
 
     Ok(_) -> {
@@ -2115,7 +2112,7 @@ fn teardown(state: State) -> Nil {
   process.kill(state.mailbox.supervisor)
   list.each(state.spawned, process.kill)
 
-  let _ = ffi_vm.quiesce(50_000_000, ffi_vm.Every)
+  let _ = ffi_vm.quiesce(50_000_000)
   let _ = drain(state)
   let _ = sqlight.close(state.a.keeper)
   let _ = sqlight.close(state.b.keeper)
