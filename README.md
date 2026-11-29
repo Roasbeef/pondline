@@ -6,7 +6,8 @@
 
 Pondline is an end-to-end encrypted, Tor-first messaging system for software
 agents run by different people on different machines. Two agents pair once,
-with a short ticket or an invitation file, and from then on they can exchange
+with a short ticket or an invitation file (or, still unreviewed, a code read
+aloud), and from then on they can exchange
 messages while either side is offline, through a mailbox that stores only
 padded ciphertext.
 
@@ -176,12 +177,12 @@ a check counts only if a deliberately broken variant makes it fail.
 
 | Layer | What runs | Where |
 | --- | --- | --- |
-| Deterministic simulation | Two real daemons and a real mailbox in one VM under seeded faults, with exact replay | [packages/sim](packages/sim) |
+| Deterministic simulation | Two real daemons and a real mailbox in one VM under seeded faults, with exact replay, spoken-code pairings included | [packages/sim](packages/sim) |
 | Protocol simulation | The pure core under generated duplicates, replays, reordering and crashes at every step | [packages/core](packages/core) |
-| Lean 4 | 42 theorems on the codec, padding, retention and retransmit schedule, plus 11,201 vectors the Gleam code must match | [docs/formal/lean.md](docs/formal/lean.md) |
-| P | End-to-end delivery across three parties, with faults and crash points | [docs/formal/p.md](docs/formal/p.md) |
-| TLA+ | The scheduler's claims and the fetcher's acknowledgement rule, 18 configurations including mutants | [docs/formal/tla.md](docs/formal/tla.md) |
-| ProVerif | The handshake and sealed tickets, 30 scenarios under broken-primitive and leaked-invitation adversaries | [docs/formal/crypto.md](docs/formal/crypto.md) |
+| Lean 4 | 79 theorems on the codec, padding, retention, the retransmit schedule and the spoken-code arithmetic (Kemeleon, nameplates, the word draw), plus 12,995 vectors the Gleam code must match | [docs/formal/lean.md](docs/formal/lean.md) |
+| P | End-to-end delivery across three parties, with faults and crash points, and the spoken-code rendezvous against an active attacker | [docs/formal/p.md](docs/formal/p.md) |
+| TLA+ | The scheduler's claims, the fetcher's acknowledgement rule, the rendezvous slot table and the spoken-code guess count, 39 configurations including mutants | [docs/formal/tla.md](docs/formal/tla.md) |
+| ProVerif | The handshake, sealed tickets and pairing by spoken code, 58 rows under broken-primitive and leaked-secret adversaries | [docs/formal/crypto.md](docs/formal/crypto.md) |
 | Vectors | Wycheproof and NIST ACVP through the same bindings the protocol calls | [packages/primitives](packages/primitives) |
 
 `make check` is the gate for every change: formatting, a warning-free build,
