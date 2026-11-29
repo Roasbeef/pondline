@@ -212,14 +212,22 @@ spec RvSlotLife observes eRvSetup, eRvOpened, eRvClaimed, eRvAccess, eRvServed, 
   }
 }
 
-// 7. Counting: only a failed confirmation is counted; a joiner whose m3
-// was stored and whose wait for m4 ended (the slot gone or the time spent)
-// counts it; and a daemon opens or claims no rendezvous while the cap's
-// worth of failures lies inside the window.
-spec RvCounting observes eRvSetup, eRvRecorded, eRvRunEnd, eRvAdmit {
+// 7. Counting. A row is only ever a settle record of a failed
+// confirmation (the code before the reserve design) or a reservation; a
+// reservation is refused once the cap's worth of rows lies in the window,
+// so a daemon never holds more; a reservation is given back only by a run
+// that verified its peer (its check matched, or its m4 opened); a joiner
+// whose m3 was stored and whose wait for m4 ended (the slot gone or the
+// time spent) leaves a row; and a daemon opens or claims no rendezvous
+// while the cap's worth of rows lies inside the window. Rows are what the
+// daemon announces as it writes and deletes them, so this monitor sees
+// exactly the count the daemon decides by.
+spec RvCounting observes eRvSetup, eRvRecorded, eRvRefunded, eRvRunEnd, eRvAdmit, eRvRelease,
+    eRvAccepted {
   var cap: int;
   var window: int;
-  var records: map[int, seq[int]];
+  var rows: map[int, seq[(run: int, t: int)]];
+  var verified: set[int];
 
   start state Watching {
     on eRvSetup do (c: tRvCfg) {
@@ -227,46 +235,111 @@ spec RvCounting observes eRvSetup, eRvRecorded, eRvRunEnd, eRvAdmit {
       window = c.window;
     }
 
-    on eRvRecorded do (r: (daemon: int, run: int, t: int, ending: tRvEnding)) {
-      assert r.ending == EConfFailed,
-        format("daemon {0} counted run {1}, which ended {2}", r.daemon, r.run, r.ending);
-      if (!(r.daemon in records)) {
-        records[r.daemon] = default(seq[int]);
+    on eRvRelease do (r: (author: int, run: int, seal: int, code: int, ctx: int, verdict: bool)) {
+      if (r.verdict && r.author != RvAtk()) {
+        verified += (r.run);
+      }
+    }
+
+    on eRvAccepted do (a: (run: int, code: int, ctx: int, author: int, authorRun: int, seal: int)) {
+      verified += (a.run);
+    }
+
+    on eRvRecorded do (r: (daemon: int, run: int, t: int, ending: tRvEnding, stage: tRvStage)) {
+      var n: int;
+
+      if (r.stage == SSettle) {
+        assert r.ending == EConfFailed,
+          format("daemon {0} counted run {1}, which ended {2}", r.daemon, r.run, r.ending);
+      } else {
+        n = InWindow(r.daemon, r.t);
+        assert n < cap,
+          format("daemon {0} reserved a failure row for run {1} with {2} in the window, past the cap",
+            r.daemon, r.run, n);
       }
 
-      records[r.daemon] += (sizeof(records[r.daemon]), r.t);
+      if (!(r.daemon in rows)) {
+        rows[r.daemon] = default(seq[(run: int, t: int)]);
+      }
+
+      rows[r.daemon] += (sizeof(rows[r.daemon]), (run = r.run, t = r.t));
+    }
+
+    on eRvRefunded do (r: (daemon: int, run: int, t: int)) {
+      var i: int;
+
+      assert r.run in verified,
+        format("run {0} gave back its reservation without verifying its peer", r.run);
+
+      i = 0;
+      while (i < sizeof(rows[r.daemon])) {
+        if (rows[r.daemon][i].run == r.run) {
+          rows[r.daemon] -= (i);
+          return;
+        }
+
+        i = i + 1;
+      }
     }
 
     on eRvRunEnd do (r: (daemon: int, run: int, side: int, code: int, ending: tRvEnding,
         m3Stored: bool, m4Lost: bool, recorded: bool, t: int)) {
       if (r.side == RvClaimant() && r.m3Stored && r.m4Lost && r.ending != ELost) {
-        assert r.recorded && r.ending == EConfFailed,
+        assert r.ending == EConfFailed && Holds(r.daemon, r.run),
           format("joiner run {0} stored m3, saw no m4, and did not count it", r.run);
       }
     }
 
     on eRvAdmit do (a: (daemon: int, t: int)) {
       var n: int;
-      var at: int;
 
-      if (a.daemon in records) {
-        foreach (at in records[a.daemon]) {
-          if (at > a.t - window) {
-            n = n + 1;
-          }
-        }
-      }
-
+      n = InWindow(a.daemon, a.t);
       assert n < cap,
         format("daemon {0} started a rendezvous with {1} failures in the window, past the cap", a.daemon, n);
     }
+  }
+
+  // The rows a daemon holds inside the window ending at t.
+  fun InWindow(daemon: int, t: int): int {
+    var n: int;
+    var row: (run: int, t: int);
+
+    if (!(daemon in rows)) {
+      return 0;
+    }
+
+    foreach (row in rows[daemon]) {
+      if (row.t > t - window) {
+        n = n + 1;
+      }
+    }
+
+    return n;
+  }
+
+  // Whether a run left a row at its daemon.
+  fun Holds(daemon: int, run: int): bool {
+    var row: (run: int, t: int);
+
+    if (!(daemon in rows)) {
+      return false;
+    }
+
+    foreach (row in rows[daemon]) {
+      if (row.run == run) {
+        return true;
+      }
+    }
+
+    return false;
   }
 }
 
 // 7, the consequence. Failed guesses the attacker obtains against one
 // daemon inside any one window are at most the case's bound (tRvCfg.bound).
-// The design cases state the bound the design gives; docs/formal/p.md says
-// what it is and where it does not hold.
+// Under the reserve design the bound is the cap itself (RvBase), whatever
+// runs at once and whatever restarts; the recalls cxRvPastCap and cxRvConc
+// show the count before it exceeding the cap.
 spec RvGuessBound observes eRvSetup, eRvGuess {
   var bound: int;
   var window: int;
@@ -309,13 +382,18 @@ spec RvGuessBound observes eRvSetup, eRvGuess {
 }
 
 // 7, per run. Every failed guess the attacker obtains against an honest run
-// is counted by that run: a run that gave one ends having recorded a failed
-// confirmation, unless its daemon's restart took it (that loss is the
-// environment's, and RvGuessBound's bound carries it). This is what makes
-// the cap bound the guesses at all; RvGuessBound is its consequence across
-// runs.
-spec RvGuessCounted observes eRvGuess, eRvRunEnd {
+// is counted: by the time the run ends, however it ends, a restart taking
+// it included, it has left a failure row at its daemon. A row written
+// before the verdict survives a restart, so the rule has no exception;
+// the code before the reserve design wrote its row after the run, and a
+// restart, the registry's deadline or an ending it did not count could each
+// take the row with it. This is what makes the cap bound the guesses at
+// all; RvGuessBound is its consequence across runs. The attacker holds a
+// verdict once m3's bytes leave the joiner (eRvGuess, announced by the
+// mailbox in the middle when the send arrives), not once m3 is stored.
+spec RvGuessCounted observes eRvGuess, eRvRecorded, eRvRefunded, eRvRunEnd {
   var owing: set[int];
+  var rows: map[int, int];
 
   start state Watching {
     on eRvGuess do (g: (target: int, side: int, code: int, cand: int, run: int, key: int, t: int)) {
@@ -324,10 +402,22 @@ spec RvGuessCounted observes eRvGuess, eRvRunEnd {
       }
     }
 
+    on eRvRecorded do (r: (daemon: int, run: int, t: int, ending: tRvEnding, stage: tRvStage)) {
+      if (!(r.run in rows)) {
+        rows[r.run] = 0;
+      }
+
+      rows[r.run] = rows[r.run] + 1;
+    }
+
+    on eRvRefunded do (r: (daemon: int, run: int, t: int)) {
+      rows[r.run] = rows[r.run] - 1;
+    }
+
     on eRvRunEnd do (r: (daemon: int, run: int, side: int, code: int, ending: tRvEnding,
         m3Stored: bool, m4Lost: bool, recorded: bool, t: int)) {
-      if (r.run in owing && r.ending != ELost) {
-        assert r.recorded,
+      if (r.run in owing) {
+        assert r.run in rows && rows[r.run] > 0,
           format("run {0} gave the attacker a failed guess and ended {1} without counting it", r.run, r.ending);
       }
     }

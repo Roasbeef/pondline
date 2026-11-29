@@ -12,7 +12,9 @@ module PondlineRv = { RvClock, RvMailbox, RvDaemon, RvRun, RvAttacker, RvDriver 
 // 95 s up) past its lifetime. The failure window is scaled down from 24
 // hours to 40 units: what matters is that it is longer than a run and
 // shorter than a case. Three nameplates and four codes keep the space small
-// and make recycling and right guesses reachable.
+// and make recycling and right guesses reachable. The failure count is the
+// reserve design, so the guess bound is the cap itself, whatever runs at
+// once and whatever restarts.
 fun RvBase(): tRvCfg {
   return (
     lOpen = 60,
@@ -51,8 +53,7 @@ fun RvBase(): tRvCfg {
     mLie = 0,
     mOdd = 0,
     mitmLate = false,
-    fixJoinerCount = false,
-    fixRecordFirst = false,
+    reserve = true,
     mutSecond = false,
     mutNoCheck = false,
     mutReseal = false,
@@ -66,8 +67,23 @@ fun RvBase(): tRvCfg {
     mutJoinerNoCount = false,
     mutNoCap = false,
     mutUnbounded = false,
-    bound = 2
+    mutRefundAny = false,
+    mutReserveLate = false,
+    mutNoAtomic = false,
+    bound = 3
   );
+}
+
+// Where the clock stops. The driver makes no code and enters none from the
+// horizon on, and a run that started before it ends within the longest a
+// run can take: an open or a claim retried for its whole window, the
+// slot's opening lifetime, and the registry's slack or the four calls and
+// the close a run may overrun by. So the clock stops only once every run
+// of a correct model has ended, and a run still going there is a run that
+// never ends (RvRunsEnd).
+fun RvStop(cfg: tRvCfg): int {
+  return cfg.horizon + cfg.claimWin + cfg.claimCall + cfg.lOpen + cfg.slack
+    + 4 * cfg.callMax + cfg.closeWin;
 }
 
 fun RvLaunch(cfg: tRvCfg) {
@@ -78,7 +94,7 @@ fun RvLaunch(cfg: tRvCfg) {
   var atk: machine;
   var hasAtk: bool;
 
-  clock = new RvClock(cfg.horizon);
+  clock = new RvClock(RvStop(cfg));
   mbox = new RvMailbox(cfg);
   send clock, eRvListen, mbox;
   a = new RvDaemon((cfg = cfg, me = RvA(), clock = clock, mbox = mbox));
@@ -98,7 +114,9 @@ fun RvLaunch(cfg: tRvCfg) {
 // operator, who enters it on time, late (after the slot has ended, so the
 // nameplate may have been recycled), at either, or never. Restarts of
 // either daemon come at random while runs are going. The driver also says
-// what an honest world owes (eRvExpect) when the case asks it to.
+// what an honest world owes (eRvExpect) when the case asks it to. At the
+// horizon both operators stop: no new round, no code entered that was not
+// entered yet, and the case ends once the runs going have ended.
 machine RvDriver {
   var cfg: tRvCfg;
   var clock: machine;
@@ -115,6 +133,7 @@ machine RvDriver {
   var accepts: seq[(at: int, plate: int, words: int)];
   var restartsA: int;
   var restartsB: int;
+  var stopping: bool;
 
   start state Driving {
     entry (p: (cfg: tRvCfg, clock: machine, a: machine, b: machine, atk: machine, hasAtk: bool)) {
@@ -140,6 +159,19 @@ machine RvDriver {
       var x: (at: int, plate: int, words: int);
 
       now = Max(now, t);
+
+      // The horizon: the operators stop, and the codes not yet entered
+      // never will be.
+      if (now >= cfg.horizon && !stopping) {
+        stopping = true;
+        pendingJoin = pendingJoin - sizeof(accepts);
+        accepts = default(seq[(at: int, plate: int, words: int)]);
+        nextRoundAt = -1;
+        Stop();
+        if (stopping && pending + pendingJoin == 0) {
+          return;
+        }
+      }
 
       foreach (x in accepts) {
         if (x.at <= now) {
@@ -255,6 +287,11 @@ machine RvDriver {
   // has entered its code; with overlap, once its inviters have ended. The
   // case is over when both are.
   fun Next() {
+    if (stopping) {
+      Stop();
+      return;
+    }
+
     if (pending > 0 || (!cfg.overlap && (pendingJoin > 0 || sizeof(accepts) > 0))) {
       return;
     }
@@ -270,6 +307,16 @@ machine RvDriver {
         StartRound();
       }
 
+      return;
+    }
+
+    send clock, eRvDone, this;
+    goto Done;
+  }
+
+  // Past the horizon the case ends once every run going has ended.
+  fun Stop() {
+    if (pending + pendingJoin > 0) {
       return;
     }
 

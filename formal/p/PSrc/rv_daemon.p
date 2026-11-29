@@ -5,10 +5,13 @@
 //
 // RvDaemon holds the one durable fact, the failure count (store
 // rendezvous_failures), checks it before starting a run, starts the run,
-// and writes a record when a run asks. A restart bumps its epoch and kills
+// and writes a row when a run asks, answering the run as an engine call
+// does. Under the reserve design a row is a reservation, refused at the
+// cap in the same step that counts (one engine job, so atomic), and given
+// back by a run that verified its peer. A restart bumps its epoch and kills
 // every run it holds: the run is not durable (ADR-016), so a killed run
-// reports nothing and counts nothing, and a record from an older epoch is a
-// record the dead process never made.
+// reports nothing, and a request from an older epoch is one the dead
+// process never made. The rows survive it.
 //
 // RvRun is one run, inviter (side 0) or joiner (side 1), written as the
 // phases of the Gleam drivers. Every wait is poll.until_on: an immediate
@@ -29,8 +32,8 @@ machine RvDaemon {
   var epoch: int;
   var nextRun: int;
 
-  // The durable failure records' times.
-  var records: seq[int];
+  // The durable failure rows: the run that wrote each, and when.
+  var records: seq[(run: int, t: int)];
 
   // The live runs and their codes.
   var runs: map[int, machine];
@@ -58,12 +61,44 @@ machine RvDaemon {
       Start(r.t, 1, r.words, r.plate);
     }
 
-    // A run's request to count a failed confirmation. A run killed by a
-    // restart is gone, and so is its record.
-    on eRvRecord do (r: (run: int, epoch: int, t: int, ending: tRvEnding)) {
-      if (r.epoch == epoch && r.run in runs) {
-        records += (sizeof(records), r.t);
-        announce eRvRecorded, (daemon = me, run = r.run, t = r.t, ending = r.ending);
+    // A run's request for a failure row: record_failure at settle, or a
+    // reservation, which is refused once the cap's worth of rows lies in
+    // the window. A run killed by a restart is gone, and so is its
+    // request; it is never answered.
+    on eRvRecord do (r: (run: int, epoch: int, t: int, ending: tRvEnding, stage: tRvStage)) {
+      now = Max(now, r.t);
+      if (r.epoch != epoch || !(r.run in runs)) {
+        return;
+      }
+
+      if (r.stage == SReserve && Failures() >= cfg.cap && !cfg.mutNoAtomic) {
+        send runs[r.run], eRvRecordAck, false;
+        return;
+      }
+
+      records += (sizeof(records), (run = r.run, t = now));
+      announce eRvRecorded, (daemon = me, run = r.run, t = now, ending = r.ending,
+        stage = r.stage);
+      send runs[r.run], eRvRecordAck, true;
+    }
+
+    // A run that verified its peer gives its reservation back.
+    on eRvRefund do (r: (run: int, epoch: int)) {
+      var i: int;
+
+      if (r.epoch != epoch || !(r.run in runs)) {
+        return;
+      }
+
+      i = 0;
+      while (i < sizeof(records)) {
+        if (records[i].run == r.run) {
+          records -= (i);
+          announce eRvRefunded, (daemon = me, run = r.run, t = now);
+          return;
+        }
+
+        i = i + 1;
       }
     }
 
@@ -118,13 +153,13 @@ machine RvDaemon {
     codes[nextRun] = words;
   }
 
-  // rendezvous_failures: the records inside the window before now.
+  // rendezvous_failures: the rows inside the window before now.
   fun Failures(): int {
     var n: int;
-    var at: int;
+    var r: (run: int, t: int);
 
-    foreach (at in records) {
-      if (at > now - cfg.window) {
+    foreach (r in records) {
+      if (r.t > now - cfg.window) {
         n = n + 1;
       }
     }
@@ -186,12 +221,21 @@ machine RvRun {
   var seal: int;
   var m3Seq: int;
   var answered: seq[tRvMsg];
-  var m3Handed: bool;
   var m3Stored: bool;
   var m4Lost: bool;
   var ending: tRvEnding;
   var recorded: bool;
   var started: bool;
+
+  // The failure row: an engine call in flight (0 none, 1 the record at
+  // settle, 2 the inviter's reservation on m3, 3 the joiner's before its
+  // m3 is sent, 4 the late joiner reservation of mutReserveLate), the m3
+  // the inviter holds while it reserves, and whether this run holds a
+  // reservation and has given it back.
+  var awaiting: int;
+  var held3: tRvMsg;
+  var reserved: bool;
+  var refunded: bool;
 
   start state Running {
     entry (p: (cfg: tRvCfg, me: int, daemon: machine, clock: machine, mbox: machine,
@@ -269,16 +313,22 @@ machine RvRun {
       Idle();
     }
 
+    // The engine answered a request for a failure row.
+    on eRvRecordAck do (granted: bool) {
+      Acked(granted);
+      Idle();
+    }
+
     on eRvKill do {
       announce eRvRunEnd, (daemon = me, run = run, side = side, code = words, ending = ELost,
-        m3Stored = m3Stored, m4Lost = m4Lost, recorded = recorded, t = now);
+        m3Stored = m3Stored, m4Lost = m4Lost, recorded = Holds(), t = now);
       Finish();
     }
   }
 
   // A run that ended, or died with its daemon, hears nothing more.
   state Ended {
-    ignore eRvTick, eRvHeld, eRvResp, eRvKill;
+    ignore eRvTick, eRvHeld, eRvResp, eRvKill, eRvRecordAck;
   }
 
   // ------------------------------------------------------------- polling
@@ -320,10 +370,6 @@ machine RvRun {
 
         announce eRvM4Out, (run = run, seal = req.msg.seal);
       }
-
-      if (side == 1 && index == 1) {
-        m3Handed = true;
-      }
     } else if (phase == PClose) {
       req.op = OClose;
     } else if (phase == PAwait && side == 1 && index == 1 && cfg.mutSecond) {
@@ -363,9 +409,10 @@ machine RvRun {
   }
 
   // Declares this run waiting on the clock when it has nothing in flight,
-  // or only a call the mailbox is holding.
+  // or only a call the mailbox is holding. An engine call holds the clock:
+  // it takes no time, and a restart that drops it kills the run.
   fun Idle() {
-    if (phase != PEnded && (inFlight == 0 || held)) {
+    if (phase != PEnded && awaiting == 0 && (inFlight == 0 || held)) {
       send clock, eRvWaiting, (who = this, t = now);
     }
   }
@@ -551,6 +598,12 @@ machine RvRun {
       return;
     }
 
+    // The mutant reserves only once the mailbox says m3 is stored.
+    if (cfg.reserve && cfg.mutReserveLate) {
+      Reserve(4);
+      return;
+    }
+
     m3Stored = true;
     Enter(PAwait, 1, RvNoMsg(), deadline);
   }
@@ -603,6 +656,14 @@ machine RvRun {
     var verdict: bool;
     var out: tRvMsg;
 
+    // The reserve design: a failure row is reserved on m3's arrival,
+    // before the check whose outcome the joiner's author learns.
+    if (cfg.reserve && !reserved) {
+      held3 = m;
+      Reserve(2);
+      return;
+    }
+
     if (m.kind != RM3) {
       End(EStalled);
       return;
@@ -618,14 +679,16 @@ machine RvRun {
         key = 0, t = now);
     }
 
+    // A mismatch keeps the reservation; the run closes and ends.
     if (!verdict && !cfg.mutNoCheck) {
       ending = EConfFailed;
-      if (cfg.fixRecordFirst) {
-        Record();
-      }
-
       Enter(PClose, 0, RvNoMsg(), now + cfg.closeWin);
       return;
+    }
+
+    // A match is the verified success that gives the reservation back.
+    if (verdict) {
+      Refund();
     }
 
     seal = seal + 1;
@@ -665,9 +728,16 @@ machine RvRun {
     out.peerCode = m.code;
     out.nth = m3Seq;
 
+    // The reserve design: the row is reserved before m3 leaves this side,
+    // since whoever reads m3 holds a verdict on its candidate.
     if (first) {
       m2 = m;
       m3 = out;
+      if (cfg.reserve && !cfg.mutReserveLate) {
+        Reserve(3);
+        return;
+      }
+
       Enter(PSend, 1, out, deadline);
       return;
     }
@@ -684,17 +754,17 @@ machine RvRun {
     var opens: bool;
 
     if (m.kind != RM4) {
-      if (cfg.fixJoinerCount) {
-        End(EConfFailed);
-      } else {
-        End(EStalled);
-      }
-
+      End(EStalled);
       return;
     }
 
     opens = m.author == m2.author && m.run == m2.run && m.peer == me && m.peerRun == run
       && m2.code == words && m.code == words && m.ctx == sid && m2.ctx == sid;
+
+    // An m4 that opens is the joiner's verified success.
+    if (opens) {
+      Refund();
+    }
 
     if (opens || cfg.mutAcceptAny) {
       announce eRvAccepted, (run = run, code = words, ctx = sid, author = m.author,
@@ -739,15 +809,12 @@ machine RvRun {
     // unanswered: m3 stored and the wait for m4 lost.
     if (side == 1 && phase == PAwait && index == 1) {
       if (why == 1) {
-        if (cfg.fixJoinerCount) {
-          End(EConfFailed);
-        } else {
-          End(EStalled);
-        }
-
+        End(EStalled);
         return;
       }
 
+      // The mutant reports it as a stall, which before the reserve design
+      // also meant no record.
       m4Lost = true;
       if (cfg.mutJoinerNoCount) {
         End(EStalled);
@@ -755,13 +822,6 @@ machine RvRun {
         End(EConfFailed);
       }
 
-      return;
-    }
-
-    // The proposed fix: once m3 has left this side, anything but a pairing
-    // may be a spent guess.
-    if (side == 1 && cfg.fixJoinerCount && m3Handed) {
-      End(EConfFailed);
       return;
     }
 
@@ -774,20 +834,78 @@ machine RvRun {
     Enter(PClose, 0, RvNoMsg(), now + cfg.closeWin);
   }
 
-  // settle_ending: record a failed confirmation, then report.
+  // settle_ending: before the reserve design, record a failed
+  // confirmation and report once the engine has answered. Under it the row
+  // was reserved before the verdict and there is nothing to record here.
   fun Settle() {
-    if (ending == EConfFailed
+    if ((!cfg.reserve && ending == EConfFailed)
         || (cfg.mutCountAll && (ending == ENeverClaimed || ending == EStalled))) {
       Record();
+      return;
+    }
+
+    if (cfg.mutRefundAny) {
+      Refund();
     }
 
     Report();
   }
 
+  // record_failure, a synchronous engine call; the report follows its
+  // answer (Acked).
   fun Record() {
-    if (!recorded) {
-      recorded = true;
-      send daemon, eRvRecord, (run = run, epoch = epoch, t = now, ending = ending);
+    recorded = true;
+    awaiting = 1;
+    send daemon, eRvRecord, (run = run, epoch = epoch, t = now, ending = ending,
+      stage = SSettle);
+  }
+
+  // The reserve design's engine call: a failure row, refused at the cap.
+  fun Reserve(next: int) {
+    awaiting = next;
+    send daemon, eRvRecord, (run = run, epoch = epoch, t = now, ending = ELost,
+      stage = SReserve);
+  }
+
+  // Gives back a reservation this run holds.
+  fun Refund() {
+    if (reserved && !refunded) {
+      refunded = true;
+      send daemon, eRvRefund, (run = run, epoch = epoch);
+    }
+  }
+
+  // Whether this run leaves a failure row behind.
+  fun Holds(): bool {
+    return recorded || (reserved && !refunded);
+  }
+
+  // The engine's answer. A record at settle is followed by the report. A
+  // refused reservation ends the run with no check and no send; a granted
+  // one resumes the step that asked for it.
+  fun Acked(granted: bool) {
+    var was: int;
+
+    was = awaiting;
+    awaiting = 0;
+    if (was == 1) {
+      Report();
+      return;
+    }
+
+    if (!granted) {
+      End(EStalled);
+      return;
+    }
+
+    reserved = true;
+    if (was == 2) {
+      Release(held3);
+    } else if (was == 3) {
+      Enter(PSend, 1, m3, deadline);
+    } else if (was == 4) {
+      m3Stored = true;
+      Enter(PAwait, 1, RvNoMsg(), deadline);
     }
   }
 
@@ -810,7 +928,7 @@ machine RvRun {
 
   fun Report() {
     announce eRvRunEnd, (daemon = me, run = run, side = side, code = words, ending = ending,
-      m3Stored = m3Stored, m4Lost = m4Lost, recorded = recorded, t = now);
+      m3Stored = m3Stored, m4Lost = m4Lost, recorded = Holds(), t = now);
     send daemon, eRvOver, (daemon = run, words = words, ending = ending);
     Finish();
   }

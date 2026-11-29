@@ -1,14 +1,12 @@
-// Rendezvous test cases for the design as it stands (ADR-016 as
-// daemon/pairing.gleam, daemon/api.gleam and mailbox/service.gleam
-// implement it). Each must pass every monitor it asserts.
+// Rendezvous test cases for the design (ADR-016 as daemon/pairing.gleam,
+// daemon/api.gleam and mailbox/service.gleam implement it, with the
+// failure count's reserve-before-the-guess design: tRvCfg.reserve). Each
+// must pass every monitor it asserts.
 //
-// RvGuessBound, the bound property 7 claims, is asserted where the design
-// meets it. Where an attacker plays inviter to an honest joiner (through an
-// honest mailbox or as the mailbox), the design does not meet it; those
-// cases assert everything else here, and PTst/rv_judge.p holds the
-// counterexamples (cxRv*), which must keep failing until the code changes.
-// The tcRvFix* cases run the two changes docs/formal/p.md proposes and
-// assert the bound.
+// Every case asserts monitors 1 to 7 and RvRunsEnd, RvGuessBound at the cap
+// itself; the cases with an honest mailbox and a stated outcome assert
+// RvOutcomes too. PTst/rv_judge.p holds the same worlds run on the count as
+// it was before the reserve design (cxRv*), which must keep failing.
 
 // Two honest daemons, one code, an honest mailbox: both pair.
 machine DrvRvHappy {
@@ -97,7 +95,6 @@ machine DrvRvAttJoiner {
       c.atkKnown = 1;
       c.atkProbe = 2;
       c.atkSilent = $;
-      c.bound = c.cap - 1 + c.conc;
       RvLaunch(c);
     }
   }
@@ -112,7 +109,6 @@ machine DrvRvBlind {
       c = RvBase();
       c.atkBlind = 3;
       c.fBusy = 1;
-      c.bound = c.cap - 1 + c.conc;
       RvLaunch(c);
     }
   }
@@ -134,7 +130,6 @@ machine DrvRvRecycle {
       c.overlap = true;
       c.atkProbe = 3;
       c.horizon = 220;
-      c.bound = c.cap - 1 + c.conc;
       RvLaunch(c);
     }
   }
@@ -142,7 +137,8 @@ machine DrvRvRecycle {
 
 // An attacker opens slots of its own and waits for a late joiner to claim
 // a recycled nameplate, then plays inviter: it reads m3 (a guess against the
-// joiner) and spoils the end however suits it.
+// joiner) and spoils the end however suits it. The joiner reserved its row
+// before m3 left it, so however the run ends the guess is counted.
 machine DrvRvAttInviter {
   start state S {
     entry {
@@ -160,7 +156,8 @@ machine DrvRvAttInviter {
 
 // The mailbox is the attacker in the middle: it forges as joiner and as
 // inviter, serves two messages at one index and messages out of order,
-// holds and loses answers, lies Unauthorized and answers nonsense.
+// holds and loses answers, lies Unauthorized and answers nonsense. Every
+// verdict it obtains was reserved for first.
 machine DrvRvMitm {
   start state S {
     entry {
@@ -192,14 +189,14 @@ machine DrvRvCap {
       c.nCodes = 6;
       c.atkKnown = 6;
       c.horizon = 400;
-      c.bound = c.cap - 1 + c.conc;
       RvLaunch(c);
     }
   }
 }
 
 // The cap with two invitations open at once, the mailbox playing joiner to
-// both: the bound is the cap less one plus the runs in flight.
+// both: both are admitted below the cap, and the reservation, refused at
+// the cap, holds the guesses to the cap itself.
 machine DrvRvCapConc {
   start state S {
     entry {
@@ -214,17 +211,15 @@ machine DrvRvCapConc {
       c.mitm = true;
       c.mForge = 12;
       c.horizon = 400;
-      c.bound = c.cap - 1 + c.conc;
       RvLaunch(c);
     }
   }
 }
 
-// Restarts of either daemon mid-run lose the run: nothing is closed or
-// counted by the dead process, the slot is left to expire, and the next
-// run starts clean. An attacker overhears the nameplate. A restart after a
-// verdict and before its record loses the count, so the bound grows by one
-// per restart.
+// Restarts of either daemon mid-run lose the run: nothing is closed by the
+// dead process, the slot is left to expire, and the next run starts clean.
+// An attacker overhears the nameplate. A reservation was written before
+// any verdict, so a restart loses no count and the bound stays the cap.
 machine DrvRvRestart {
   start state S {
     entry {
@@ -239,53 +234,16 @@ machine DrvRvRestart {
       c.restartA = 1;
       c.restartB = 1;
       c.horizon = 300;
-      c.bound = c.cap - 1 + c.conc + c.restartA;
       RvLaunch(c);
     }
   }
 }
 
-// The two proposed changes, against the attacks that defeat the bound
-// without them: an attacker playing inviter through an honest mailbox, and
-// the mailbox in the middle with every deviation.
-machine DrvRvFixAttInviter {
-  start state S {
-    entry {
-      var c: tRvCfg;
-
-      c = RvBase();
-      c.nPlates = 1;
-      c.joiner = 2;
-      c.atkOpen = 3;
-      c.horizon = 220;
-      c.fixJoinerCount = true;
-      c.fixRecordFirst = true;
-      c.bound = c.cap - 1 + c.conc;
-      RvLaunch(c);
-    }
-  }
-}
-
-machine DrvRvFixMitm {
-  start state S {
-    entry {
-      var c: tRvCfg;
-
-      c = RvBase();
-      c.mitm = true;
-      c.mForge = 4;
-      c.mHold = 2;
-      c.mLie = 2;
-      c.mOdd = 2;
-      c.fixJoinerCount = true;
-      c.fixRecordFirst = true;
-      c.bound = c.cap - 1 + c.conc;
-      RvLaunch(c);
-    }
-  }
-}
-
-machine DrvRvFixLate {
+// The mailbox plays joiner to the inviter, delivers its m3 at the end of
+// the inviter's last wait, and holds the close until the registry cuts the
+// run off (the strategy of cxRvAbandon). The reservation was made on m3's
+// arrival, so the deadline takes no count with it.
+machine DrvRvLate {
   start state S {
     entry {
       var c: tRvCfg;
@@ -295,8 +253,28 @@ machine DrvRvFixLate {
       c.mitm = true;
       c.mForge = 2;
       c.mitmLate = true;
-      c.fixJoinerCount = true;
-      c.fixRecordFirst = true;
+      RvLaunch(c);
+    }
+  }
+}
+
+// An attacker who overheard the nameplate plays joiner to the inviter while
+// the network loses closes and the inviter's daemon restarts: a restart
+// between the inviter's failed check and the end of its run (the world of
+// cxRvCrash) takes no count with it.
+machine DrvRvCrash {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.joiner = 0;
+      c.rounds = 3;
+      c.gap = 2;
+      c.atkKnown = 3;
+      c.fDrop = 4;
+      c.restartA = 3;
+      c.horizon = 300;
       RvLaunch(c);
     }
   }
@@ -336,11 +314,11 @@ test tcRvRecycle [main=DrvRvRecycle]:
 
 test tcRvAttInviter [main=DrvRvAttInviter]:
   assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
-    RvSlotLife, RvCounting, RvRunsEnd in (union PondlineRv, { DrvRvAttInviter });
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvAttInviter });
 
 test tcRvMitm [main=DrvRvMitm]:
   assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
-    RvSlotLife, RvCounting, RvRunsEnd in (union PondlineRv, { DrvRvMitm });
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvMitm });
 
 test tcRvCap [main=DrvRvCap]:
   assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
@@ -354,14 +332,10 @@ test tcRvRestart [main=DrvRvRestart]:
   assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
     RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvRestart });
 
-test tcRvFixAttInviter [main=DrvRvFixAttInviter]:
+test tcRvLate [main=DrvRvLate]:
   assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
-    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvFixAttInviter });
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvLate });
 
-test tcRvFixMitm [main=DrvRvFixMitm]:
+test tcRvCrash [main=DrvRvCrash]:
   assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
-    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvFixMitm });
-
-test tcRvFixLate [main=DrvRvFixLate]:
-  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
-    RvSlotLife, RvCounting, RvGuessCounted, RvRunsEnd in (union PondlineRv, { DrvRvFixLate });
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvRvCrash });

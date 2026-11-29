@@ -6,7 +6,8 @@
 // time, a slot expires only while somebody waits, and a call the mailbox
 // holds lets time pass while its client waits for it to time out. The
 // driver holds the clock while a run it asked for is being started, so a
-// new run never misses a tick. The clock stops at the case's horizon.
+// new run never misses a tick. The clock stops at RvStop (PTst/rv_world.p),
+// far enough past the case's horizon for every run of a correct model to end.
 //
 // RvAttacker is a party with no mailbox privileges: it reaches the slot
 // only through the honest service. It may claim a nameplate it overheard

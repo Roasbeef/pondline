@@ -4,11 +4,14 @@
 // - mutRv*: a mutant that reintroduces one real bug, each switched on in a
 //   world where the bug matters. Each names the property that must catch
 //   it.
-// - cxRv*: the counterexamples this model found in the design as
-//   implemented (docs/formal/p.md, "The rendezvous: what the model found").
-//   They must keep failing until the code changes; the tcRvFix* design
-//   cases are their controls.
-// - calibRv*: the guess bound one run past what the design gives.
+// - cxRv*: recalls of the failure count as it was before the reserve
+//   design (tRvCfg.reserve false), one per path by which a guess went
+//   uncounted or the cap was exceeded (docs/formal/p.md, "What the model
+//   found"). They must keep failing; the tcRv* design case named in each
+//   comment is the same world with the reserve design, and passes.
+
+// Every case asserts what its world's design case asserts, so the first
+// bug P reports also shows no other monitor tripped earlier.
 
 // --------------------------------------------------------------- mutants
 
@@ -159,7 +162,8 @@ machine DrvMutRvCountAll {
   }
 }
 
-// 7. The joiner does not count "m3 stored, no m4".
+// 7. The joiner reports "m3 stored, no m4" as a stall, not the failed
+// confirmation it may be.
 machine DrvMutRvJoinerNoCount {
   start state S {
     entry {
@@ -209,28 +213,25 @@ machine DrvMutRvUnbounded {
   }
 }
 
-// ------------------------------------------------------- counterexamples
-
-// An attacker that plays inviter to a late joiner on a recycled nameplate,
-// through an honest mailbox, reads m3 and then ends the joiner's run
-// without a count (junk at index 1 or a message at index 2).
-machine DrvCxRvAttInviter {
+// 7. A run that gives back its reservation however it ends, so a misheard
+// word leaves no row on either side.
+machine DrvMutRvRefundAny {
   start state S {
     entry {
       var c: tRvCfg;
 
       c = RvBase();
-      c.nPlates = 1;
-      c.joiner = 2;
-      c.atkOpen = 3;
-      c.horizon = 220;
+      c.misheard = true;
+      c.mutRefundAny = true;
       RvLaunch(c);
     }
   }
 }
 
-// The mailbox in the middle with every deviation.
-machine DrvCxRvMitm {
+// 7. A joiner that reserves only once the mailbox says its m3 is stored.
+// The mailbox in the middle holds the verdict from the moment the send
+// arrives, and refuses it.
+machine DrvMutRvReserveLate {
   start state S {
     entry {
       var c: tRvCfg;
@@ -241,61 +242,16 @@ machine DrvCxRvMitm {
       c.mHold = 2;
       c.mLie = 2;
       c.mOdd = 2;
+      c.mutReserveLate = true;
       RvLaunch(c);
     }
   }
 }
 
-// The mailbox plays joiner to the inviter, delivers its m3 at the last
-// wait's end, and holds the close: the registry's deadline kills the run
-// before settle_ending records. The joiner-side fix is on, so only the
-// inviter's path is under test.
-machine DrvCxRvAbandon {
-  start state S {
-    entry {
-      var c: tRvCfg;
-
-      c = RvBase();
-      c.joiner = 0;
-      c.mitm = true;
-      c.mForge = 2;
-      c.mitmLate = true;
-      c.fixJoinerCount = true;
-      RvLaunch(c);
-    }
-  }
-}
-
-// The same strategy over four runs inside one (lengthened) window: none is
-// counted, so the cap never refuses and the guesses exceed what the cap
-// was meant to allow.
-machine DrvCxRvPastCap {
-  start state S {
-    entry {
-      var c: tRvCfg;
-
-      c = RvBase();
-      c.joiner = 0;
-      c.rounds = 4;
-      c.nCodes = 6;
-      c.window = 400;
-      c.horizon = 400;
-      c.mitm = true;
-      c.mForge = 8;
-      c.mitmLate = true;
-      c.fixJoinerCount = true;
-      c.bound = c.cap - 1 + c.conc;
-      RvLaunch(c);
-    }
-  }
-}
-
-// ------------------------------------------------------------ calibration
-
-// Two invitations open at once: the cap admits both while the count is
-// below it, so the guesses reach the cap less one plus two. A bound of the
-// cap alone (the ADR's "three") does not hold.
-machine DrvCalibRvConc {
+// 7. A reservation that is not refused at the cap: with two invitations
+// open at once both are admitted below it, and the reservation is what
+// should have stopped the second.
+machine DrvMutRvNoAtomic {
   start state S {
     entry {
       var c: tRvCfg;
@@ -309,62 +265,236 @@ machine DrvCalibRvConc {
       c.mitm = true;
       c.mForge = 12;
       c.horizon = 400;
-      c.bound = c.cap;
+      c.mutNoAtomic = true;
+      RvLaunch(c);
+    }
+  }
+}
+
+// --------------------------------------------- recalls of the old count
+
+// Finding 2. An attacker that plays inviter to a late joiner on a recycled
+// nameplate, through an honest mailbox, reads m3 and then ends the joiner's
+// run without a count: junk at index 1 is MalformedMessage and a message at
+// index 2 is Interfered, both Stalled. Control: tcRvAttInviter.
+machine DrvCxRvAttInviter {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.reserve = false;
+      c.nPlates = 1;
+      c.joiner = 2;
+      c.atkOpen = 3;
+      c.horizon = 220;
+      RvLaunch(c);
+    }
+  }
+}
+
+// Findings 1 and 2. The mailbox in the middle with every deviation: it
+// holds the joiner's m3 from the moment the send arrives and refuses it
+// (Unauthorized or Conflict, both Stalled), or ends the m4 wait with
+// interference. Control: tcRvMitm.
+machine DrvCxRvMitm {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.reserve = false;
+      c.mitm = true;
+      c.mForge = 4;
+      c.mHold = 2;
+      c.mLie = 2;
+      c.mOdd = 2;
+      RvLaunch(c);
+    }
+  }
+}
+
+// Finding 4. The mailbox plays joiner to the inviter, delivers its m3 at
+// the last wait's end, and holds the close: the registry's deadline kills
+// the run inside its close, before settle_ending records. Control:
+// tcRvLate.
+machine DrvCxRvAbandon {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.reserve = false;
+      c.joiner = 0;
+      c.mitm = true;
+      c.mForge = 2;
+      c.mitmLate = true;
+      RvLaunch(c);
+    }
+  }
+}
+
+// Finding 4's consequence. The same strategy over four runs inside one
+// (lengthened) window: none is counted, so the cap never refuses and the
+// guesses exceed it. Control: none of the design cases runs four of these;
+// tcRvLate shows each is counted under the reserve design.
+machine DrvCxRvPastCap {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.reserve = false;
+      c.joiner = 0;
+      c.rounds = 4;
+      c.nCodes = 6;
+      c.window = 400;
+      c.horizon = 400;
+      c.mitm = true;
+      c.mForge = 8;
+      c.mitmLate = true;
+      RvLaunch(c);
+    }
+  }
+}
+
+// Finding 3. An attacker who overheard the nameplate plays joiner to the
+// inviter; the network loses the inviter's close, and the daemon restarts
+// while the close waits out its call: the run dies between its failed check
+// and settle_ending's record. Control: tcRvCrash.
+machine DrvCxRvCrash {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.reserve = false;
+      c.joiner = 0;
+      c.rounds = 3;
+      c.gap = 2;
+      c.atkKnown = 3;
+      c.fDrop = 4;
+      c.restartA = 3;
+      c.horizon = 300;
+      RvLaunch(c);
+    }
+  }
+}
+
+// Finding 5. Two invitations open at once: the cap is checked only when a
+// run starts, so both are admitted while the count is below it, and the
+// guesses reach the cap less one plus two. Control: tcRvConcCap, where the
+// reservation is refused at the cap.
+machine DrvCxRvConc {
+  start state S {
+    entry {
+      var c: tRvCfg;
+
+      c = RvBase();
+      c.reserve = false;
+      c.rounds = 3;
+      c.conc = 2;
+      c.gap = 4;
+      c.joiner = 0;
+      c.nCodes = 6;
+      c.mitm = true;
+      c.mForge = 12;
+      c.horizon = 400;
       RvLaunch(c);
     }
   }
 }
 
 test mutRvSecond [main=DrvMutRvSecond]:
-  assert RvGuessPerCode in (union PondlineRv, { DrvMutRvSecond });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvSecond });
 
 test mutRvNoCheck [main=DrvMutRvNoCheck]:
-  assert RvReleaseConfirmed in (union PondlineRv, { DrvMutRvNoCheck });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvNoCheck });
 
 test mutRvReseal [main=DrvMutRvReseal]:
-  assert RvReleaseConfirmed in (union PondlineRv, { DrvMutRvReseal });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvReseal });
 
 test mutRvAcceptAny [main=DrvMutRvAcceptAny]:
-  assert RvAcceptReleased in (union PondlineRv, { DrvMutRvAcceptAny });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvAcceptAny });
 
 test mutRvClaimReplace [main=DrvMutRvClaimReplace]:
-  assert RvFirstClaim in (union PondlineRv, { DrvMutRvClaimReplace });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvClaimReplace });
 
 test mutRvOwnSide [main=DrvMutRvOwnSide]:
-  assert RvIsolation in (union PondlineRv, { DrvMutRvOwnSide });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvOwnSide });
 
 test mutRvNeither [main=DrvMutRvNeither]:
-  assert RvIsolation in (union PondlineRv, { DrvMutRvNeither });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvNeither });
 
 test mutRvNoExpiry [main=DrvMutRvNoExpiry]:
-  assert RvSlotLife in (union PondlineRv, { DrvMutRvNoExpiry });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvNoExpiry });
 
 test mutRvStalePlate [main=DrvMutRvStalePlate]:
-  assert RvSlotLife in (union PondlineRv, { DrvMutRvStalePlate });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvStalePlate });
 
 test mutRvCountAll [main=DrvMutRvCountAll]:
-  assert RvCounting in (union PondlineRv, { DrvMutRvCountAll });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvCountAll });
 
 test mutRvJoinerNoCount [main=DrvMutRvJoinerNoCount]:
-  assert RvCounting in (union PondlineRv, { DrvMutRvJoinerNoCount });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvJoinerNoCount });
 
 test mutRvNoCap [main=DrvMutRvNoCap]:
-  assert RvCounting in (union PondlineRv, { DrvMutRvNoCap });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvNoCap });
 
 test mutRvUnbounded [main=DrvMutRvUnbounded]:
-  assert RvSlotLife, RvRunsEnd in (union PondlineRv, { DrvMutRvUnbounded });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvUnbounded });
+
+test mutRvRefundAny [main=DrvMutRvRefundAny]:
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvRefundAny });
+
+test mutRvReserveLate [main=DrvMutRvReserveLate]:
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvReserveLate });
+
+test mutRvNoAtomic [main=DrvMutRvNoAtomic]:
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvNoAtomic });
 
 test cxRvAttInviter [main=DrvCxRvAttInviter]:
-  assert RvGuessCounted in (union PondlineRv, { DrvCxRvAttInviter });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvCxRvAttInviter });
 
 test cxRvMitm [main=DrvCxRvMitm]:
-  assert RvGuessCounted in (union PondlineRv, { DrvCxRvMitm });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvCxRvMitm });
 
 test cxRvAbandon [main=DrvCxRvAbandon]:
-  assert RvGuessCounted in (union PondlineRv, { DrvCxRvAbandon });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvCxRvAbandon });
+
+test cxRvCrash [main=DrvCxRvCrash]:
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvCxRvCrash });
 
 test cxRvPastCap [main=DrvCxRvPastCap]:
-  assert RvGuessBound in (union PondlineRv, { DrvCxRvPastCap });
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessBound, RvRunsEnd in (union PondlineRv, { DrvCxRvPastCap });
 
-test calibRvConc [main=DrvCalibRvConc]:
-  assert RvGuessBound in (union PondlineRv, { DrvCalibRvConc });
+test cxRvConc [main=DrvCxRvConc]:
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvSlotLife, RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvCxRvConc });
+
+// 8. The world of mutRvUnbounded with RvSlotLife left out, so the joiner
+// that polls a gone slot for ever is caught as a run that never ends.
+test mutRvForever [main=DrvMutRvUnbounded]:
+  assert RvGuessPerCode, RvReleaseConfirmed, RvAcceptReleased, RvFirstClaim, RvIsolation,
+    RvCounting, RvGuessCounted, RvGuessBound, RvRunsEnd, RvOutcomes in (union PondlineRv, { DrvMutRvUnbounded });

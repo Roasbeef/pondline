@@ -19,6 +19,9 @@ export PATH="$PATH:$HOME/.dotnet/tools"
 if [ -z "${DOTNET_ROOT:-}" ] && [ -d "$HOME/.dotnet" ]; then
   export DOTNET_ROOT="$HOME/.dotnet"
 fi
+if ! command -v dotnet >/dev/null 2>&1 && [ -n "${DOTNET_ROOT:-}" ]; then
+  export PATH="$PATH:$DOTNET_ROOT"
+fi
 
 scale="${1:-1}"
 seed=20261101
@@ -46,6 +49,24 @@ cases=(
   "tcCtlPreH2 600"
   "tcCtlNoImplicitAccept 200"
   "tcCtlNoReack 1000"
+
+  # The rendezvous (ADR-016): PTst/rv_design.p. A schedule here runs a
+  # whole slot lifetime on the logical clock, so the budgets are smaller.
+  "tcRvHappy 100"
+  "tcRvBusy 200"
+  "tcRvLossy 200"
+  "tcRvNever 100"
+  "tcRvMisheard 200"
+  "tcRvAttJoiner 300"
+  "tcRvBlind 200"
+  "tcRvRecycle 150"
+  "tcRvAttInviter 100"
+  "tcRvMitm 400"
+  "tcRvCap 60"
+  "tcRvConcCap 300"
+  "tcRvRestart 150"
+  "tcRvLate 200"
+  "tcRvCrash 300"
 )
 
 echo "== compiling"

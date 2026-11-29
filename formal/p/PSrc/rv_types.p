@@ -29,7 +29,7 @@ enum tRvKind { RJunk, RM1, RM2, RM3, RM4 }
 //   answers m1, m3 answers m2, m4 answers m3. peerCode is the code of the
 //   message answered, so an m3 carries the candidate it was computed
 //   against, which is what an attacker playing inviter checks it with.
-// - seal numbers an inviter's sealing of m4 (one per run, ADR-016); seq
+// - seal numbers an inviter's sealing of m4 (one per run, ADR-016); nth
 //   numbers the m3s a joiner computed, so two different m3s of one run are
 //   two different messages (only a mutant computes a second one).
 type tRvMsg = (kind: tRvKind, author: int, run: int, code: int, ctx: int,
@@ -116,9 +116,15 @@ type tRvCfg = (
   mOdd: int,        // answers no honest mailbox gives
   mitmLate: bool,   // the strategy of cxRvAbandon (see rv_mailbox.p)
 
-  // Fixes the model proposes (docs/formal/p.md), false as implemented.
-  fixJoinerCount: bool,  // a joiner that handed m3 over counts any ending but Paired
-  fixRecordFirst: bool,  // the inviter records a failed check before it closes
+  // The failure count's design. True is reserve-before-the-guess: each
+  // side reserves a failure row, atomically refused at the cap, before the
+  // peer can learn a verdict (the inviter on m3's arrival, before its
+  // check; the joiner once m3 is computed, before it is sent), and only a
+  // verified success (the inviter's check matched, the joiner's m4
+  // opened) refunds it. False is the code before that change: a failure
+  // is recorded after the run, at settle_ending, only for
+  // ConfirmationFailed. The cx* recalls run with it false.
+  reserve: bool,
 
   // Mutants, all false as the design stands.
   mutSecond: bool,       // a joiner steps on a second m2 at index 0
@@ -134,6 +140,9 @@ type tRvCfg = (
   mutJoinerNoCount: bool,// the joiner does not count "m3 stored, no m4"
   mutNoCap: bool,        // the cap is not checked
   mutUnbounded: bool,    // a run has no deadline and retries a gone slot
+  mutRefundAny: bool,    // a run gives back its reservation however it ends
+  mutReserveLate: bool,  // a joiner reserves only once its m3 is stored
+  mutNoAtomic: bool,     // the reservation is not refused at the cap
 
   // The bound RvGuessBound checks: failed guesses against one daemon inside
   // one window.
@@ -197,8 +206,20 @@ event eRvNoRun: (daemon: int, words: int);
 // A run ended (to the driver).
 event eRvOver: (daemon: int, words: int, ending: tRvEnding);
 
-// A run asks its daemon to count a failed confirmation (record_failure).
-event eRvRecord: (run: int, epoch: int, t: int, ending: tRvEnding);
+// Where a failure row is written: reserved before a verdict (the reserve
+// design), or recorded at settle_ending once the run has ended (the code
+// before it).
+enum tRvStage { SReserve, SSettle }
+
+// A run asks its daemon to write a failure row, and waits for the answer,
+// as an engine call is synchronous: record_failure at settle, or the
+// reservation. granted is false only for a reservation refused at the cap.
+// A run killed by a restart is never answered.
+event eRvRecord: (run: int, epoch: int, t: int, ending: tRvEnding, stage: tRvStage);
+event eRvRecordAck: bool;
+
+// A run that verified its peer gives its reservation back.
+event eRvRefund: (run: int, epoch: int);
 
 // The daemon restarts; its runs die with it.
 event eRvRestart;
@@ -212,8 +233,8 @@ event eRvKill;
 event eRvGuess: (target: int, side: int, code: int, cand: int, run: int,
   key: int, t: int);
 
-// A run started, at a daemon whose recorded failures in the window were
-// `failures`; expires is the slot expiry the run was given.
+// A run started: its slot is open (the inviter) or claimed (the joiner),
+// and expires is the slot expiry the run was given.
 event eRvRunStart: (daemon: int, run: int, side: int, code: int, t: int,
   expires: int);
 event eRvRunEnd: (daemon: int, run: int, side: int, code: int,
@@ -222,8 +243,13 @@ event eRvRunEnd: (daemon: int, run: int, side: int, code: int,
 // A daemon refused a code at the cap.
 event eRvCapRefused: (daemon: int, t: int);
 
-// A failed confirmation was written to the daemon's durable count.
-event eRvRecorded: (daemon: int, run: int, t: int, ending: tRvEnding);
+// A failure row was written to the daemon's durable count. ending is the
+// run's ending for a settle record, and ELost (not yet known) for a
+// reservation.
+event eRvRecorded: (daemon: int, run: int, t: int, ending: tRvEnding, stage: tRvStage);
+
+// A reservation was given back: the run verified its peer.
+event eRvRefunded: (daemon: int, run: int, t: int);
 
 // An inviter (or the attacker, holding a code) sealed m4; verdict is what
 // the confirmation check actually said.
