@@ -1,4 +1,4 @@
-# TLA+ models of the scheduler, the fetcher and the rendezvous
+# TLA+ models of the scheduler, the fetcher, the rendezvous and named intros
 
 Two parts of the daemon have concurrency arguments that live only in
 comments: the delivery scheduler's per-run claims and `Held` pacing, and
@@ -26,6 +26,12 @@ with no crash. The count was redesigned as a reservation made before the
 guess can leave, and the model holds that design to exactly
 `MaxFailures` guesses per window (see [Rendezvous](#rendezvous)).
 
+Another two cover the named intro endpoints of ADR-017: the named party's
+receive, approve and redeem steps, and how the mailbox admits requests.
+Both hold their design properties. They also show three stronger rules that
+the current code does not keep. Two of them need a requester that builds
+its own requests (see [Named intro endpoints](#named-intro-endpoints)).
+
 ## How to run
 
 ```sh
@@ -38,18 +44,30 @@ The script translates the PlusCal in `Scheduler.tla` and `Fetcher.tla`
 (`pcal.trans -nocfg`), runs TLC with `-workers 2` on each configuration,
 and compares each result with the one its `plan` expects: a configuration
 of the current design must pass, each mutant must fail on its named
-invariant or on liveness, and anything else (an unexpected violation, a
-deadlock, a TLC error) exits non-zero. Each line it prints gives the
+invariant, action property or on liveness, and anything else (an
+unexpected violation, a deadlock, a TLC error) exits non-zero. The header
+of `check.sh` lists the Intro rows that differ from this: code and
+assumptions that must fail, and two mutants that must pass. Each line it prints gives the
 distinct states, the search depth and, for a violation, the length of
 TLC's trace. `TLA2TOOLS` names the jar (default
 `~/tools/tla2tools.jar`) and `TLC_WORKERS` the worker count. The scheduler
 and fetcher figures below were first taken with TLC 2.19 on Java 1.8; the
 rendezvous figures, and the last full run (exit 0, 27 min 44 s), with a
 2026.11 build of TLC on Java 21, where `Scheduler` alone took 19 minutes.
-TLC's working files go to a temporary directory the script removes, and
-TLC runs with `-noGenerateSpecTE`, so a violation writes no
-`*_TTrace_*` file. A run leaves nothing behind in `formal/tla/` except the
+The Intro figures are from TLC 2.19 on Java 1.8 (see their own section).
+TLC's working files go to a temporary directory the script removes. A
+violation writes no `*_TTrace_*` file. Newer TLC needs
+`-noGenerateSpecTE` for that. TLC 2.19 refuses the option and writes none
+unless asked, so the script tries the option first and leaves it out if it
+is refused. A run leaves nothing behind in `formal/tla/` except the
 translation.
+
+The script also compares TLC's exit code with its output. A pass needs
+exit code 0, the line that says the search finished, and no states left to
+explore. A violation needs 12 or 13. A killed TLC was tried once, and the
+script reported `error(exit=137)` and exited 1. A configuration name that
+is not in the plan is refused with exit code 2, because running nothing
+would look like a pass.
 
 Two details of the script matter on newer TLC. It recognises both
 spellings of a liveness failure ("Temporal properties were violated" and
@@ -679,3 +697,472 @@ ok   RendezvousGuessMutAnyStep          expect=OneStepPerIndex    got=OneStepPer
 - `sql/003_rendezvous.sql` and `rendezvous.sql`: the `UNIQUE` index,
   the cascade, the `IS NULL` guard, or a read that drops its
   `expires_at` filter.
+
+## Named intro endpoints
+
+ADR-017 lets a stranger ask for pairing through a published name. Two
+specs check its durable state, where the order of steps across crashes and
+clock changes decides what is safe. Both are plain TLA+, so `check.sh` does
+not translate them. Nothing in the code links the two, so there is no
+combined model. Between them is the intro mailbox, and `IntroRequest.tla`
+lets it serve any copy at any time.
+
+- `IntroRequest.tla` is the named party: receiving, approving, redeeming
+  and deleting requests (`daemon/intro_fetcher`, `daemon/engine`,
+  `daemon/store`, `daemon/redeemer`).
+- `IntroAdmission.tla` is the mailbox: the proof of work, the rows that
+  remember spent proofs, the time floor, the limits and the answers to
+  retries (`mailbox/service`, `mailbox/store`, `mailbox/postage`).
+
+### What the intro models found
+
+The mailbox model found no violation of its properties. Its recall of the
+mailbox without the stored time floor, `IntroAdmissionPreNoFloor`, finds
+the bug that ADR-017 records. A request is admitted at time 1, the clock
+jumps to 6, a sweep deletes its row, the clock is set back to 1, and the
+same proof admits the request again.
+
+The named party model found one bug, which is fixed, and two stronger
+rules that the code still does not keep. Each of those two has a
+configuration of the current code that must fail. A custom requester can
+cause the bug and the first of the two on purpose.
+
+1. **Fixed: a contact could be made after the sealed deadline.**
+   `join_intro` called `relationship.join`, which compares the clock only
+   with the invitation's own `expires_at`. Nothing compared it with the
+   deadline sealed beside the ticket, which the operator sees and
+   `approve_intro` checks. The code's requester uses one value for both
+   (`store.start_intro_send`). A custom requester can seal a short deadline
+   around a ticket for an invitation that expires later. In the trace, the
+   request is approved in time and the invitation fetched, the clock passes
+   the sealed deadline, and the contact is still made. An unreachable
+   mailbox could delay an attempt in the same way.
+   `engine.join_in_time` now checks the sealed deadline in the job that
+   makes the contact, after the lookup for an existing one. A daemon test,
+   `no_contact_is_made_after_the_sealed_deadline_test`, failed before the
+   fix. `IntroRequestLateInvite` was the failing configuration, and now
+   passes with every property. `IntroRequestMutLateContact` removes the
+   check and must fail on `ContactBeforeDeadline`.
+2. **A copy that was settled as a repeat can be stored as new**
+   (`IntroRequestSealsRepeat`, `NoRepeatReaccept`). One ticket can be
+   sealed twice with different deadlines. `engine.file_intro` settles a
+   second copy whose deadline is not timely, but calls `keep_longer` only
+   for a timely one. In the trace, a copy with deadline 1 is stored. A copy
+   with deadline 3 is too far ahead, so it is settled and its deadline is
+   not kept. The clock moves forward to 3 and the sweep deletes the row
+   with a floor of 1. The second copy is then served again and stored as a
+   new request. The clock is never set back. `keep_until`
+   covers only the copies that were timely when they arrived. It must not
+   cover the others: a stranger chooses the deadline, and one far in the
+   future would keep the row and then raise the floor over every later
+   request. A requester
+   can also send its second copy for the first time after the deletion,
+   which no deduplication can stop, so this gap adds little. `NoReaccept`
+   holds: a copy that was stored, or recognised while timely, is never
+   stored again.
+3. **`GetBlob` can start after its request ended, while attempts overlap**
+   (`IntroRequestOverlapStrict`, `GetBlobWhileApproved`). When the redeemer
+   restarts, its old attempts are killed through a chain of linked
+   processes, and the supervisor waits for none of them. In the trace, an
+   old attempt is waiting for its mailbox's answer. The new redeemer starts
+   an attempt, whose request for the ticket reaches the engine first. The
+   old attempt's result then ends the request, and the new attempt writes
+   `GetBlob`. The old attempt must run during the short time between the
+   restart and its own kill. The model shows that the order is possible,
+   and says nothing about how likely it is. Nothing was measured. The cost
+   is one extra read from the requester's mailbox. `GetBlobAfterApproval`
+   and `OneContact` hold under every overlap, and `GetBlobWhileApproved`
+   holds when a restart ends the old attempts before the new ones start.
+
+### The named party
+
+**What is modelled.** Each request to the engine is one step, because the
+engine is one actor and each of its jobs commits at most one transaction.
+A crash therefore falls between jobs. The attempts' own requests to the
+engine are different. They wait in a first-in, first-out queue, and so can
+run after their caller has given up or died. A redemption attempt is at
+least four steps: ask for the ticket, write `GetBlob`, get an answer and
+report it to the engine, and have the engine commit it.
+
+| Model action | Code |
+|---|---|
+| `Serve`, `Fetch` | a request at the intro mailbox; `run_round` and `fetch_batch` in `daemon/intro_fetcher` |
+| `Take`, `TakeUnanswered` | `take_each`; `engine.receive_intro`, `file_intro`, `keep_longer`, `store_intro`; `intro.is_timely` |
+| `StopRound`, `StopRemoved`, `SendAck`, `LoseRound` | `take_batch`, `acknowledge`, `finish_round` |
+| `Approve`, `Decline`, `Remove` | `engine.approve_intro`, `decline_intro`, `remove_name`; `intro_request.transition`; `store.update_intro_names` |
+| `Sweep` | `store.sweep_intro_requests` |
+| `HandAccept`, `CloseContact` | `engine.accept`; `RelationshipByInvitation` ignoring closed contacts |
+| `Start`, `GetBlob`, `Report` | `redeemer.dispatch`, `due`, `attempt`, `fetch`; `redemption.trouble` |
+| `Engine` | `engine.intro_ticket`, `redeem_intro`, `redeem_approved`, `join_in_time`, `join_intro`, `settle_trouble`; `intro.judge`; the store's `IntroRedeemed` change |
+| `EngineFails`, `GiveUp` | a store error; an engine request that timed out, or a run that `redeemer.settle` reads as failed |
+| `Crash`, `RestartRedeemer`, `RestartEngine` | the daemon stopping; `rest_for_one` in `daemon/node`; `weft.start_relayed` |
+| `Tick`, `SetClock` | the wall clock, which moves by any amount in either direction |
+
+**Properties.** "Committed" means that the change is in the model's durable
+state. "Action" is a rule about a single step, `[][...]_vars`, which TLC
+checks on every transition.
+
+| Name | Kind | Statement |
+|---|---|---|
+| `GetBlobWhileApproved` | action | A `GetBlob` starts only for the request whose ticket it read, while that request's committed state is `approved`. Checked where a restart ends the old attempts at once. |
+| `GetBlobAfterApproval` | action | A `GetBlob` starts only for a request whose approval has committed. With `OnlyOutcomeEnds`, the request was never declined and never expired. |
+| `ApprovedByChoice` | invariant | A request is approved only by its operator, or by the policy of its unstaffed name. |
+| `ApprovedInTime` | action | A request becomes `approved`, by either route, only while the clock is at or before its sealed deadline. |
+| `ContactWithRedeemed` | action | Redeeming makes a contact only from `approved`, and that commit sets `redeemed`. A commit that sets `redeemed` leaves an open contact from that invitation. With `ApprovedByChoice`, redeeming makes no contact without an approval. |
+| `OneContact` | invariant | Redeeming a request makes at most one contact. |
+| `OneOpenContact` | invariant | An invitation has at most one open contact, including one accepted by hand. |
+| `ContactBeforeExpiry` | action | Redeeming makes a contact only while the clock is at or before the invitation's own `expires_at`. |
+| `ContactBeforeDeadline` | action | The same for the sealed deadline, whichever of the two comes first. |
+| `OnlyOutcomeEnds` | action | An `approved` request changes only to `redeemed` or `failed`. |
+| `FailedForCause` | action | An approved request fails only from an attempt's result. A `Doubtful` result needs the clock to be past the sealed deadline, and an `Unreached` one past that deadline by another window. An invitation that has expired counts as `Doubtful`. `Final` has no such limit. |
+| `FinishedStays` | action | A finished request never changes state. It can only be deleted. |
+| `AckOnlySettled` | invariant | An Ack is sent only for a copy that was stored or recognised, or was dropped on purpose because it does not open or was not timely. |
+| `NoReaccept` | action | A copy that was stored, or recognised while timely, is never stored again, whatever the clock does. |
+| `DeletedCovered` | invariant | The floor, or a held row's `keep_until`, covers every such copy. |
+| `FloorRises` | action | The floor never goes down. |
+| `PendingBound` | invariant | At most `MaxPending` requests are pending. |
+| `NoPendingRemoved` | invariant | A removed name has no pending request. |
+| `ApprovedEnds` | liveness | Every approved request eventually stops being `approved`. |
+| `TypeOK` | invariant | The state has the declared types. |
+
+**What `ApprovedEnds` assumes.** Each assumption below is either weak
+fairness or the finite `Budget`:
+
+- The redeemer keeps starting due attempts, each attempt eventually
+  reports a result, and the engine keeps running its jobs. An orphan
+  attempt that was killed eventually stops.
+- The clock keeps moving forward until it has passed every deadline by more
+  than `Grace`. `Budget` covers all of the clock's set-backs, restarts,
+  store errors, lost fetch rounds and answers, and attempts that end with
+  no result. The configuration allows two in all.
+- Nothing is assumed of the requester, its mailbox, the operator, the
+  fetcher or the sweep.
+
+Two configurations each remove one assumption and must fail.
+`IntroRequestLiveNoTick` has no fairness for the clock.
+`IntroRequestLiveNoBudget` has no limit on faults and set-backs, and its
+fairness does not prevent them. No state constraint or symmetry set is used
+in any Intro configuration. The clock stops at `MaxTime`, but in
+`IntroRequestLive` every result ends the request by then, so the stop
+cannot turn a request that never ends into a pass.
+
+### The mailbox
+
+**What is modelled.** Each action is one transaction by the one writer. A
+crash can only lose an answer, and then the sender retries the same bytes.
+A retry of a known request changes nothing, so lost answers need no state
+of their own. A queue that is deleted and created again, and a restored
+backup, are left out, because ADR-017 accepts both.
+
+| Model action | Code |
+|---|---|
+| `Admit` | `service.intro_append`, `file_request`, `known_request`, `admit_request`, `has_room`, `store_request`; `store.purge_intro_admissions`; `postage.admits` |
+| `Retry` | `service.replay` |
+| `Ack` | `service.ack_envelopes`, `store.remove_envelope` |
+| `Sweep` | `store.sweep`, `purge_before` |
+| `Tick`, `SetClock` | the clock, and a `now` read before waiting for the writer |
+
+Challenge rotation is `Accepted`: the proofs for the epoch of intro time
+and for the one before it, as `postage.accepted_epochs` gives them. A proof
+is a request and an epoch, because its hash includes the digest of the
+request's bytes.
+
+**Properties.**
+
+| Name | Kind | Statement |
+|---|---|---|
+| `SpentOnce` | invariant | A proof admits at most one append, whatever the clock does and whatever is deleted. |
+| `HourlyCount` | invariant | At every intro time the mailbox can still read, at most `MaxHourly` admissions were made less than a `Window` before it or at any time after it. Admissions whose rows were deleted count too. |
+| `HourlyWindow` | invariant | No `Window` of consecutive intro time holds more than `MaxHourly` admissions. |
+| `PendingAtAppend` | action | Each append leaves at most `MaxPending` envelopes whose deadline has not passed by the clock that it read. |
+| `StoredBound` | invariant | The queue's byte capacity always limits how many envelopes are stored. |
+| `SlotStoresRequest` | action | A slot is used only in a step that stores a request, so a retry of a known request never takes one. |
+| `ReceiptStable` | invariant | Every record that can answer a retry has the deadline of the first receipt. |
+| `StoredStays` | invariant | An admitted request stays until it is acknowledged or a sweep finds it expired. |
+| `NoEarlyReadmit` | action | The same bytes, acknowledged or not, are admitted again only after two things. A sweep by a clock past the first deadline deleted the envelope or its tombstone, and intro time reached a full `Window` after the first admission. `SpentOnce` means this also takes a new proof. |
+| `FloorRises`, `FloorFromRow` | action, invariant | The floor never goes down. If it is not zero, it is exactly one `Window` after some admission. |
+| `TypeOK` | invariant | The state has the declared types. |
+
+**What the limits mean when the clock moves back.** Intro time is the
+later of the clock and the floor, and the hourly limit applies to it.
+Admissions made while the clock was ahead still count when it is set back,
+until intro time reaches a `Window` after them. That can close the queue
+(`IntroAdmissionReachRateFullAhead`). It is not a limit on real seconds. A
+jump ahead moves earlier admissions out of the window at once, so more
+than `MaxHourly` can be admitted in one real hour
+(`IntroAdmissionReachOverInRealTime`). ADR-017 states both.
+
+The pending limit uses the clock alone, and only at each append. If the
+clock goes back, envelopes that had expired but were not swept are pending
+again, so more than `MaxPending` can be pending
+(`IntroAdmissionReachOverPending`). The capacity still applies.
+
+A jump ahead also allows `IntroAdmissionReachReadmittedInTime`. A request
+is admitted and acknowledged. A sweep by a clock that is ahead deletes its
+tombstone and its row. The clock is then set back, and a new proof admits
+the same bytes again before their first deadline by the corrected clock.
+
+### Intro bounds
+
+Time is in small whole units. What matters in the code is the order of
+times, and which side of a limit a time is on. The model keeps these.
+
+**`IntroRequest.tla`.** Time runs from 0 to 5, or to 3 with two requests.
+
+- **`Ahead` = 2 and `Grace` = 1.** The code's are 25 and 24 hours. `Ahead`
+  stays the longer. A deadline of 3 is too early at 0, timely from 1 to 3
+  and past at 4, and its `Unreached` limit is past at 5. With two requests,
+  the shorter range still lets both deadlines (1 and 2) pass. Only the
+  first request's `Unreached` limit passes, but the other configurations
+  reach that limit.
+- **Two attempt slots,** which is the fewest that can overlap. Three
+  overlapping attempts are not covered. Configurations about a single
+  request's rows, such as `Junk`, `Two` and `Seals`, have one slot.
+- **`MaxJobs` = 3, or 2 with one slot.** This lets a request whose sender
+  has gone wait beside each current attempt's request. It limits only how
+  many of these requests wait at once. Other requests to the engine take
+  effect as one step and never wait.
+- **One request,** two for the pending limit of 1, or one locator with two
+  seals (deadlines 1 and 3). With two seals, the earlier deadline can pass
+  while the other is still too early. Each copy can be stored at most once,
+  so `Gens`, which allows one more insert than there are copies, never
+  limits the design.
+- **`Budget`** is unlimited in every safety configuration, so crashes,
+  losses and set-backs have no limit. `Live` allows two.
+
+**`IntroAdmission.tla`.** Time runs from 0 to 12 in `IntroAdmission`, to
+10 in `Pending` and `Stored`, and to 7 in `Three`, which has three
+requests and the others two.
+
+- **`EpochLen` = 2 and `Window` = 5** (1 and 3 with three requests). Like
+  the code, each window is longer than two epochs. Every run can jump past
+  a whole window and be set back, and all of them can cross two windows.
+- **Deadlines 3 and 10 with `Retain` = 8, or 3 and 8 with `Retain` = 6 in
+  `Pending` and `Stored`.** From time 0 the first passes before a row
+  leaves the window. The second can outlast a row, and can also pass. This reaches each
+  order in which the envelope, tombstone and row can be deleted. With three
+  requests there is one deadline, 7, which never passes. That run checks
+  only the sliding count, with a limit above 1.
+- **Limits of 1 to 3.** Each limit is sometimes the only reason for a
+  refusal, as the reachability checks show. Their order in the code (60
+  hourly, 256 pending and 16384 stored) is not kept.
+- **Nothing limits the number of admissions** except that each proof
+  admits once. `SlotBound` is above that number, so only a mutant could
+  reach it.
+
+### Intro configurations and results
+
+There are 92 Intro configurations: 13 of the design, 2 of rules that
+the current code does not keep, 2 liveness checks without an assumption, 1
+recall, 47 mutants and 27 reachability checks. The figures are from
+one full run of `check.sh` with `TLC_WORKERS=4`, TLC 2.19 and Java 1.8 with
+an 8 GB heap. The design configurations finished their search, so their
+state counts are exact. With several workers the depth can differ by one
+between runs. A violation stops the search early, so its counts
+and sometimes its trace length change from run to run. Only its trace is
+given.
+
+| Configuration | What it checks | Distinct states | Depth | Time |
+|---|---|---|---|---|
+| `IntroRequest` | one request, staffed, both attempt slots; every property, and a restart ends old attempts at once | 23490 | 23 | 3 s |
+| `IntroRequestOverlap` | as above, but old attempts run on after a restart; everything except `GetBlobWhileApproved` | 729018 | 30 | 20 s |
+| `IntroRequestAuto` | an unstaffed name, a ticket also accepted by hand, and overlaps; everything except `GetBlobWhileApproved` | 1350780 | 29 | 37 s |
+| `IntroRequestJunk` | one request and a copy that never opens; every property | 121008 | 27 | 5 s |
+| `IntroRequestTwo` | two requests and one pending place; every property | 3405380 | 37 | 1 min 45 s |
+| `IntroRequestSeals` | one ticket sealed twice; every property | 1632222 | 34 | 39 s |
+| `IntroRequestLateInvite` | an invitation that expires after the sealed deadline; every property | 23490 | 23 | 3 s |
+| `IntroRequestEarlyInvite` | an invitation that expires before it; every property | 23490 | 23 | 3 s |
+| `IntroRequestLive` | `ApprovedEnds`, with overlaps and two faults or set-backs | 416769 | 29 | 37 s |
+| `IntroAdmission` | two requests, an hourly limit of 1; every property | 104637 | 15 | 7 s |
+| `IntroAdmissionThree` | three requests, an hourly limit of 2; every property | 211688 | 12 | 8 s |
+| `IntroAdmissionPending` | two requests and one pending place; every property | 929159 | 21 | 33 s |
+| `IntroAdmissionStored` | two requests, one pending place and capacity for one; every property | 910459 | 21 | 33 s |
+
+**The current code, the recall and the removed assumptions.**
+
+| Configuration | What it shows | Fails on | Trace |
+|---|---|---|---|
+| `IntroRequestSealsRepeat` | finding 2, in the current code | `NoRepeatReaccept` | 11 |
+| `IntroRequestOverlapStrict` | finding 3, in the current code | `GetBlobWhileApproved` | 14 |
+| `IntroAdmissionPreNoFloor` | the recall: no stored time floor, the bug that ADR-017 records | `SpentOnce` | 6 |
+| `IntroRequestLiveNoTick` | liveness without a clock that must move forward | liveness (`ApprovedEnds`) | 12 |
+| `IntroRequestLiveNoBudget` | liveness without a limit on faults and set-backs | liveness (`ApprovedEnds`) | 15 |
+
+**Mutants.** Each changes one rule, except `IntroRequestMutRedeemAny`, which
+breaks two guards. Each configuration checks only the property it names.
+
+| Mutant | What it changes | Fails on | Trace |
+|---|---|---|---|
+| `IntroRequestMutTicketAny` | the ticket is given for a pending request | `GetBlobAfterApproval` | 7 |
+| `IntroRequestMutAutoStaffed` | a staffed name approves by itself | `ApprovedByChoice` | 4 |
+| `IntroRequestMutLateApprove` | approving does not check the deadline | `ApprovedInTime` | 6 |
+| `IntroRequestMutSplitRedeem` | the contact and `redeemed` are separate commits, and only the first happens | `ContactWithRedeemed` | 10 |
+| `IntroRequestMutRedeemAny` | a pending request gives its ticket and can be redeemed, which breaks two guards | `ContactWithRedeemed` | 9 |
+| `IntroRequestMutRedeemAgain` | a redeemed request can be redeemed again | `OneContact` | 17 |
+| `IntroRequestMutNoContactLookup` | redeeming does not look for an open contact | `OneOpenContact` | 11 |
+| `IntroRequestMutLateJoin` | the join does not check the invitation's expiry, with an invitation that expires before the sealed deadline | `ContactBeforeExpiry` | 10 |
+| `IntroRequestMutLateContact` | no check of the sealed deadline, with an invitation that expires later | `ContactBeforeDeadline` | 11 |
+| `IntroRequestMutTickApproved` | the sweep expires approved requests | `OnlyOutcomeEnds` | 7 |
+| `IntroRequestMutDeclineApproved` | an approved request can be declined | `OnlyOutcomeEnds` | 6 |
+| `IntroRequestMutRemoveApproved` | removing a name declines its approved requests | `OnlyOutcomeEnds` | 6 |
+| `IntroRequestMutJudgeEarly` | `Doubtful` ends a request before its deadline | `FailedForCause` | 10 |
+| `IntroRequestMutUnreachedEarly` | `Unreached` ends a request at once | `FailedForCause` | 9 |
+| `IntroRequestMutForgetRepeat` | a repeat is stored as new over its held row | `FinishedStays` | 7 |
+| `IntroRequestMutAckFirst` | a batch is acknowledged before it is committed | `AckOnlySettled` | 4 |
+| `IntroRequestMutAckRemoved` | a batch is acknowledged after its name was removed | `AckOnlySettled` | 6 |
+| `IntroRequestMutNoFloor` | the floor is not checked | `NoReaccept` | 9 |
+| `IntroRequestMutNoKeepLonger` | a later timely copy does not extend what the row keeps | `NoReaccept` | 11 |
+| `IntroRequestMutDeleteOnly` | rows are deleted without raising the floor | `DeletedCovered` | 6 |
+| `IntroRequestMutSetFloor` | the floor is set to the newest deleted deadline and not raised to it | `FloorRises` | 14 |
+| `IntroRequestMutNoRoomCheck` | the pending limit is not checked | `PendingBound` | 6 |
+| `IntroRequestMutStoreRemoved` | a removed name still stores requests | `NoPendingRemoved` | 5 |
+| `IntroRequestMutRemoveOnly` | removing a name does not decline its pending requests | `NoPendingRemoved` | 5 |
+| `IntroRequestMutParallel` | one redeemer runs two attempts for one request | `GetBlobWhileApproved` | 13 |
+| `IntroRequestMutNeverOver` | `Unreached` never ends a request | liveness (`ApprovedEnds`) | 16 |
+| `IntroAdmissionMutSweepKeepsFloor` | the sweep deletes rows without raising the floor | `SpentOnce` | 6 |
+| `IntroAdmissionMutAppendKeepsFloor` | an append deletes rows without raising the floor | `SpentOnce` | 7 |
+| `IntroAdmissionMutFloorInMemory` | a crash loses the floor | `FloorRises` | 5 |
+| `IntroAdmissionMutFloorInMemorySpent` | the same mutant, against the spent proofs | `SpentOnce` | 7 |
+| `IntroAdmissionMutFloorToClock` | the floor is raised to intro time and not to when the row left the window | `FloorFromRow` | 4 |
+| `IntroAdmissionMutShortWindow` | a window of 3, which is less than two epochs of 2 | `SpentOnce` | 5 |
+| `IntroAdmissionMutThreeEpochs` | a third epoch's proofs are accepted | `SpentOnce` | 5 |
+| `IntroAdmissionMutUnbound` | a proof is not bound to its request | `SpentOnce` | 3 |
+| `IntroAdmissionMutRowWithEnvelope` | the row is deleted with its envelope | `SpentOnce` | 5 |
+| `IntroAdmissionMutNoRowCheck` | a retry does not look for an admission row | `SpentOnce` | 5 |
+| `IntroAdmissionMutNoRate` | the hourly limit is not checked | `HourlyCount` | 4 |
+| `IntroAdmissionMutPastOnly` | admissions in the future are not counted | `HourlyWindow` | 5 |
+| `IntroAdmissionMutNoPending` | the pending limit is not checked | `PendingAtAppend` | 3 |
+| `IntroAdmissionMutNoCapacity` | the capacity is not checked | `StoredBound` | 4 |
+| `IntroAdmissionMutRetryCounts` | a retry writes a new row and takes a slot | `SlotStoresRequest` | 3 |
+| `IntroAdmissionMutRetryExtends` | a retry changes the stored deadline | `ReceiptStable` | 3 |
+| `IntroAdmissionMutSplitAdmit` | the row and the envelope are separate commits, and only the first happens | `StoredStays` | 2 |
+| `IntroAdmissionMutNoTombstone` | a retry does not look for a tombstone | `NoEarlyReadmit` | 5 |
+| `IntroAdmissionMutTombEarly` | the sweep deletes a tombstone before its deadline | `NoEarlyReadmit` | 6 |
+
+Two mutants pass, and `check.sh` expects that. Each reaches exactly as many
+states as the configuration of the code with the same constants:
+
+- **`IntroRequestMutRedeemPending`** lets `redeem_intro` accept a pending
+  request. An attempt gets a ticket only for an approved request, and an
+  approved request never becomes pending again. So no attempt can report a
+  result for a pending one, and the check can matter only if
+  `intro_ticket`'s check fails too. `IntroRequestMutRedeemAny` breaks both.
+- **`IntroAdmissionMutSetFloor`** sets the floor on each purge, even if the
+  new value is lower. A purge deletes every row that left the window, so
+  any row deleted later left it later. The `time_floor <` guard in
+  `RaiseIntroFloor` is therefore redundant while nothing else deletes
+  rows. The daemon's floor needs its maximum: `IntroRequestMutSetFloor`
+  lowers it, because an approved request can be deleted long after its
+  deadline.
+
+**Reachability.** Each of these says that something never happens, and TLC
+must disprove it.
+
+| Configuration | What is reached | Disproves | Trace |
+|---|---|---|---|
+| `IntroRequestReachRedeemed` | a request is redeemed | `NeverRedeemed` | 10 |
+| `IntroRequestReachDeclined` | a request is declined | `NeverDeclined` | 5 |
+| `IntroRequestReachFailed` | an approved request fails | `NeverFailed` | 10 |
+| `IntroRequestReachExpired` | a pending request expires, and its row is kept for a later copy (otherwise one sweep expires and deletes it) | `NeverExpired` | 8 |
+| `IntroRequestReachDeletedSetBack` | a request is deleted, the floor is raised, and the clock goes back to the floor or before it | `NeverDeletedSetBack` | 7 |
+| `IntroRequestReachRepeated` | a copy is settled again after its Ack was lost, with a mailbox that never serves an acknowledged copy | `NeverRepeated` | 7 |
+| `IntroRequestReachRepeatedUnsent` | a copy is committed, its Ack is never sent, and it is settled again | `NeverRepeatedUnsent` | 6 |
+| `IntroRequestReachOverlap` | two attempts for one request are both between their ticket and their report | `NeverOverlap` | 10 |
+| `IntroRequestReachLateCommit` | a redemption's commit can still run after its attempt gave up | `NeverLateCommit` | 10 |
+| `IntroRequestReachFull` | a full name has a timely new request waiting | `NeverFull` | 5 |
+| `IntroRequestReachRemovedWhileRedeeming` | a name is removed during a fetch for redemption | `NeverRemovedWhileRedeeming` | 9 |
+| `IntroRequestReachRemovedWithBatch` | a name is removed while a fetched batch holds a new request | `NeverRemovedWithBatch` | 4 |
+| `IntroRequestReachJunkAcked` | a copy that does not open is acknowledged | `NeverJunkAcked` | 5 |
+| `IntroRequestReachHandRedeemed` | a request is redeemed with the contact that was accepted by hand | `NeverHandRedeemed` | 10 |
+| `IntroRequestReachFailedWithContact` | the gap that ADR-017 accepts: a request fails, and the contact accepted by hand stays | `NeverFailedWithContact` | 10 |
+| `IntroRequestReachKeptLonger` | a row is kept longer for a later copy | `NeverKeptLonger` | 6 |
+| `IntroAdmissionReachOnlyFloor` | a spent proof whose records are gone, whose epoch is current by the clock, and which only the floor refuses | `NeverOnlyFloor` | 5 |
+| `IntroAdmissionReachRateFull` | only the hourly limit refuses | `NeverRateFull` | 3 |
+| `IntroAdmissionReachRateFullAhead` | the hourly limit refuses, and every counted admission is in the future | `NeverRateFullAhead` | 4 |
+| `IntroAdmissionReachPendingFull` | only the pending limit refuses | `NeverPendingFull` | 2 |
+| `IntroAdmissionReachStoredFull` | only the capacity refuses | `NeverStoredFull` | 3 |
+| `IntroAdmissionReachRowOnly` | only an admission row can answer a retry | `NeverRowOnly` | 4 |
+| `IntroAdmissionReachTombOnly` | only a tombstone can answer a retry | `NeverTombOnly` | 4 |
+| `IntroAdmissionReachReadmitted` | the same bytes are admitted twice | `NeverReadmitted` | 5 |
+| `IntroAdmissionReachReadmittedInTime` | an acknowledged request is admitted again before its first deadline, after the clock went ahead and back | `NeverReadmittedInTime` | 7 |
+| `IntroAdmissionReachOverPending` | more than `MaxPending` are pending after the clock is set back | `NeverOverPending` | 5 |
+| `IntroAdmissionReachOverInRealTime` | more than `MaxHourly` are admitted in less than a `Window` of real time | `NeverOverInRealTime` | 5 |
+
+### Intro abstractions, and what each could hide
+
+- **The state after a crash is the last commit.** SQLite's own recovery is
+  not modelled. A store that commits and then reports an error is the same
+  as an answer that was lost.
+- **Every request to the engine except the attempts' is one step.** A
+  request that times out can still run later, which the model allows as a
+  later step. For a fetch round it is `TakeUnanswered`, or a new serve of
+  the copy. A change that made two such requests depend on their order
+  would need them in `jobs`. A job reads its clock once here. If it could
+  read it twice, the two values could differ.
+- **An attempt's requests run in the order they were sent.** Erlang
+  guarantees this only between one pair of processes. The model uses the
+  order they reach the engine, and any order of sends can happen. If a
+  later send from another process could arrive before an earlier one,
+  `GetBlobWhileApproved` could fail without an overlap.
+- **A fetch round reads its copies in any order,** and one round runs at a
+  time. Serving a copy again does what a second round would. Hidden: a
+  fault that needs the mailbox's order, or two rounds that each
+  acknowledge.
+- **Unopenable bytes are a fixed set.** A key rotation that makes good
+  bytes unopenable, and the limit on attempts to open a request that
+  crashes the opener (`limits.max_process_attempts`), are not modelled.
+  Their Acks are deliberate drops.
+- **An automatic approval may always be refused.** This covers a spent
+  allowance and a contact name already in use. The allowance and its
+  24-hour window are not checked, nor is the operator's refusal when a name
+  is in use.
+- **A refused carrier is left out of `Report` before `GetBlob`.** The
+  ticket and the carrier policy are the same for every attempt at a
+  request, so a refusal there means no `GetBlob` at all. Its ending is a
+  "final" result, which the model allows after `GetBlob`. Letting one
+  attempt be refused and another fetch would give `OverlapStrict` a trace
+  that cannot happen.
+- **The four attempts that may run at once, their order and their waits
+  are not modelled.** An attempt may start at any time, which is safe. For
+  liveness, hidden: an older request could wait indefinitely if newly
+  approved requests, which start first, kept arriving faster than the four
+  places became free.
+- **One name, and no second name with its own queue.** A locator repeated
+  across two names is not modelled. Each request has one invitation, so
+  two tickets for one invitation are not either.
+- **A proof is a pair, and the attacker has every pair from the start.**
+  Real challenges cannot be predicted without the mailbox's secret, so the
+  model allows more than the code does. No nonce satisfies two epochs.
+- **One queue at the mailbox.** The floor and the purge are shared by
+  every queue. Another queue's row can raise this queue's intro time more,
+  never less, and it is not modelled.
+- **Everything outside these steps is left out:** the cryptography, the
+  cost of a proof, the erasure of tickets, the rotation of intro keys and
+  their publishing (`daemon/name_keeper`), the requester's side
+  (`daemon/intro_send`), and the paid postage methods. The simulation
+  covers the requester and the erasure.
+
+### When the intro models must change
+
+- `daemon/engine`: `file_intro`'s order or its answers, `keep_longer`,
+  `store_intro`, the order of checks in `redeem_approved` and
+  `join_in_time`, or an
+  intro job that becomes more than one transaction. A fix for finding 2
+  above moves its configuration to "pass".
+- `daemon/store`: `sweep_intro_requests`, `write_intro_end`, the
+  `IntroRedeemed` change, `update_intro_names`, or the queries
+  `ApprovedIntroTicket` and `RelationshipByInvitation`.
+- `daemon/redeemer`: the steps of `attempt`, the rule in `due` of one
+  attempt for each request, or how the attempts end with the redeemer. A
+  redeemer that waits for them to end fixes finding 3.
+- `daemon/intro_fetcher`: what `take_each` settles, or when `acknowledge`
+  runs.
+- `core/intro_request`, `intro.is_timely` and `intro.judge`: any change.
+- `mailbox/service`: `known_request`'s three records, `has_room`, the order
+  in `admit_request`, or `store_request`'s single transaction.
+- `mailbox/store` and `mailbox/postage`: `intro_time`,
+  `purge_intro_admissions`, `sweep`, `remove_envelope`, `accepted_epochs`
+  or what a proof's hash includes. A window no longer than two challenge
+  epochs fails as `IntroAdmissionMutShortWindow` does if it is shorter.
+- `core/limits`: if the hourly window stops being longer than two epochs,
+  or `Ahead` stops being longer than `Grace`.

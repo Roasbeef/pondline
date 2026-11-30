@@ -1049,3 +1049,39 @@ These risks are accepted for now:
   clock is ahead lasts longer once the clock is corrected.
 - **No request has been sent over live Tor.** The tests use real daemons
   and a real mailbox, but not a real Tor network.
+
+**What the TLA+ models established** (`formal/tla/IntroRequest.tla`,
+`formal/tla/IntroAdmission.tla`, `docs/formal/tla.md`). The models explore
+every order of steps within their bounds, crashes and clock changes
+included.
+
+- **No contact is made after the sealed deadline.** The text above relied
+  on the accept path's own check, which compares only the invitation's
+  expiry. A custom requester could seal an early deadline around an
+  invitation that lasts longer. An approval given in time could then make
+  a contact after the deadline that the operator saw. The job that makes
+  the contact now checks both. The deadline itself is still in time. A
+  contact that the invitation already has is found before either check.
+- **A copy that is not timely keeps nothing, even as a repeat.** A
+  requester can seal one ticket twice. If the later copy comes while its
+  deadline is too far ahead, it is settled without changing how long the
+  locator is kept. If it comes again after the request was deleted, it can
+  be stored as a new request. The daemon must not keep the locator until
+  that copy's deadline. A stranger chooses that deadline, and one far in the
+  future would keep the row and then raise the floor over every later
+  request. The requester could also send the later copy for the first time
+  after the deletion. A copy that was stored, or recognised while it was
+  timely, is never stored again.
+- **A restart can cause one extra `GetBlob`.** A redeemer's old attempts
+  can take steps after its replacement starts. In the model, a new attempt
+  can then write `GetBlob` after an old one ended the request. The approval
+  had committed, and there is still at most one contact. This was not
+  reproduced on the BEAM, and it is accepted.
+- **The mailbox's limits follow its clock.** The pending limit is checked
+  at each append, by the clock at that time. If the clock is set back,
+  expired requests that were not swept count again and can exceed it. The
+  queue's capacity always holds. A clock that jumps ahead can also sweep
+  the records of a request early. Once the clock is set back, and intro
+  time is a whole window after the first admission, the same bytes can be
+  admitted again before their first deadline. That needs a new proof,
+  because a spent proof never admits a second append.
