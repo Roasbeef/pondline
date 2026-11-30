@@ -2,8 +2,9 @@
 
 ## Purpose
 
-Tor for Pondline: outbound onion streams and onion-service hosting through
-`pondline-tor`, a separate OS process running Arti (`native/pondline-tor`).
+Tor for Pondline: outbound onion streams, onion-service hosting, and exit
+streams for name resolution only, through `pondline-tor`, a separate OS
+process running Arti (`native/pondline-tor`).
 The sidecar replaces the NIF of spec §10.3. A crash in Arti cannot take the
 BEAM down, and because stream bytes cross a real socket, the BEAM's
 passive-mode socket buffers give backpressure end to end, so this package
@@ -12,18 +13,27 @@ builds no read-credit machinery (spec §10.4).
 ## Key Types
 
 - `tor`: `start(Config)` returns a `Tor`; `bootstrap`, `host_onion`,
-  `connect`, `subscribe`, `sidecar_pid`, `shutdown`. `TorError`, `Event` and
-  `OnionHost` are the typed outcomes. The port owner is a
+  `connect`, `outbound_socket`, `subscribe`, `sidecar_pid`, `shutdown`.
+  `TorError`, `Event` and `OnionHost` are the typed outcomes. `Config`
+  carries `exit_streams` (`ExitStreamsAllowed` by default, set with
+  `with_exit_streams`). The port owner is a
   `weft/state_machine` (below) that owns the port and the restart policy.
 - `tor/stream`: the opaque passive `Stream` (`send`, `recv`, `close`) and
   the handshake that opens one over the sidecar's unix socket, with
   `OpenError` and `Refusal` for typed failures.
+- `tor/exit`: the exit verb, `RESOLVE-CONNECT`, in a module of its own.
+  `ExitHost` (an IPv4 literal or a strict DNS name, never onion), `ExitPort`
+  (`DnsOverTcp` 53 or `Https` 443, nothing else representable), `open`, and
+  an `ExitStream` that is not a `tor/stream.Stream`. Only name-resolution
+  code may import it; mailbox and delivery code must not.
 - `tor/address`: `OnionAddress` and `Port`, mirroring `core/endpoint`
   because `tor` must not depend on `core`. There is no constructor for a
   clearnet host.
 - `tor/internal/codec`: the control protocol, requests out and events back,
   with total decoding. The wire format is documented in its module doc and
   in `native/pondline-tor/src/frame.rs`.
+- `tor/internal/handshake`: the one-line `OK` or `ERR <code>` exchange both
+  verbs share. It builds no request line, so it cannot widen either verb.
 - `tor/internal/ffi_port`, `tor/internal/ffi_socket`, `src/tor_ffi.erl`:
   the externals and the one Erlang shim; every function catches every
   exception.
@@ -74,8 +84,14 @@ same `backoff_ms` the machine arms (`lifecycle_test`).
   `Subject` per request, and `Abandon*` when a caller times out.
   Subscribers receive `Event`s.
 - One unix-socket connection per outbound stream, to
-  `<state-dir>/connect.sock`: a `CONNECT` line, `OK` or `ERR <code>`, then
-  raw bytes. These never pass through the machine.
+  `<state-dir>/connect.sock`: a `CONNECT` line (onion) or a
+  `RESOLVE-CONNECT <host>:<port>` line (exit, name resolution only), `OK`
+  or `ERR <code>`, then raw bytes. These never pass through the machine.
+  Exit streams leave Tor through an exit relay, the only Pondline traffic
+  that does (ADR-001, exit-stream addendum).
+- The sidecar's command line is `--state-dir <dir>` and, when the operator
+  refuses exit traffic, `--no-exit-streams`. The machine rebuilds it at every
+  respawn.
 
 ## Invariants
 
@@ -92,6 +108,17 @@ same `backoff_ms` the machine arms (`lifecycle_test`).
 - No clearnet connect path: `connect` takes an `OnionAddress`, and the
   sidecar independently refuses a non-v3-onion host with `ERR not-onion`
   before any Tor work (spec §13.1).
+- Exit streams are a separate verb with a separate parser. The sidecar's
+  `CONNECT` still refuses every non-onion host, including an exit target
+  (`exit_test`, `connect_verb_still_refuses_exit_targets_test`). The exit
+  verb has no group field; its streams use one isolation token held outside
+  the group-name map, so no name reaches it and an exit stream never shares a
+  circuit with a mailbox stream. Its hosts are IPv4 literals or strict DNS
+  names, never `.onion`, and its ports are 53 and 443 only, on both sides of
+  the socket.
+- With `ExitStreamsRefused` every exit request is `Refused(ExitDisabled)`,
+  and a respawned sidecar keeps the choice
+  (`exit_refusal_survives_a_restart_test`).
 - Decoding is total on both sides; an undecodable control frame closes the
   sidecar rather than being guessed at.
 - Streams are passive. A reader that stops calling `recv` stops the
@@ -103,7 +130,9 @@ same `backoff_ms` the machine arms (`lifecycle_test`).
 
 ## Deep Docs
 
-- `docs/adr/001-tor-sidecar.md` (the decision, measurements, limits).
+- `docs/adr/001-tor-sidecar.md` (the decision, measurements, limits, and
+  the exit-stream addendum with the TLS and certificate-store spike).
+- `docs/adr/017-named-intro-endpoints.md` (why resolution needs exits).
 - `docs/spec.md` §6.1, §10.3–10.5, §11.1, §13.1.
 - `docs/weft.md` (the rules this port is held to) and
   `docs/gleam-style.md` Part III (process machinery, FFI) and Part IV.

@@ -19,13 +19,17 @@ pub type PortMessage {
 }
 
 /// Starts the sidecar binary as a `{packet, 4}` port owned by the calling
-/// process. The state directory is the only argument.
+/// process, with these command-line arguments. They are the state
+/// directory and an option, never a secret.
 ///
 /// Foreign function: `tor_ffi:open_sidecar/2`, which wraps `open_port/2`
 /// with `spawn_executable` and catches its exceptions. No pure alternative
 /// exists; ports have no Gleam constructor.
 @external(erlang, "tor_ffi", "open_sidecar")
-pub fn open_sidecar(binary_path: String, state_dir: String) -> Result(Port, Nil)
+pub fn open_sidecar(
+  binary_path: String,
+  args: List(String),
+) -> Result(Port, Nil)
 
 /// Sends one control frame; the VM adds the length prefix.
 ///

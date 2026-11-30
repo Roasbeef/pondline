@@ -17,18 +17,19 @@
          connect_unix/2, socket_send/3, socket_recv/3, socket_set_line/2,
          socket_set_raw/1, socket_close/1]).
 
-%% Starts the sidecar binary as a `{packet, 4}` port. The state directory
-%% is the only argument, and no secret is ever passed on the command line.
+%% Starts the sidecar binary as a `{packet, 4}` port. The arguments are the
+%% state directory and an option, and no secret is ever passed on the
+%% command line.
 %% `exit_status` makes the VM tell the owner when the process dies, and
 %% `use_stdio` makes stdin and stdout the frame channel; stderr is left
 %% inherited, so the sidecar's diagnostics reach the VM's stderr.
-open_sidecar(Binary, StateDir) ->
+open_sidecar(Binary, Args) ->
     try
         Path = unicode:characters_to_list(Binary),
-        Dir = unicode:characters_to_list(StateDir),
+        ArgList = [unicode:characters_to_list(A) || A <- Args],
         Port = open_port({spawn_executable, Path},
                          [{packet, 4}, binary, exit_status, use_stdio,
-                          {args, ["--state-dir", Dir]}]),
+                          {args, ArgList}]),
         {ok, Port}
     catch _:_ -> {error, nil}
     end.

@@ -1,10 +1,12 @@
 //// Shared helpers for the sidecar tests: environment, scratch
 //// directories, process probes, and loopback servers.
 
+import gleam/bit_array
 import gleam/erlang/process
 import gleam/io
 import gleam/result
 import tor
+import tor/internal/ffi_socket
 import weft/poll
 
 @external(erlang, "tor_test_ffi", "write_script")
@@ -63,13 +65,33 @@ pub fn skip(name: String) -> Nil {
 /// Runs a body against a started sidecar with a fresh state directory,
 /// and always stops the sidecar and removes the directory.
 pub fn with_sidecar(body: fn(tor.Tor, String) -> a) -> a {
+  with_sidecar_config(fn(config) { config }, body)
+}
+
+/// Like `with_sidecar`, with the configuration adjusted first.
+pub fn with_sidecar_config(
+  adjust: fn(tor.Config) -> tor.Config,
+  body: fn(tor.Tor, String) -> a,
+) -> a {
   let dir = make_scratch_dir()
-  let assert Ok(t) = tor.start(tor.config(binary_path(), dir))
+  let assert Ok(t) = tor.start(adjust(tor.config(binary_path(), dir)))
     as "start the sidecar; build it with `make sidecar`"
   let result = body(t, dir)
   tor.shutdown(t)
   remove_dir(dir)
   result
+}
+
+/// Sends one raw handshake line to the sidecar's outbound socket and
+/// returns its one-line reply, for testing the wire grammar below the
+/// typed API.
+pub fn raw_reply(dir: String, line: String) -> String {
+  let assert Ok(sock) = ffi_socket.connect_unix(dir <> "/connect.sock", 2000)
+  let assert Ok(Nil) = ffi_socket.send(sock, <<line:utf8, "\n":utf8>>, 2000)
+  let assert Ok(reply) = ffi_socket.recv(sock, 512, 2000)
+  let _ = ffi_socket.close(sock)
+  let assert Ok(text) = bit_array.to_string(reply)
+  text
 }
 
 /// Polls until the check holds or the time is up.
