@@ -216,6 +216,75 @@ pub const max_rendezvous_failures = 3
 /// The window `max_rendezvous_failures` is counted over (24 hours).
 pub const rendezvous_failure_window_seconds = 86_400
 
+/// How many intro requests one intro queue holds pending (ADR-017). At
+/// `max_intro_request_bytes` padded this is 1 MiB per name, at the mailbox
+/// and at the named daemon alike.
+pub const max_pending_intro_requests = 256
+
+/// How many intro appends a mailbox admits per intro queue in a sliding
+/// hour (ADR-017). Postage prices each append; this caps what any amount
+/// of postage can buy, and is checked before the postage is.
+pub const max_intro_appends_per_hour = 60
+
+/// The padded size of every intro request on the wire: the smallest
+/// padding bucket (ADR-017). A request is `intro_request_bytes`.
+pub const max_intro_request_bytes = 4096
+
+/// The exact length of a sealed intro request (crypto profile §13):
+/// version, key prefix, ephemeral key, ML-KEM ciphertext, commitment, and
+/// the sealed plaintext with its tag.
+pub const intro_request_bytes = 2169
+
+/// The fixed length an intro request's plaintext is padded to. The
+/// largest plaintext, a ticket and a description at their limits with
+/// their lengths and the deadline, is 459 bytes.
+pub const intro_plaintext_bytes = 512
+
+/// The length of an intro key document: a version byte, an X25519 public
+/// key and an ML-KEM-1024 encapsulation key (crypto profile §13).
+pub const intro_key_bytes = 1601
+
+/// How many intro key documents an intro queue holds: the current key
+/// and, during a rotation, its predecessor (ADR-017).
+pub const max_intro_keys = 2
+
+/// The largest name record string: one TXT character-string.
+pub const max_name_record_bytes = 255
+
+/// The TTL `name create` writes into the record it prints (one hour).
+pub const name_record_ttl_seconds = 3600
+
+/// The longest TTL the rotation overlap allows for (24 hours). `name
+/// show` warns when the live record's TTL is longer.
+pub const max_name_record_ttl_seconds = 86_400
+
+/// How long a named daemon keeps a rotated-out intro key (48 hours): the
+/// longest TTL plus the invitation window, so a request sealed against a
+/// record cached just before the switch can still be opened.
+pub const intro_key_overlap_seconds = 172_800
+
+/// The largest DNSSEC authentication chain the verifier reads (32 KiB).
+pub const max_dnssec_chain_bytes = 32_768
+
+/// The most zones a DNSSEC chain may cross, the root included.
+pub const max_dnssec_zones = 8
+
+/// The least proof-of-work difficulty a mailbox may ask of an intro
+/// append, in leading zero bits (ADR-017).
+pub const min_intro_pow_bits = 16
+
+/// The most proof-of-work difficulty a requester will spend on, in
+/// leading zero bits. A challenge above it is refused, so a mailbox cannot
+/// demand unbounded work.
+pub const max_intro_pow_bits = 28
+
+/// How long one proof-of-work challenge epoch lasts (10 minutes). The
+/// mailbox accepts the current epoch's challenge and the previous one's.
+pub const intro_challenge_seconds = 600
+
+/// The largest well-known name document read over HTTPS.
+pub const max_well_known_bytes = 1024
+
 /// The largest encoded route: an onion hostname, a port, a queue identifier
 /// and a capability, with framing (512 bytes).
 pub const max_route_bytes = 512
