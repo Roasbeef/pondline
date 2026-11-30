@@ -549,11 +549,11 @@ reservation, not the start, is the gate.
 
 | Name | Kind | Statement | Code |
 |---|---|---|---|
-| `FirstClaimStands` | invariant | A stored slot stays bound to the first party that claimed it, and no request is ever served to a party of neither side. | `claim_rendezvous` (`mailbox/service.gleam:1229`), `repeat_claim` (`mailbox/service.gleam:1306`), the `IS NULL` guard of `ClaimRendezvous`, `find_side` (`mailbox/service.gleam:1498`) |
-| `PlateUnique` | invariant | No two stored slots share a nameplate, so no two live ones do. | the purge at the top of `place_rendezvous` (`mailbox/service.gleam:1052`), `draw_nameplate` (`mailbox/service.gleam:1175`) with `nameplate_taken` (`mailbox/service.gleam:1205`), and the schema's `UNIQUE` |
-| `LiveCap` | invariant | At most `Cap` slots are live. | `admit_rendezvous` (`mailbox/service.gleam:1111`) and `max_live_rendezvous` (`core/limits.gleam:209`) |
+| `FirstClaimStands` | invariant | A stored slot stays bound to the first party that claimed it, and no request is ever served to a party of neither side. | `claim_rendezvous` (`mailbox/service.gleam:1231`), `repeat_claim` (`mailbox/service.gleam:1308`), the `IS NULL` guard of `ClaimRendezvous`, `find_side` (`mailbox/service.gleam:1500`) |
+| `PlateUnique` | invariant | No two stored slots share a nameplate, so no two live ones do. | the purge at the top of `place_rendezvous` (`mailbox/service.gleam:1054`), `draw_nameplate` (`mailbox/service.gleam:1177`) with `nameplate_taken` (`mailbox/service.gleam:1207`), and the schema's `UNIQUE` |
+| `LiveCap` | invariant | At most `Cap` slots are live. | `admit_rendezvous` (`mailbox/service.gleam:1113`) and `max_live_rendezvous` (`core/limits.gleam:209`) |
 | `NoUseAfterExpiry` | invariant | No claim, send, fetch or close is served on a slot past its expiry, whether or not the sweep has run. | `RendezvousById` and `RendezvousByNameplate`, which filter on `expires_at >= now`, behind `find_side` and `claim_rendezvous` |
-| `MessagesStayInSlot` | invariant | No fetch returns a message filed in another generation of the slot under that identifier. | `ON DELETE CASCADE` on `rendezvous_messages`, with `PRAGMA foreign_keys=ON` (`mailbox/store.gleam:405`) |
+| `MessagesStayInSlot` | invariant | No fetch returns a message filed in another generation of the slot under that identifier. | `ON DELETE CASCADE` on `rendezvous_messages`, with `PRAGMA foreign_keys=ON` (`mailbox/store.gleam:406`) |
 | `RunsEnd` | liveness | With the inviters, the joiner and the clock weakly fair, every run ends, paired or not. | every wait's `Gone` (`fetch_once`, `judge_send`) and the slot's expiry |
 | `TypeOK` | invariant | The state has the declared types. | |
 

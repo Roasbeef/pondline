@@ -1,7 +1,7 @@
 -module(support_ffi).
 -export([millisecond/0, http_exchange/3, file_mode/1, getenv/1,
          make_scratch_dir/0, remove_dir/1, capture_start/0,
-         capture_stop/0]).
+         capture_stop/0, crypto_calls/1, occurs/2]).
 
 %% The atom `millisecond`, which Gleam cannot build without making an atom.
 millisecond() -> millisecond.
@@ -76,6 +76,22 @@ make_scratch_dir() ->
 remove_dir(Dir) ->
     _ = file:del_dir_r(binary_to_list(Dir)),
     nil.
+
+%% Runs `Body` and counts its calls to the two primitives postage is made
+%% of, with the VM's own call counters. A module must be loaded before a
+%% counter can be set on it.
+crypto_calls(Body) ->
+    {module, primitives} = code:ensure_loaded(primitives),
+    Counted = [{primitives, sha256, 1}, {primitives, hmac_sha256, 2}],
+    [1 = erlang:trace_pattern(F, true, [call_count]) || F <- Counted],
+    Answer = Body(),
+    [Hashes, Macs] =
+        [element(2, erlang:trace_info(F, call_count)) || F <- Counted],
+    [erlang:trace_pattern(F, false, [call_count]) || F <- Counted],
+    {Answer, Hashes, Macs}.
+
+%% Whether `Part` occurs anywhere in `Whole`.
+occurs(Whole, Part) -> binary:match(Whole, Part) =/= nomatch.
 
 %% Collects everything written to standard error, so a test can read what
 %% the mailbox logged. `capture_stop` puts the original back. The same as

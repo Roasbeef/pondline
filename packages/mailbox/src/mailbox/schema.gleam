@@ -105,15 +105,23 @@ CREATE TABLE rendezvous_messages (
   PRIMARY KEY (rendezvous_id, side, message_index)
 ) STRICT, WITHOUT ROWID;
 ",
-  "-- Intro queues for named endpoints (ADR-017). An intro queue is a row of
--- queues whose intro_difficulty is set, and that column is what makes it
--- one. The check ties the two halves of that together: an ordinary queue
--- has an append hash and no difficulty, and an intro queue has a difficulty
--- and an empty append hash, which no capability hashes to. So a file cannot
--- hold an intro queue that a capability appends to.
+  "-- Intro queues for named endpoints (ADR-017). kind says what a queue is: 0
+-- for an ordinary queue, which every queue before this migration is, and 1
+-- for an intro queue. It depends on nothing else in the row. An ordinary
+-- queue must have an append hash, and an intro queue must have an empty
+-- one, which no capability hashes to. So no capability can append to an
+-- intro queue, and changing only the hash cannot change a queue's kind.
+
+ALTER TABLE queues ADD COLUMN kind INTEGER NOT NULL DEFAULT 0
+  CHECK (kind IN (0, 1))
+  CHECK ((kind = 1) = (length(append_hash) = 0));
+
+-- What an intro queue asks of a proof of work, or NULL if it does not offer
+-- one. Only an intro queue may have it. Each later postage method can add a
+-- column of its own with the same check, which does not rebuild the table.
 
 ALTER TABLE queues ADD COLUMN intro_difficulty INTEGER
-  CHECK ((intro_difficulty IS NULL) = (length(append_hash) > 0));
+  CHECK (intro_difficulty IS NULL OR kind = 1);
 
 -- An intro queue's key documents: the current one and, during a rotation,
 -- its predecessor. One row holds both, so one statement replaces the set

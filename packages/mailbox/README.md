@@ -58,7 +58,8 @@ The connection process does all waiting, so a parked long poll blocks only its o
 | `mailbox/http` | Framing: the `413`, `404`, `405` and `400` decisions, the per-request log line | Protocol semantics; durable state |
 | `mailbox/node` | The `rest_for_one` supervisor, `Names`, and the long-poll sequence run in the caller's process | The waiter table; the database |
 | `mailbox/coordinator` | The one `Store`, and the order commands run in | What a request means |
-| `mailbox/service` | Authorization, idempotency, quota, deadlines, tombstones, blobs, rendezvous slots and their caps, the nameplate draw, intro queues and the order of an `IntroAppend`'s checks | The connection and the SQL text; time (passed in as `now`) |
+| `mailbox/service` | Authorization, idempotency, quota, deadlines, tombstones, blobs, rendezvous slots and their caps, the nameplate draw, intro queues and the order of an `IntroAppend`'s checks | The connection and the SQL text; time (passed in as `now`); any postage method |
+| `mailbox/postage` | An intro queue's postage policy: the offers it makes and whether an admission is valid | The store, the limits and the order of the checks |
 | `mailbox/store` | Pragmas, migrations, `transaction`, every SQL statement | Protocol rules; which process calls it |
 | `mailbox/notifier` | The table from wake key (a queue identifier, or a rendezvous reader's capability hash) to waiting wake subjects | Envelopes; timers |
 | `mailbox/sweeper` | Its periodic tick | The sweep itself, which runs in the coordinator |
@@ -138,11 +139,13 @@ The guess cap ADR-016 rests on is not here. The mailbox cannot see a failed conf
 
 ## The intro queue
 
-A published name ([ADR-017](../../docs/adr/017-named-intro-endpoints.md)) points at an intro queue, where a stranger leaves a sealed request. The name is public, so the queue has no append capability. A proof of work admits each request instead, and an hourly rate limits how many are admitted. The owner reads the queue with the ordinary `Fetch` and `Ack`.
+A published name ([ADR-017](../../docs/adr/017-named-intro-endpoints.md)) points at an intro queue, where a stranger leaves a sealed request. The name is public, so the queue has no append capability. Postage admits each request instead, and an hourly rate limits how many are admitted. Proof of work is the only postage built. The owner reads the queue with the ordinary `Fetch` and `Ack`.
 
-**Tables.** Migration `sql/004_intro.sql` adds `queues.intro_difficulty`, set only on an intro queue, with a check that such a queue has no append hash. It also adds `intro_keys` (one row per queue, with the current key document and the previous one), `intro_admissions` (one row per admitted request) and `intro_state` (one row with the secret behind the proof-of-work challenges and a time floor).
+**Tables.** Migration `sql/004_intro.sql` adds `queues.kind` (0 for an ordinary queue, 1 for an intro queue) and `queues.intro_difficulty` (NULL where proof of work is not offered). Its checks require an ordinary queue to have an append hash and an intro queue to have none, and allow a difficulty only on an intro queue. A later postage method can add its own column without rebuilding `queues`. An intro queue with no difficulty, or one out of range, is corrupt, because no build stores that: every request that names it is `Unavailable`. It also adds `intro_keys` (one row per queue, with the current key document and the previous one), `intro_admissions` (one row per admitted request) and `intro_state` (one row with the secret behind the postage offers and a time floor).
 
-**Operations.** `CreateIntroQueue` needs a provisioning grant. The mailbox sets the difficulty (`limits.intro_pow_bits`, 22 bits), and the first intro queue also creates the secret. `PutIntroKey`, under the admin capability, replaces the queue's one or two key documents. Until the first one, the queue answers strangers as if it did not exist. `GetIntroKey` answers the documents, the current challenge and the difficulty to anyone. `IntroAppend` carries the request, a deadline and a proof. The mailbox stores the request under the first 16 bytes of its SHA-256 (`intro_pow.envelope_id`), so the same bytes are always the same envelope. `Append` and `PutBlob` on an intro queue are `Unauthorized`.
+**Operations.** `CreateIntroQueue` needs a provisioning grant. The mailbox sets the difficulty (`limits.intro_pow_bits`, 22 bits), and the first intro queue also creates the secret. `PutIntroKey`, under the admin capability, replaces the queue's one or two key documents. Until the first one, the queue answers strangers as if it did not exist. `GetIntroKey` answers the documents and the queue's postage offers to anyone. `IntroAppend` carries the request, a deadline and one admission. The mailbox stores the request under the first 16 bytes of its SHA-256 (`intro_pow.envelope_id`), so the same bytes are always the same envelope. `Append` and `PutBlob` on an intro queue are `Unauthorized`.
+
+**Postage.** `mailbox/postage` is the only module that names a method. It makes the offers from the queue's policy and judges admissions, and it makes no network call. Today's one offer is a proof of work, with the current challenge and the queue's difficulty. Its admission is a nonce that solves the current or the previous epoch's challenge. Every offer and admission has a kind. A requester skips an offer whose kind it does not know. The codec drops the body of an admission of an unknown kind, and the last check answers it with `BadAdmission`.
 
 **Order of checks.** An `IntroAppend` is checked in this order, and the first failure is the answer. The length check needs only the request's bytes. The others run in one write transaction with the insert.
 
@@ -153,7 +156,7 @@ A published name ([ADR-017](../../docs/adr/017-named-intro-endpoints.md)) points
 | The request is new: no envelope, tombstone or admission row holds it | The first receipt again, or `Conflict` if the full digest differs |
 | Under 60 admissions in the last hour, under 256 pending, and bytes to spare | `QuotaExceeded` |
 | The deadline is after now and at most 24 hours away | `BadDeadline` |
-| The proof is valid for the current or the previous epoch's challenge | `BadAdmission` |
+| The admission is of a kind the queue offers, and is valid | `BadAdmission` |
 
 **One proof, one append.** An admission row stays for an hour even if its envelope is acknowledged or expires first. A proof can be spent for at most 20 minutes, so it has always expired before its row is deleted. Deleting a row also moves the time floor to when that row left the window. Challenges and the hourly count never read an earlier time than the floor, so a clock that jumps ahead and is set back cannot make a spent proof valid again. A retry wakes no one, because otherwise anyone could end the owner's long polls for free.
 
@@ -163,7 +166,7 @@ A published name ([ADR-017](../../docs/adr/017-named-intro-endpoints.md)) points
 
 ## Storage
 
-One SQLite file, opened by `store.open_with` with WAL, `synchronous=FULL`, `fullfsync` and `foreign_keys` on, and a 5000 ms busy timeout (`store.gleam:227`). The schema is at version 4 (`schema.gleam:6`): `sql/001_initial.sql` creates `grants`, `queues`, `envelopes` and `tombstones`, `sql/002_blobs.sql` adds `blobs`, `sql/003_rendezvous.sql` adds `rendezvous` and `rendezvous_messages`, and `sql/004_intro.sql` adds the intro queue's column and tables. `store.migrate` applies the list through `PRAGMA user_version` and refuses a file written by a newer build (`store.gleam:298`). Table detail and the missing foreign keys are explained in [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md#storage).
+One SQLite file, opened by `store.open_with` with WAL, `synchronous=FULL`, `fullfsync` and `foreign_keys` on, and a 5000 ms busy timeout (`store.gleam:227`). The schema is at version 4 (`schema.gleam:6`): `sql/001_initial.sql` creates `grants`, `queues`, `envelopes` and `tombstones`, `sql/002_blobs.sql` adds `blobs`, `sql/003_rendezvous.sql` adds `rendezvous` and `rendezvous_messages`, and `sql/004_intro.sql` adds the intro queue's columns and tables. `store.migrate` applies the list through `PRAGMA user_version` and refuses a file written by a newer build (`store.gleam:298`). Table detail and the missing foreign keys are explained in [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md#storage).
 
 ## Where to go next
 
@@ -172,7 +175,7 @@ One SQLite file, opened by `store.open_with` with WAL, `synchronous=FULL`, `full
 | How an `Append` is authorized and de-duplicated | [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md), "Pipeline: an Append"; `docs/spec.md` §6.4 |
 | How the long poll avoids a missed append | [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md), "Pipeline: a long-poll Fetch" |
 | The rendezvous slot for spoken codes | [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md), "Pipeline: a rendezvous slot"; [ADR-016](../../docs/adr/016-spoken-pairing-codes.md); `service.serve` |
-| Intro queues, challenges and proofs | [ADR-017](../../docs/adr/017-named-intro-endpoints.md), "Addendum"; [crypto profile §13](../../docs/crypto-profile-v1.md); `service.intro_append` |
+| Intro queues and postage | [ADR-017](../../docs/adr/017-named-intro-endpoints.md), "Addendum"; [crypto profile §13](../../docs/crypto-profile-v1.md); `service.intro_append`; `mailbox/postage` |
 | Sealed ticket blobs | [ADR-009](../../docs/adr/009-invitation-tickets.md); `service.store_blob`, `service.fetch_blob` |
 | Why SQL is generated | [ADR-007](../../docs/adr/007-parrot-sql-codegen.md) |
 | Log fields and crash reports | [ADR-012](../../docs/adr/012-logging-and-crash-reports.md) |

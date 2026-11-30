@@ -406,7 +406,7 @@ rather than by a recovery routine.
 
 Both SQLite files use `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`
 and `checkpoint_fullfsync=ON` (`daemon/store.gleam:528`,
-`mailbox/store.gleam:401`), so a commit that returned is on disk. The table
+`mailbox/store.gleam:402`), so a commit that returned is on disk. The table
 lists where a crash can land and what finds the work afterwards.
 
 | Crash or loss point | Durable state at that moment | What resumes the work |

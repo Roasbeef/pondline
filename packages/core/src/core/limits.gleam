@@ -311,6 +311,32 @@ pub const max_intro_pow_bits = 28
 /// mailbox accepts the current epoch's challenge and the previous one's.
 pub const intro_challenge_seconds = 600
 
+/// How many postage offers one intro queue makes, at most one of each kind
+/// (ADR-017). Proof of work is the only kind there is. L402, MPP charges
+/// and MPP sessions may each need one, which would make four, and the other
+/// four places are spare. Requesters refuse a longer list, so raising this
+/// breaks those built before the change. With `max_intro_offer_bytes` and
+/// each offer's kind and length bytes, a full list is at most 1040 bytes.
+pub const max_intro_offers = 8
+
+/// The largest body of one postage offer. A proof of work's is 33 bytes, a
+/// challenge and a difficulty. The rest is room for a price and a short
+/// identifier, and not for an invoice: the shortest Lightning invoice is
+/// over 200 characters, and ADR-017 does not let `GetIntroKey` make one.
+/// No paid offer has been designed, so the admission ADR must check its
+/// real format against this. It must also fit the one byte that carries an
+/// offer's length. Requesters refuse a larger body.
+pub const max_intro_offer_bytes = 128
+
+/// The largest body of an intro admission. A proof of work's is 8 bytes.
+/// Any other kind is read and then refused (ADR-017). 4096 is the least
+/// credential size that the MPP core draft says servers must handle, since
+/// an MPP credential repeats its challenge, invoice included. No paid
+/// admission has been designed, so the admission ADR must check the real
+/// formats against this. A larger body is malformed. With the largest body,
+/// a whole `IntroAppend` is 6309 bytes.
+pub const max_intro_admission_bytes = 4096
+
 /// How long an admitted intro append counts towards its queue's hourly rate
 /// and its admission row is kept: one hour, the period
 /// `max_intro_appends_per_hour` names. A row is in the window while

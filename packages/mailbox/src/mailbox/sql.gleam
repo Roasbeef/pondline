@@ -552,6 +552,7 @@ pub type QueueById {
     created_at: Int,
     bytes_used: Int,
     capacity: Int,
+    kind: Int,
     intro_difficulty: Option(Int),
   )
 }
@@ -560,7 +561,7 @@ pub fn queue_by_id(queue_id queue_id: BitArray) {
   let sql =
     "
 SELECT read_hash, append_hash, admin_hash, created_at, bytes_used,
-       capacity, intro_difficulty
+       capacity, kind, intro_difficulty
 FROM queues WHERE queue_id = ?"
   #(sql, [dev.ParamBitArray(queue_id)], queue_by_id_decoder())
 }
@@ -572,7 +573,8 @@ pub fn queue_by_id_decoder() -> decode.Decoder(QueueById) {
   use created_at <- decode.field(3, decode.int)
   use bytes_used <- decode.field(4, decode.int)
   use capacity <- decode.field(5, decode.int)
-  use intro_difficulty <- decode.field(6, decode.optional(decode.int))
+  use kind <- decode.field(6, decode.int)
+  use intro_difficulty <- decode.field(7, decode.optional(decode.int))
   decode.success(QueueById(
     read_hash:,
     append_hash:,
@@ -580,6 +582,7 @@ pub fn queue_by_id_decoder() -> decode.Decoder(QueueById) {
     created_at:,
     bytes_used:,
     capacity:,
+    kind:,
     intro_difficulty:,
   ))
 }
@@ -592,12 +595,14 @@ pub fn insert_queue(
   created_at created_at: Int,
   bytes_used bytes_used: Int,
   capacity capacity: Int,
+  kind kind: Int,
   intro_difficulty intro_difficulty: Option(Int),
 ) {
   let sql =
     "INSERT INTO queues (queue_id, read_hash, append_hash, admin_hash,
-                    created_at, bytes_used, capacity, intro_difficulty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                    created_at, bytes_used, capacity, kind,
+                    intro_difficulty)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
   #(sql, [
     dev.ParamBitArray(queue_id),
     dev.ParamBitArray(read_hash),
@@ -606,6 +611,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     dev.ParamInt(created_at),
     dev.ParamInt(bytes_used),
     dev.ParamInt(capacity),
+    dev.ParamInt(kind),
     dev.ParamNullable(option.map(intro_difficulty, fn(v) { dev.ParamInt(v) })),
   ])
 }
