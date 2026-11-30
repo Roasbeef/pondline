@@ -47,3 +47,18 @@ pub fn the_ticket_bounds_hold_the_largest_ticket_and_blob_test() {
     >= limits.max_invitation_bytes + ticket.blob_overhead_bytes
   assert limits.max_ticket_bytes >= 130
 }
+
+/// What automatic approval may make in one window stays below what one
+/// name may hold for its operator, and its contacts get less than any
+/// operator's default, so neither can be raised past the reasoning beside
+/// it by accident (ADR-017).
+pub fn automatic_approval_is_the_tighter_bound_test() {
+  assert limits.max_auto_approvals < limits.max_pending_intro_requests
+  assert limits.auto_approval_budget >= 1
+  assert limits.auto_approval_budget < limits.max_held_messages
+
+  // A request can wait for at most the invitation window and the clock
+  // allowance, so a name's pending list is never older than its window.
+  assert limits.invitation_window_seconds <= limits.auto_approval_seconds
+  assert limits.max_published_names >= 1
+}
