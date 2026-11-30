@@ -781,9 +781,11 @@ Invariants, with their tests (`N` is `test/daemon/name_test.gleam`, `R` is
 - The keys are read after the batch arrives (R,
   `a_key_made_during_the_poll_opens_what_ends_it_test`).
 - A locator is one request for all of a daemon's names, and no copy
-  changes or revives it. `keep_until` is the latest acceptable deadline of
-  any copy seen, the row is kept until then, and `intro_floor` refuses
-  later copies of a deleted one even if the clock is set back (R,
+  changes a held one. `keep_until` is the latest deadline of the copies
+  that were timely when they came, and the row is kept until then. Once it
+  is deleted, `intro_floor` refuses each of those copies even if the clock
+  is set back. A copy that was not timely keeps nothing, because a stranger
+  chose its deadline, so it can be stored as new after the deletion (R,
   `a_repeat_never_changes_or_revives_a_request_test`, and the property test
   `receiving_and_deciding_follow_the_model_property_test`).
 - At most `limits.max_pending_intro_requests` are pending for each name. A
@@ -809,6 +811,11 @@ Invariants, with their tests (`N` is `test/daemon/name_test.gleam`, `R` is
   `a_relationship_made_before_a_crash_past_the_deadline_is_redeemed_test`,
   `an_existing_contact_is_found_before_a_failure_test`,
   `a_crash_during_redemption_makes_one_relationship_test`).
+- No contact is made after the sealed deadline, even if the invitation
+  expires later. `engine.join_in_time` checks it in the job that makes the
+  contact, after the lookup for an open one (X,
+  `no_contact_is_made_after_the_sealed_deadline_test`, and
+  `formal/tla/IntroRequest.tla`).
 - An approved request is never expired by the clock. Attempts end it:
   `Final` at once, `Doubtful` after its sealed deadline, and `Unreached` a
   further `invitation_window_seconds` later (X,

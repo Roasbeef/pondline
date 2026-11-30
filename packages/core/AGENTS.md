@@ -404,9 +404,10 @@ None. `core` sends no messages and owns no processes.
   and the clock never ends an `Approved` one: `Tick` expires only
   `Pending`, so a crash after the relationship committed and before `Redeem`
   was recorded still resumes to `Redeemed`. Only redemption's outcome ends
-  `Approved`, as `Redeemed` or, for a permanent failure, `Failed`. An
-  expired ticket is stopped by the ticket's own deadline check in the
-  accept path, not by this module. Final states stay final, a late
+  `Approved`, as `Redeemed` or, for a permanent failure, `Failed`. This
+  module does not stop a late contact. The daemon's engine checks the
+  sealed deadline when it makes one, and the accept path checks the
+  invitation's own, which a custom requester can make later. Final states stay final, a late
   `RedemptionFailed` never undoes `Redeemed`, and an accepted event
   repeated changes nothing (`test/core/intro_request_test.gleam`, with
   properties; mutation-checked).
