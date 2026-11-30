@@ -432,7 +432,7 @@ prints `157 passed, no failures`.
 
 The three misses are harness gaps, each for a different reason.
 
-- **Processed id and digest.** The arm (`engine.gleam:1236`) needs one envelope
+- **Processed id and digest.** The arm (`engine.gleam:1340`) needs one envelope
   id to arrive with different bytes after a `Processed` row exists. The only
   source is a `Corrupt` lie on a `Batch` followed by the intact copy being
   fetched again, so the mailbox must keep the envelope past a corrupted round.
@@ -442,7 +442,7 @@ The three misses are harness gaps, each for a different reason.
   anywhere defends it.
 - **Carrier.** The runner starts each daemon with `tor: None`, so the carrier is
   `Unused`, never subscribes to the sidecar and never reaches `followed`
-  (`carrier.gleam:394`). `workers_test` is what defends the fix.
+  (`carrier.gleam:429`). `workers_test` is what defends the fix.
 - **Expired payloads.** The arm (`relationship.gleam:930`) needs a message past
   its `expires_at`, and the bound in "Seeds and ops" leaves a run about 590,000
   virtual seconds short. `sim/forge` also seals with the full lifetime

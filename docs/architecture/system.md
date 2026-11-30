@@ -152,6 +152,7 @@ flowchart TB
     subgraph DT["daemon/node.launch: RestForOne"]
         direction TB
         lock["lock<br/>holds lock.db"]
+        lookups["lookups<br/>at most four name lookups at once"]
         status["status<br/>Tor and mailbox cell"]
         events["events<br/>subscriber list"]
         carrier["carrier<br/>state machine: Unused, Bootstrapping,<br/>Bootstrapped, Unavailable"]
@@ -160,9 +161,14 @@ flowchart TB
         prov["provisioner<br/>creates committed queues"]
         fm["fetch_manager<br/>one fetcher per live queue"]
         fetcher["fetcher (linked, one per queue)<br/>state machine: Acking, Polling, BackingOff"]
+        keeper["name_keeper<br/>intro queues and keys of published names"]
+        redeemer["redeemer<br/>redeems approved requests"]
+        solver["solver<br/>proof-of-work hashing"]
+        isender["intro_sender<br/>sends intro requests"]
         pairing["pairing<br/>registry of inviters' spoken-code runs"]
-        lock --> status --> events --> carrier --> engine
-        engine --> sched --> prov --> fm --> pairing
+        lock --> lookups --> status --> events --> carrier --> engine
+        engine --> sched --> prov --> fm --> keeper
+        keeper --> redeemer --> solver --> isender --> pairing
         fm -.-> fetcher
     end
 
@@ -177,21 +183,25 @@ flowchart TB
 
 Arrows in each subgraph show start order, which is also restart order
 under `RestForOne`: a crash restarts the crashed child and every child
-after it. An engine crash therefore restarts the scheduler, provisioner
-and fetch manager, which hold no state that outlives a restart; each reads
-committed rows back from the engine on its first scan
+after it. An engine crash therefore restarts the workers after it, which
+hold no state that outlives a restart; each worker with rows to act on
+reads them back from the engine on its first scan
 (`daemon/node.gleam`, module doc). `start_offline` builds the same tree
-without the scheduler, provisioner and fetch manager, so local commands
-commit and nothing touches the network. The pairing registry
+without the seven children from the scheduler to the intro sender, so
+local commands commit and no worker touches the network. The lookup gate
+([ADR-017](../adr/017-named-intro-endpoints.md)) comes before the workers,
+so a restart of one of them does not reset its count. The pairing registry
 ([ADR-016](../adr/016-spoken-pairing-codes.md)) is the last child and is in
 both trees. It holds nothing durable: a restart of it, or of any child
 before it, loses the inviter runs it held, and their rendezvous slots are
 left to the mailbox's expiry.
 
 The engine reaches the workers through exactly one function. It calls
-`notify` after each commit, and `route_notice` (`daemon/node.gleam:542`)
+`notify` after each commit, and `route_notice` (`daemon/node.gleam:632`)
 maps a notice to a nudge: `Transmit` to `scheduler.nudge`, `CreateQueue` to
-`provisioner.nudge`, `Topology` to `fetch_manager.nudge`, and
+`provisioner.nudge`, `Topology` to `fetch_manager.nudge`, `NamesChanged`
+to `name_keeper.nudge`, `IntroApproved` to `redeemer.nudge`,
+`IntroSending` to `intro_sender.nudge`, and
 `WakeAdapter` and `Changed` to the `events` list. Every nudge is advisory,
 because each worker also scans on a timer: the scheduler every
 `tick_ms` (1000), the provisioner every `tick_ms` (1000) and the fetch
@@ -235,16 +245,16 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    credential and the scope, in that order, before it decodes arguments. The
    send payload becomes a `Secret` at `local_api.parse_send` and stays one
    until the engine seals it.
-2. **Plan.** `engine.send` (`daemon/engine.gleam:969`) runs the job inside
+2. **Plan.** `engine.send` (`daemon/engine.gleam:1073`) runs the job inside
    the engine actor: it loads the relationship, calls the pure
    `relationship.send` with the real `Suite` and the injected clock, and
    receives a `Plan` of records. The ciphertext in the plan is final; no
    later step encrypts again.
-3. **Commit.** `store.commit` (`daemon/store.gleam:720`) writes the new
+3. **Commit.** `store.commit` (`daemon/store.gleam:820`) writes the new
    relationship state with a version check, the `Outbound` record as an
    `outbox` row with status `queued`, and the `sent_messages` row in one
    `BEGIN IMMEDIATE` transaction. `engine.commit_change`
-   (`daemon/engine.gleam:1800`) calls `notify` only after the commit
+   (`daemon/engine.gleam:1904`) calls `notify` only after the commit
    returned. An idempotency key (`KeyedSend`, ADR-011) commits its
    `send_keys` row in the same transaction, so a retry after a lost answer
    queues nothing new.
@@ -305,7 +315,7 @@ sequenceDiagram
    a 240_000 ms deadline (`ack_deadline_ms`, `poll_deadline_ms`). A failure
    enters `BackingOff` with `backoff_ms` between 500 and 30_000.
 9. **Process.** `process_batch` hands each envelope to `engine.process`
-   (`daemon/engine.gleam:1205`). `handle_envelope` treats an envelope as a
+   (`daemon/engine.gleam:1309`). `handle_envelope` treats an envelope as a
    repeat only when its identifier and digest both match its `Processed`
    row; a repeat marks the row unacknowledged and delivers nothing. Any
    other envelope is counted (`store.count_attempt`), quarantined if the
@@ -405,7 +415,7 @@ rather than by a recovery routine.
   (spec §8.4).
 
 Both SQLite files use `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`
-and `checkpoint_fullfsync=ON` (`daemon/store.gleam:588`,
+and `checkpoint_fullfsync=ON` (`daemon/store.gleam:688`,
 `mailbox/store.gleam:402`), so a commit that returned is on disk. The table
 lists where a crash can land and what finds the work afterwards.
 
@@ -454,6 +464,9 @@ cryptographer has reviewed the design or the code.
 | `fetch_manager` | the map of running fetchers | `Nudge`, `Tick` |
 | `provisioner` | the next-scan timeout | `Nudge`, `scan` timeout |
 | `carrier` | the Tor handle and bootstrap state | dial requests, sidecar events |
+| `lookups` | which processes hold a place to look a name up | `Enter`, `Leave`, monitors |
+| `solver` | nothing; it runs one piece of hashing at a time | `Run` |
+| `intro_sender` | the running attempts and each waiting request's backoff and proof | nudges, its tick, run outcomes |
 | `pairing` | the inviters' spoken-code runs and their recent outcomes, in memory | `Begin`, `Await`, run outcomes |
 | `lock`, `status`, `events` | the lock connection, the reachability cell, the subscriber list | their own messages |
 | `coordinator` (mailbox) | the mailbox `Store` | `mail.ask`, 30_000 ms timeout |

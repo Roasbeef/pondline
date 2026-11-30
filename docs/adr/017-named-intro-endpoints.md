@@ -496,7 +496,7 @@ rendezvous and payer privacy stay open.
 | Intro key documents held per queue | `max_intro_keys` | 2 | The current key and, during a rotation, its predecessor. |
 | Name record | `max_name_record_bytes` | 255 | One TXT character-string. |
 | Name record TTL the daemon prints | `name_record_ttl_seconds` | 3 600 | What `name create` writes into the record it prints. |
-| Largest TTL a rotation allows for | `max_name_record_ttl_seconds` | 86 400 | The overlap below assumes no resolver caches the old record longer. `name show` warns when the live record's TTL exceeds it. |
+| Largest TTL a rotation allows for | `max_name_record_ttl_seconds` | 86 400 | The overlap below assumes no resolver caches the old record longer. `name show` should warn when the live record's TTL exceeds it, which needs the verified TTL ("What building the sending side established"). |
 | Rotation overlap floor | `intro_key_overlap_seconds` | 176 400 | `max_name_record_ttl_seconds` plus `invitation_window_seconds` plus `retention_slack_seconds` (the clock difference a sealed deadline may use): a request sealed against a record cached just before the switch, with the longest deadline, can still be opened. |
 | DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | Three chains from a TXT record to the root, captured on 2026-11-29, are 2.5 to 4.0 KiB, the all-RSA one the largest; a fourth, the keys of an Ed25519 zone with no TXT record, is 2.2 KiB. Each crosses three zones. Eight times the largest leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
 | Chain depth | `max_dnssec_zones` | 8 | Zone cuts from the name to the root, root included. |
@@ -618,7 +618,8 @@ Fetching and acknowledging an intro queue are the ordinary `Fetch` and
 | `pondline name show [--name N]` | `name_show` | The names this daemon holds, each key's hash and age, and the live record as resolved, flagged when it differs. |
 | `pondline name rotate --name N` | `name_rotate` | A new key; prints the new record. The old key is kept `intro_key_overlap_seconds`. |
 | `pondline name remove --name N` | `name_remove` | Stop fetching; delete the keys after the overlap. |
-| `pondline intro request USER@DOMAIN --description T --budget N [--chain-file F] [--allow-web-origin] [--accept-change ID]` | `intro_request` | Resolve, pin, mint the ticket, seal, solve the proof and append. |
+| `pondline intro request USER@DOMAIN --description T --budget N [--operator-approves] [--chain-file F \| --allow-web-origin] [--accept-change ID] [--idempotency-key K]` | `intro_request` | Resolve, check the pin, and save the request with its ticket. The daemon then seals it, solves the proof and appends it in the background. |
+| `pondline intro sent` | `intro_sent` | The requests this daemon has sent or is sending, with each one's state, deadline and trouble. |
 | `pondline intro list` | `intro_list` | Pending requests: an identifier, the description, the deadline and the name it came to. |
 | `pondline intro approve --request ID [--description TEXT] [--budget N]` / `intro decline --request ID` | `intro_approve` / `intro_decline` | Redeem the ticket as joiner, or drop the request. |
 
@@ -964,3 +965,87 @@ slot still applies.
 - **Erased is not wiped.** The store is not encrypted. SQLite can keep
   erased bytes in its write-ahead log or its free pages. Erasing a ticket
   removes it from the rows, but not necessarily from the disk.
+
+**What building the sending side established.** The requester's side is
+`daemon/intro_send` and `daemon/intro_sender`, and `daemon/postage` is
+the only daemon module that names a payment method.
+
+- **One transaction saves a request.** It compares the whole pin, writes
+  any new pin, and stores the offer, the ticket and the request. The
+  command returns after it, and the rest happens in the background. The
+  bytes are sealed once, to the document whose hash is the pinned key,
+  and stored before they are sent. Every append sends those bytes. The
+  ticket and the description are erased when the request is sealed or
+  ends.
+- **The first append is saved as begun before its bytes can be had.** No
+  append starts at or after the deadline. Only a matching receipt, the
+  `Hello` or the deadline ends a request. A request that began no append
+  can end as `expired`. After one began, it ends as `unconfirmed` unless
+  a receipt or the `Hello` says otherwise, because the answer may have
+  been lost. A mailbox that always refused it gives the same end,
+  because its answers are not trusted. The last trouble says what
+  happened. There is no cancel command, because after the first append
+  nobody can say whether the request was sent.
+- **A request lasts 23 hours (`intro_request_seconds`), and only two
+  retention deadlines are safe.** They are its deadline D and D - 1 hour.
+  The mailbox accepts one of them when the requester's clock is up to two
+  hours fast, and the named daemon then accepts the sealed D. ADR-008's
+  halved deadlines are not used. The mailbox could store a request with
+  one and the named daemon could then drop it without any notice. If
+  both are refused, the request waits, because D gets closer. This
+  assumes that the mailbox's clock and the named daemon's agree. If they
+  differ, a request shown as `delivered` can still be dropped.
+- **The first append may have an invalid admission on purpose.** A
+  mailbox that already has the request answers with its receipt, and one
+  that is full refuses it, so neither costs a proof. Only
+  `BadAdmission` leads to one. The mailbox usually takes its write lock
+  twice, and can see how long the proof took.
+- **At most 8 proofs per request (`max_intro_proofs`).** Each one is
+  counted in the store before it starts, so restarts do not reset the
+  count. One process does all the hashing in small pieces. It checks
+  before each piece whether the request may still be sent. At most four
+  requests are sent at once, so four slow mailboxes can hold up the
+  others for up to 40 minutes.
+- **At most four lookups run at once.** A lookup ends when the client
+  that asked for it leaves. A request may have been saved by then, so a
+  repeat must be safe.
+- **A repeat never sends twice by accident.** With `--idempotency-key`,
+  the key covers the whole daemon. The same arguments give the saved
+  request, and different ones are refused. Lookup options do not count,
+  because a saved request is not looked up again. Without a key, another
+  request to the same name is refused until the first one's deadline.
+  Such a repeat of an approved request is refused before any lookup, so
+  it does not get the error for an identifier that is not needed. Both
+  errors say to look at `intro sent`.
+- **A change that needs approval is not a success.** The answer is
+  `ok: false` with the category `approval_needed`, and the command exits
+  with status 7. An older client fails on the category.
+- **`--chain-file` and `--allow-web-origin` cannot be used together.** A
+  supplied chain is all of the evidence, and it makes no lookup.
+- **A missing certificate file stops only the web path.** The daemon
+  checks the file when a command names it. It does not check a saved one
+  when it starts. Messages do not need the file, and a lookup that does
+  need it fails closed. Any other bad lookup setting stops the daemon.
+- **The requester needs an onion mailbox.** The sealed ticket names it.
+- **`name show` cannot warn about the TTL yet.** The verifier returns
+  only the TXT strings. It must also return the signature's original
+  TTL. The TTL in a resolver's answer is not signed and must not be
+  used.
+
+These risks are accepted for now:
+
+- **A key's digest can confirm a guess.** A keyed request keeps a SHA-256
+  of its arguments, with the private description in them, for at least a
+  week. Anyone who has the database can check a guess of a short
+  description against it.
+- **Erased is still not wiped.** In a test with SQLite's write-ahead log,
+  the log kept copies of the ticket, the description and the sealed
+  bytes after the rows were erased. A truncating checkpoint removed them
+  from the log. SQLite does not promise that erased bytes leave the disk.
+- **A mailbox that refuses a new queue is not reported.** If the
+  requester's own mailbox refuses the queue, the request stays
+  `preparing` with no trouble until it expires. The log has the refusal.
+- **A clock set forward ends requests early.** A request made while the
+  clock is ahead lasts longer once the clock is corrected.
+- **No request has been sent over live Tor.** The tests use real daemons
+  and a real mailbox, but not a real Tor network.
