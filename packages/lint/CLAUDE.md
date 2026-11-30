@@ -13,15 +13,15 @@ quadratic JSON parser whose every unit test passed (`08cdbce`).
 A pure analysis over `glance`'s AST, plus four `glexer` token scans for
 the questions where a parser miss would be a policy hole rather than a
 missed suggestion, plus one line scan of a `gleam.toml` and one line
-classification of every source. Sixteen of the twenty-three rules gate globally —
-R0, R1, R2, R4, R6, R7, R10, R11, R13, R14, R15, R16, R19, R20, R21
-and R22 — and each enforces its stated invariant. R21 and R22 are now global
+classification of every source. Seventeen of the twenty-four rules gate globally —
+R0, R1, R2, R4, R6, R7, R10, R11, R13, R14, R15, R16, R19, R20, R21, R22
+and R23 — and each enforces its stated invariant. R21 and R22 are now global
 errors; `policy.literate_packages()` remains the public census/sweep ratchet,
 with all 8 packages included. The whole-tree census is zero for R11, R21
 and R22. See **Staging** below before wiring anything else to the
 exit code.
 
-Four of the twenty-three are not questions about the AST at all. R10, R11 and
+Four of the twenty-four are not questions about the AST at all. R10, R11 and
 R21 ask how the source was *laid out* — where the blank lines and comments
 are — which `glance` throws away entirely, so `lint/layout` reads the tree
 for where each sibling begins and ends and the file's own line table for what
@@ -82,12 +82,13 @@ wrote ourselves. Nothing here is a security control.
   LoneCallerArity | NakedBool | CommentStanza | DenseStanza |
   BroadClosureCapture | FlowSpine | TransitionTable | StateFirst |
   QualifiedDomainCall | FlowOrder | UnnamedHelper | StdoutSkip |
-  TestImportWall | CaseStanza | FunctionDoc`, printed as `R0`..`R22`.
+  TestImportWall | CaseStanza | FunctionDoc | GuardedImport`, printed as
+  `R0`..`R23`.
   `error_by_default` is the staging decision as data — `[Unparseable,
   EagerFallback, NestingDepth, PanicInSource, PortablePurity,
   AssertWithoutMessage, CommentStanza, DenseStanza, FlowSpine, TransitionTable,
   StateFirst, QualifiedDomainCall, StdoutSkip, TestImportWall, CaseStanza,
-  FunctionDoc]` — and its doc comment
+  FunctionDoc, GuardedImport]` — and its doc comment
   carries one census and one argument per rule, which is what a reader
   who has just been failed by one of them needs. `gate(findings, errors)`
   is the `#(errors, warnings)` split `lint/cli` prints as its last line
@@ -184,6 +185,9 @@ wrote ourselves. Nothing here is a security control.
   dictionary of the package's modules that `lint/cli` reads from `src/`.
   `policy.import_walls` (`Wall(package, forbidden)`) is its table as data,
   currently empty (`[]`).
+- `lint/guarded_import.findings(module, path, package, own)` — R23, over the
+  imports of one source. `policy.import_guards`
+  (`ImportGuard(module, importers, protects)`) is its table as data.
 - `lint/cli.main` — argument parsing, file discovery, the generated-source
   skip, the report and the census. The only module in this package that does I/O.
 
@@ -549,13 +553,26 @@ The last line of a run is `# <errors> <warnings>`, which is the contract
   `policy.function_doc_lines` lines (default 6, complementing R18), with no
   attached `///` doc comment above its definition or leading `@` attributes.
   Entry points (`main`, and `*_test` under test policy) are exempt.
+- **R23 `guarded-import`** (`lint/guarded_import`) — an import of a module in
+  `policy.import_guards`, or of one beneath it, from a module the guard does
+  not admit. Today's three guards keep exit streams, the one path out of Tor,
+  within name resolution (ADR-001, exit-stream addendum). `tor/exit` and
+  everything under it, TLS included, is for `tor` and `daemon/resolver`.
+  `tor/internal`, whose handshake could speak the exit verb directly, is for
+  `tor`. `daemon/resolver/dial`, whose functions open such streams, is for
+  `daemon/resolver`. An importer is judged by its module path and by its
+  package together, because any package can define a module under any path.
+  Type-only, aliased and discarded imports all count. Tests are exempt by
+  their path, so `--tests` does not change that, and so are the harness
+  packages. A new dialer built on an ordinary socket is not an import and is
+  left to review. Census zero.
 - **R0 `unparseable`** — not a house rule. A file `glance` could not
   parse is reported, so a parse failure is never silence.
 
 ## Staging
 
-**R0, R1, R2, R4, R6, R7, R10, R11, R13, R14, R15, R16, R19, R20, R21
-and R22 gate globally; R3, R5, R8, R9, R12, R17 and R18 warn.** `make lint`
+**R0, R1, R2, R4, R6, R7, R10, R11, R13, R14, R15, R16, R19, R20, R21,
+R22 and R23 gate globally; R3, R5, R8, R9, R12, R17 and R18 warn.** `make lint`
 and `make check` fail on any gated finding. `policy.literate_packages()`
 remains the public record of the literacy sweep across all 8 Pondline packages; it is
 not an exemption from the global gate. Both rules have a measured zero
@@ -638,6 +655,7 @@ for the censuses this superseded):
 | R20 test-import-wall | 0 | **error level**; same, decidable from the import graph |
 | R21 case-stanza | 0 (7347 before the sweep) | **error level globally**; decidable on the AST and line table |
 | R22 function-doc | 0 (9196 before the sweep) | **error level globally**; decidable on the AST and `CommentDoc` tokens |
+| R23 guarded-import | 0 | **error level** from the start, as R6 was; decidable from the import, and zero is the invariant |
 
 R13 to R18 arrived together for issue loom#593, and the argument for each tier
 is in `finding.error_by_default`. The four that gate were driven to zero in
@@ -766,7 +784,7 @@ that a rule *fires* is not a test that it gates.
   of each. Its R9 census is 13 and is part of the tree-wide sweep the rule
   schedules, which is a different change from the one that counts them.
 - **Every gating rule's census is zero and stays zero.** R0, R1, R2, R4,
-  R6, R7, R10, R11, R13 to R16, R19, R20, R21 and R22 are wired to the exit
+  R6, R7, R10, R11, R13 to R16, R19, R20, R21, R22 and R23 are wired to the exit
   code by default. If a finding appears the
   answer is to fix the source, not to demote the rule: an exception needs
   the argument in `finding.error_by_default` — and, for R6, in

@@ -320,3 +320,51 @@ pub type Wall {
 pub fn import_walls() -> List(Wall) {
   []
 }
+
+/// A module that only some modules may import (R23), and why.
+pub type ImportGuard {
+  ImportGuard(
+    /// The guarded module path. It covers itself and everything beneath it.
+    module: String,
+    /// Module paths that may import it, each covering itself and everything
+    /// beneath it. The first segment of each is also the package the
+    /// importer must be in, so no other package can gain access by naming a
+    /// module the same way.
+    importers: List(String),
+    /// What the guard protects, as a clause for the finding.
+    protects: String,
+  )
+}
+
+/// The guarded modules. Together they keep exit streams, the one path out
+/// of Tor, within name resolution (ADR-001, exit-stream addendum).
+///
+/// There are three because each alone would leave a way around it.
+/// `tor/exit` and its TLS module open the streams. `tor/internal` holds the
+/// handshake and the sockets those are made of, with which any module could
+/// speak the exit verb itself. `daemon/resolver/dial` wraps them in
+/// functions, which a module could call without importing either.
+///
+/// Data rather than a `case` for the reason `portable_packages` is: the
+/// tests can enumerate it, and adding an importer is a decision that reads
+/// as one line.
+pub fn import_guards() -> List(ImportGuard) {
+  let reason =
+    "exit streams carry name resolution and nothing else, and everything "
+    <> "else Pondline sends stays on onion services (ADR-001, exit-stream "
+    <> "addendum)"
+
+  [
+    ImportGuard(
+      module: "tor/exit",
+      importers: ["tor", "daemon/resolver"],
+      protects: reason,
+    ),
+    ImportGuard(module: "tor/internal", importers: ["tor"], protects: reason),
+    ImportGuard(
+      module: "daemon/resolver/dial",
+      importers: ["daemon/resolver"],
+      protects: reason,
+    ),
+  ]
+}

@@ -48,8 +48,8 @@ last line is read as zero errors (`scripts/lint.sh`, the `case $tail` block).
 ## The rules
 
 `lint/finding.Rule` has one constructor per rule, and `finding.id` prints
-them as `R0` to `R22`. The tier column is membership in
-`finding.error_by_default` (`finding.gleam:360`), which
+them as `R0` to `R23`. The tier column is membership in
+`finding.error_by_default` (`finding.gleam:374`), which
 `the_gating_rules_are_pinned_test` fixes. The thresholds quoted below are
 the values in `policy.default` (`policy.gleam:169`).
 
@@ -78,8 +78,9 @@ the values in `policy.default` (`policy.gleam:169`).
 | R20 | `test-import-wall` | a test whose import graph reaches a module its package forbids | error |
 | R21 | `case-stanza` | a `case` statement in a multi-statement body with no comment above it, or welded to a neighbour | error |
 | R22 | `function-doc` | a public function (in a documented module) or a long referenced private helper with no `///` doc | error |
+| R23 | `guarded-import` | an import of a guarded module, such as `tor/exit`, from a module its guard does not admit | error |
 
-Sixteen rules are errors and seven are warnings. R3, R8, R17 and R18
+Seventeen rules are errors and seven are warnings. R3, R8, R17 and R18
 over-report by construction, because deciding them needs types or a
 reader's judgement, and they stay warnings. R5, R9 and R12 are warnings
 for reasons given under [Staging and the gate](#staging-and-the-gate).
@@ -114,6 +115,7 @@ flowchart TB
         orient["lint/spine, transitions,<br/>state_first, qualified,<br/>flow_order, unnamed_helper,<br/>function_doc"]
         skip["lint/skip_stdout<br/>R19"]
         walls["lint/test_imports<br/>R20"]
+        guard["lint/guarded_import<br/>R23"]
     end
 
     subgraph TEXT["Text and token readers"]
@@ -139,6 +141,8 @@ flowchart TB
     cw -- "blocks, Lines" --> layout
     cw -- "module, doc, Lines" --> orient
     cw -- "package, module" --> port
+    cw -- "path, package, module" --> guard
+    guard --> pol
     cw --> src
     cw --> loc
     ct --> skip
@@ -170,6 +174,7 @@ function name and a detail string, and never a line.
 | `lint/calls` | What "caller" means for R8, R17 and R18. | The thresholds. |
 | `lint/spine`, `lint/transitions`, `lint/state_first`, `lint/qualified`, `lint/flow_order`, `lint/unnamed_helper`, `lint/function_doc` | One orientation rule each (R13 to R18, R22). | Aggregation: `lint.check_with` joins them. |
 | `lint/skip_stdout`, `lint/test_imports` | R19 and R20, the two rules about `test/`. | Reading `src/` for the R20 walk (`lint/cli` supplies it). |
+| `lint/guarded_import` | R23: which imports of guarded modules are refused. | Which modules are guarded and who may import them (`policy.import_guards`). |
 | `lint/policy` | `Policy`, the thresholds, and the data tables. | Any code that reads them. |
 | `lint/finding` | `Rule`, `Finding`, report rendering, `error_by_default`, `gate`. | Anything that decides a finding. |
 
@@ -217,8 +222,8 @@ flowchart TD
    (`cli.gleam:154`).
 2. **Read and drop generated files.** `contents` reads each file; a file that
    cannot be read is skipped without a finding. `lint.is_generated`
-   (`lint.gleam:324`) drops a source whose first 400 bytes (`header_prefix`,
-   `lint.gleam:298`) include a `//` line containing `DO NOT EDIT`. These
+   (`lint.gleam:326`) drops a source whose first 400 bytes (`header_prefix`,
+   `lint.gleam:300`) include a `//` line containing `DO NOT EDIT`. These
    files are produced by `scripts/gen-sql.sh` (ADR-007), so a finding in one
    asks for an edit the next generation discards.
 3. **Partition.** `is_test` is `string.contains(path, "/test/")`. Test
@@ -226,7 +231,7 @@ flowchart TD
    through the full rule set only under `--tests` (`cli.gleam:178`).
 4. **Pass one.** `lint.exported_combinators` parses each ruled source and
    returns the rows for its public `use`-compatible functions, keyed by the
-   defining module's path (`lint.gleam:228`). A source that does not parse
+   defining module's path (`lint.gleam:230`). A source that does not parse
    exports nothing.
 5. **Pass two.** `lint_source` calls `lint.check_with` per source with the
    whole table. A test source under `--tests` gets `policy.for_tests_like`,
@@ -246,7 +251,7 @@ naming them.
 
 ## One file
 
-`lint.check_with` (`lint.gleam:122`) is the whole per-file pipeline. It is
+`lint.check_with` (`lint.gleam:123`) is the whole per-file pipeline. It is
 total given that `glance` returns: a file that does not parse is one R0
 finding, and rules the parser cannot serve still run where they read tokens.
 
@@ -283,11 +288,11 @@ flowchart TD
 ```
 
 1. **Scope the policy.** `policy.for_package` turns off R4 for a package in
-   `policy.harness_packages` (`lint.gleam:135`). The answer is applied
+   `policy.harness_packages` (`lint.gleam:136`). The answer is applied
    here and not in `lint/cli`, so `lint.check` gives the same verdict for a
    path as `make lint` does.
 2. **Lex first.** `source.external_offsets` runs before the parse
-   (`lint.gleam:141`). R6 is a policy rule, so a parse failure must not
+   (`lint.gleam:142`). R6 is a policy rule, so a parse failure must not
    silence its `@external` half.
 3. **Parse.** On `Error`, `parse_finding` builds an R0 at the error offset
    and the R6 externals are located and returned. No other rule runs.
@@ -296,7 +301,7 @@ flowchart TD
    ones and drops imported rows keyed under the file's own path, so a
    combinator called where it is defined yields one finding and not two
    (`scan.gleam:91`).
-5. **Backstop R4.** `backstop` (`lint.gleam:349`) counts `panic` and
+5. **Backstop R4.** `backstop` (`lint.gleam:351`) counts `panic` and
    `let assert` tokens and compares the count with the R4 findings the walk
    produced. When the counts differ, the lexed offsets the walk did not
    report become R4 findings. Equal counts report nothing. It is skipped
@@ -304,20 +309,20 @@ flowchart TD
 6. **Layout.** `source.classify` lexes the file once into a line table.
    `layout.blocks` collects sibling offsets from the tree, and
    `source.line_map` resolves all of them to lines in one merged pass
-   (`lint.gleam:158`). `layout.findings` then judges in line numbers.
+   (`lint.gleam:159`). `layout.findings` then judges in line numbers.
 7. **Orientation.** `module_doc.lines` lexes the `////` block once, and the
-   seven orientation rules share it (`lint.gleam:166`). Each takes the
+   seven orientation rules share it (`lint.gleam:167`). Each takes the
    module, the doc or code, the line table, the policy and the module's own
    path.
-8. **Locate.** `locate` (`lint.gleam:262`) sorts all `Raw` values by offset
+8. **Locate.** `locate` (`lint.gleam:264`) sorts all `Raw` values by offset
    and converts them to lines with `source.lines_of`, which walks the line
    index once. The walks never see a line number, so the conversion cost is
    the file size and not the finding count times the file size.
 
-`check_tests` (`lint.gleam:208`) is the separate entry for test sources. It
+`check_tests` (`lint.gleam:210`) is the separate entry for test sources. It
 returns an empty list unless the text contains `SKIP`, and parses only in
 that case; a test file with `SKIP` that does not parse is one R0.
-`check_manifest` (`lint.gleam:247`) passes the file to `portable.manifest`
+`check_manifest` (`lint.gleam:249`) passes the file to `portable.manifest`
 and locates the result.
 
 ## R1: what makes an argument cheap
@@ -391,8 +396,8 @@ that argues for its tier is in `finding.error_by_default`.
 ## Staging and the gate
 
 A rule is an error only if it appears in `finding.error_by_default`
-(`finding.gleam:360`). Everything else is reported and counted without
-failing the run. `finding.gate` (`finding.gleam:399`) splits a run's
+(`finding.gleam:374`). Everything else is reported and counted without
+failing the run. `finding.gate` (`finding.gleam:414`) splits a run's
 findings into `#(errors, warnings)`, and that pair is the `#` line.
 
 ```mermaid
@@ -413,7 +418,7 @@ flowchart TD
     line --> sh
 ```
 
-`is_gated` (`finding.gleam:407`) has two conditions. The first is
+`is_gated` (`finding.gleam:422`) has two conditions. The first is
 membership in the `errors` list, which starts as
 `finding.error_by_default()` (`cli.gleam:88`) and grows with `--error`. The
 second is `is_ratcheted_literate`, which gates an R21 or R22 finding in any
@@ -428,7 +433,7 @@ The rule for promotion, written in `finding.gleam` and
 `docs/gleam-style.md`, is that a census is zero, the rule is decidable
 without types, and promotion protects something. A test that a rule fires
 is not a test that it gates, so the gating tests assert the `gate` pair
-(`lint_test.gleam:36`, `lint_test.gleam:2454`).
+(`lint_test.gleam:36`, `lint_test.gleam:2455`).
 
 ## Layout rules
 
@@ -475,7 +480,7 @@ The grouping below is by what each table decides.
 `tor`), the packages whose R21 and R22 censuses were swept; it is read only
 by `is_ratcheted_literate`. Tests:
 `the_gating_rules_are_pinned_test` (`lint_test.gleam:2193`) and the
-`policy.literate_packages` assertion at `lint_test.gleam:2267`.
+`policy.literate_packages` assertion at `lint_test.gleam:2268`.
 
 **Package scope.**
 
@@ -485,8 +490,9 @@ by `is_ratcheted_literate`. Tests:
 | `policy.portable_packages` (`policy.gleam:262`) | `["core"]` | `lint/portable` | No `@external`, BEAM-only import or BEAM-only dependency. |
 | `policy.beam_only_dependencies` (`policy.gleam:295`) | `gleam_erlang`, `gleam_otp` | `lint/portable` | What counts as BEAM-only, by dependency name and import prefix. |
 | `policy.import_walls` (`policy.gleam:320`) | `[]` | `lint/cli`, `lint/test_imports` | Packages whose tests may not reach given modules (R20). Empty, so R20 reports nothing today. |
+| `policy.import_guards` (`policy.gleam:351`) | `tor/exit`, `tor/internal`, `daemon/resolver/dial` | `lint/guarded_import` | Modules only some modules may import, who those are, and why (R23). |
 
-Tests: `lint_test.gleam:2457`, `2513` and `2516`. `import_walls` has no
+Tests: `lint_test.gleam:2458`, `2513` and `2516`. `import_walls` has no
 direct pin, and `test_scope_test.gleam` exercises the R20 walk with a
 fixture wall.
 
@@ -584,6 +590,7 @@ Tests are in `test/`:
 | `orientation_ast_test.gleam` | R15 and R16, and the `project_roots` tree comparison. |
 | `orientation_census_test.gleam` | R17 and R18, and `lint/calls` edges. |
 | `test_scope_test.gleam` | R19 and R20, including the `#(errors, warnings)` pair. |
+| `guarded_import_test.gleam` | R23: who is refused, who is admitted, what is exempt, and the pinned table. |
 
 Every rule has a positive and a negative case, and every gating rule has a
 test through `finding.gate`.
