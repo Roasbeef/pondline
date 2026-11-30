@@ -54,6 +54,9 @@ cryptographer has reviewed this code.
   `max_rendezvous_failures` (3) and `rendezvous_failure_window_seconds`
   (86 400). The last two are the daemon's: `daemon/api` refuses a code at
   an endpoint once that many confirmations failed there inside the window.
+  ADR-017's named daemon adds `max_published_names` (8),
+  `max_auto_approvals` (16 for each name in `auto_approval_seconds`,
+  86 400) and `auto_approval_budget` (10 messages).
 - `core/tlv`: a BOLT #1 TLV codec (BigSize, `parse`/`Stream`, a `use`-style
   `Decoder` with `required`/`optional`/`run`, field codecs, `Builder`).
   Canonical by construction.

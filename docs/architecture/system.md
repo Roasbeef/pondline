@@ -189,7 +189,7 @@ before it, loses the inviter runs it held, and their rendezvous slots are
 left to the mailbox's expiry.
 
 The engine reaches the workers through exactly one function. It calls
-`notify` after each commit, and `route_notice` (`daemon/node.gleam:503`)
+`notify` after each commit, and `route_notice` (`daemon/node.gleam:542`)
 maps a notice to a nudge: `Transmit` to `scheduler.nudge`, `CreateQueue` to
 `provisioner.nudge`, `Topology` to `fetch_manager.nudge`, and
 `WakeAdapter` and `Changed` to the `events` list. Every nudge is advisory,
@@ -235,16 +235,16 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    credential and the scope, in that order, before it decodes arguments. The
    send payload becomes a `Secret` at `local_api.parse_send` and stays one
    until the engine seals it.
-2. **Plan.** `engine.send` (`daemon/engine.gleam:853`) runs the job inside
+2. **Plan.** `engine.send` (`daemon/engine.gleam:969`) runs the job inside
    the engine actor: it loads the relationship, calls the pure
    `relationship.send` with the real `Suite` and the injected clock, and
    receives a `Plan` of records. The ciphertext in the plan is final; no
    later step encrypts again.
-3. **Commit.** `store.commit` (`daemon/store.gleam:660`) writes the new
+3. **Commit.** `store.commit` (`daemon/store.gleam:720`) writes the new
    relationship state with a version check, the `Outbound` record as an
    `outbox` row with status `queued`, and the `sent_messages` row in one
    `BEGIN IMMEDIATE` transaction. `engine.commit_change`
-   (`daemon/engine.gleam:1684`) calls `notify` only after the commit
+   (`daemon/engine.gleam:1800`) calls `notify` only after the commit
    returned. An idempotency key (`KeyedSend`, ADR-011) commits its
    `send_keys` row in the same transaction, so a retry after a lost answer
    queues nothing new.
@@ -305,7 +305,7 @@ sequenceDiagram
    a 240_000 ms deadline (`ack_deadline_ms`, `poll_deadline_ms`). A failure
    enters `BackingOff` with `backoff_ms` between 500 and 30_000.
 9. **Process.** `process_batch` hands each envelope to `engine.process`
-   (`daemon/engine.gleam:1089`). `handle_envelope` treats an envelope as a
+   (`daemon/engine.gleam:1205`). `handle_envelope` treats an envelope as a
    repeat only when its identifier and digest both match its `Processed`
    row; a repeat marks the row unacknowledged and delivers nothing. Any
    other envelope is counted (`store.count_attempt`), quarantined if the
@@ -405,7 +405,7 @@ rather than by a recovery routine.
   (spec §8.4).
 
 Both SQLite files use `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`
-and `checkpoint_fullfsync=ON` (`daemon/store.gleam:528`,
+and `checkpoint_fullfsync=ON` (`daemon/store.gleam:588`,
 `mailbox/store.gleam:402`), so a commit that returned is on disk. The table
 lists where a crash can land and what finds the work afterwards.
 

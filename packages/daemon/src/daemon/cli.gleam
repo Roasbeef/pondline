@@ -31,6 +31,11 @@
 //// - `contacts list`, `contact approve|decline|close --contact CONTACT`,
 ////   `contact budget --contact CONTACT --add N` and
 ////   `contact alias --contact CONTACT --name NAME`.
+//// - `name create --name USER@DOMAIN [--auto-approve]`, `name show`
+////   `[--name N]`, `name rotate --name N` and `name remove --name N` manage
+////   published names; `intro list [--limit N] [--skip N]`, `intro approve`
+////   `--request ID [--description TEXT] [--budget N]` and `intro decline`
+////   `--request ID` decide the requests sent to them (ADR-017).
 //// - `send --contact CONTACT [--content-type T] (--file F | --stdin)`
 ////   `[--reply-to HEX] [--idempotency-key KEY]`.
 //// - `receive [--contact CONTACT] [--max N] [--wait SECONDS] [--raw]`.
@@ -63,7 +68,9 @@
 
 import core/id.{type Contact, type Id, type Message}
 import core/limits
+import core/name_record
 import core/offer.{type Approval, AutoApprove, OperatorApproves}
+import daemon/intro
 import daemon/local_api_protocol as protocol
 import gleam/bit_array
 import gleam/dict.{type Dict}
@@ -114,6 +121,13 @@ commands:
   contact approve|decline|close --contact CONTACT
   contact budget --contact CONTACT --add N
   contact alias --contact CONTACT --name NAME
+  name create --name USER@DOMAIN [--auto-approve]
+       (--auto-approve pairs with anyone who pays the postage, unasked)
+  name show [--name USER@DOMAIN]
+  name rotate|remove --name USER@DOMAIN
+  intro list [--limit N] [--skip N]
+  intro approve --request ID [--description TEXT] [--budget N]
+  intro decline --request ID
   send --contact CONTACT [--content-type T] (--file F | --stdin) [--reply-to HEX]
        [--idempotency-key KEY]
   receive [--contact CONTACT] [--max N] [--wait SECONDS] [--raw]
@@ -312,6 +326,17 @@ pub type Action {
   ShowAudit(contact: Option(ContactRef), limit: Int)
   ShowMessages(contact: Option(ContactRef), limit: Int, decoding: Decoding)
   ShowIncidents(limit: Int)
+  CreateName(name: name_record.Name, approval: Approval)
+  ShowNames(name: Option(name_record.Name))
+  RotateName(name: name_record.Name)
+  RemoveName(name: name_record.Name)
+  ListIntros(limit: Int, skip: Int)
+  ApproveIntro(
+    request: Id(intro.Request),
+    description: Option(String),
+    budget: Option(Int),
+  )
+  DeclineIntro(request: Id(intro.Request))
   ShowHealth
 }
 
@@ -543,6 +568,77 @@ pub fn parse_with_env(
         use limit <- result.try(optional_number(options, "--limit", 50, 1, 256))
 
         Ok(ShowIncidents(limit:))
+      })
+
+    ["name", "create", ..rest] ->
+      client(rest, env, ["--name"], ["--auto-approve"], fn(options) {
+        use name <- result.map(published_name(options))
+
+        CreateName(name:, approval: approval_of(options))
+      })
+
+    ["name", "show", ..rest] ->
+      client(rest, env, ["--name"], [], fn(options) {
+        // Without a name it lists them all.
+        case dict.has_key(options.values, "--name") {
+          True ->
+            result.map(published_name(options), fn(name) {
+              ShowNames(Some(name))
+            })
+          False -> Ok(ShowNames(None))
+        }
+      })
+
+    ["name", "rotate", ..rest] ->
+      client(rest, env, ["--name"], [], fn(options) {
+        result.map(published_name(options), RotateName)
+      })
+
+    ["name", "remove", ..rest] ->
+      client(rest, env, ["--name"], [], fn(options) {
+        result.map(published_name(options), RemoveName)
+      })
+
+    ["intro", "list", ..rest] ->
+      client(rest, env, ["--limit", "--skip"], [], fn(options) {
+        use limit <- result.try(optional_number(options, "--limit", 50, 1, 100))
+        use skip <- result.map(optional_number(
+          options,
+          "--skip",
+          0,
+          0,
+          1_000_000,
+        ))
+
+        ListIntros(limit:, skip:)
+      })
+
+    // `--description` is what the operator calls the contact. It is never
+    // filled in from what the requester said about itself.
+    ["intro", "approve", ..rest] ->
+      client(
+        rest,
+        env,
+        ["--request", "--description", "--budget"],
+        [],
+        fn(options) {
+          use request <- result.try(intro_request(options))
+          use budget <- result.map(optional_present_number(
+            options,
+            "--budget",
+            1,
+            limits.max_budget_messages,
+          ))
+          let description =
+            dict.get(options.values, "--description") |> option.from_result
+
+          ApproveIntro(request:, description:, budget:)
+        },
+      )
+
+    ["intro", "decline", ..rest] ->
+      client(rest, env, ["--request"], [], fn(options) {
+        result.map(intro_request(options), DeclineIntro)
       })
 
     ["health", ..rest] -> client(rest, env, [], [], fn(_) { Ok(ShowHealth) })
@@ -1373,6 +1469,23 @@ fn message(options: Options) -> Result(Id(Message), String) {
   hex(text, "--message")
 }
 
+/// The required `--name`, a published name in its one spelling. A refusal
+/// does not repeat it.
+fn published_name(options: Options) -> Result(name_record.Name, String) {
+  use text <- result.try(required(options, "--name"))
+
+  name_record.parse_name(text)
+  |> result.map_error(fn(error) {
+    "--name " <> intro.describe_name_error(error)
+  })
+}
+
+/// The required `--request`, the whole identifier that `intro list` prints.
+fn intro_request(options: Options) -> Result(Id(intro.Request), String) {
+  use text <- result.try(required(options, "--request"))
+  hex(text, "--request")
+}
+
 /// An optional message identifier under `name`.
 fn optional_message(
   options: Options,
@@ -1417,12 +1530,19 @@ pub fn input_of(action: Action) -> Input {
     | ShowAudit(..)
     | ShowMessages(..)
     | ShowIncidents(..)
+    | CreateName(..)
+    | ShowNames(..)
+    | RotateName(..)
+    | RemoveName(..)
+    | ListIntros(..)
+    | ApproveIntro(..)
+    | DeclineIntro(..)
     | ShowHealth -> NoInput
   }
 }
 
-/// How long the CLI waits for an invitation to be created or a ticket to be
-/// redeemed (670 s). An onion call on a freshly started daemon may first wait
+/// How long the CLI waits for an invitation to be created, a ticket to be
+/// redeemed or a name's record to be ready (670 s). An onion call on a freshly started daemon may first wait
 /// up to `api.bootstrap_wait_ms` for Tor to finish bootstrapping, then up to
 /// `api.invite_wait_ms` for its queue, and a ticket's mailbox call is retried
 /// for `api.ticket_wait_ms` with one call of up to `api.ticket_call_ms` still
@@ -1453,8 +1573,10 @@ pub fn timeout_ms(action: Action) -> Int {
   case action {
     ReceiveMessages(wait_seconds:, ..) -> wait_seconds * 1000 + 10_000
     AcceptInvite(form: FromCode(..), ..) -> code_accept_timeout_ms
-    CreateInvite(..) | AcceptInvite(form: FromTicket, ..) ->
-      invitation_timeout_ms
+    CreateInvite(..)
+    | AcceptInvite(form: FromTicket, ..)
+    | CreateName(..)
+    | RotateName(..) -> invitation_timeout_ms
     _ -> 10_000
   }
 }
@@ -1568,6 +1690,41 @@ pub fn request(action: Action, input: BitArray) -> #(String, Json) {
       json.object([#("limit", json.int(limit))]),
     )
 
+    CreateName(name:, approval:) -> #(
+      "name_create",
+      json.object([
+        #("name", name_json(name)),
+        #("approval", json.string(approval_name(approval))),
+      ]),
+    )
+
+    ShowNames(name:) -> #(
+      "name_show",
+      json.object([#("name", json.nullable(name, name_json))]),
+    )
+
+    RotateName(name:) -> #("name_rotate", name_args(name))
+    RemoveName(name:) -> #("name_remove", name_args(name))
+
+    ListIntros(limit:, skip:) -> #(
+      "intro_list",
+      json.object([#("limit", json.int(limit)), #("skip", json.int(skip))]),
+    )
+
+    ApproveIntro(request:, description:, budget:) -> #(
+      "intro_approve",
+      json.object([
+        #("request", hex_json(request)),
+        #("description", json.nullable(description, json.string)),
+        ..budget_args(budget)
+      ]),
+    )
+
+    DeclineIntro(request:) -> #(
+      "intro_decline",
+      json.object([#("request", hex_json(request))]),
+    )
+
     ShowHealth -> #("health", json.object([]))
   }
 }
@@ -1667,6 +1824,16 @@ fn contact_ref_json(ref: ContactRef) -> Json {
 /// The arguments of an operation on one contact.
 fn contact_args(contact: ContactRef) -> Json {
   json.object([#("contact", contact_ref_json(contact))])
+}
+
+/// A published name as JSON text.
+fn name_json(name: name_record.Name) -> Json {
+  json.string(name_record.name_to_string(name))
+}
+
+/// The arguments of an operation on one published name.
+fn name_args(name: name_record.Name) -> Json {
+  json.object([#("name", name_json(name))])
 }
 
 /// The arguments of an operation on one message.

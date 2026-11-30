@@ -9,13 +9,29 @@
 //// need not be UTF-8. Anything that is not a payload goes on standard out
 //// as text, one record per line, with fields separated by spaces so a shell
 //// script can split it.
+////
+//// ## Flow
+////
+//// 1. `render` picks the renderer for the action that was run. `invitation`,
+////    `ticket`, `code_invite` and `code_outcome` read the results that
+////    the runner handles itself.
+//// 2. `contacts`, `deliveries`, `audit` and `incidents` print one line for
+////    each record, and `health` one for each field.
+//// 3. `messages` groups the audit log into an inbox with `conversations`,
+////    and `messages_json` gives the same inbox to a program.
+//// 4. `name` and `names_held` print published names, with the record to
+////    publish, and `intros` and `intro_approval` the requests sent to them.
+//// 5. Text from outside is escaped on the way: `printable` and `inline` for
+////    a peer's, and `untrusted` for a stranger's, which may be any bytes.
 
 import core/id
 import daemon/cli.{
   type Action, type ContactEntry, type Decoding, AcceptInvite, Acknowledge,
-  ApproveContact, CloseContact, CreateInvite, DeclineContact, DecodeText,
-  KeepEncoded, ListContacts, MessageStatus, RaiseBudget, Raw, ReceiveMessages,
-  RenameContact, SendMessage, ShowAudit, ShowHealth, ShowIncidents, ShowMessages,
+  ApproveContact, ApproveIntro, CloseContact, CreateInvite, CreateName,
+  DeclineContact, DeclineIntro, DecodeText, KeepEncoded, ListContacts,
+  ListIntros, MessageStatus, RaiseBudget, Raw, ReceiveMessages, RemoveName,
+  RenameContact, RotateName, SendMessage, ShowAudit, ShowHealth, ShowIncidents,
+  ShowMessages, ShowNames,
 }
 import daemon/local_api_protocol as protocol
 import gleam/bit_array
@@ -157,7 +173,14 @@ pub fn render(
     | CloseContact(..)
     | RaiseBudget(..)
     | RenameContact(..)
+    | RemoveName(..)
+    | DeclineIntro(..)
     | Acknowledge(..) -> Ok(text("ok"))
+
+    CreateName(..) | RotateName(..) -> name(result)
+    ShowNames(..) -> names_held(result)
+    ListIntros(..) -> intros(result)
+    ApproveIntro(..) -> intro_approval(result)
 
     SendMessage(..) -> message_line(result)
     ReceiveMessages(view:, ..) -> deliveries(result, view)
@@ -727,6 +750,290 @@ fn incidents(result: Dynamic) -> Result(Rendered, String) {
   use lines <- result.try(field(result, "incidents", decode.list(row)))
   Ok(lines_of(lines))
 }
+
+/// One published name, as `name create` and `name rotate` print it.
+fn name(result: Dynamic) -> Result(Rendered, String) {
+  decode.run(result, name_decoder())
+  |> result.map(text)
+  |> result.replace_error("the daemon sent a malformed result")
+}
+
+/// Every published name asked for, with a blank line between two.
+fn names_held(result: Dynamic) -> Result(Rendered, String) {
+  use found <- result.map(field(result, "names", decode.list(name_decoder())))
+
+  lines_of(list.intersperse(found, ""))
+}
+
+/// A published name as `field value` lines. The record's lines come last,
+/// and only when there is a record, so a script reads `txt-value` exactly
+/// when there is something to publish. Each value is the daemon's own.
+fn name_decoder() -> decode.Decoder(String) {
+  let key = {
+    use hash <- decode.field("hash", decode.string)
+    use age <- decode.field("age_seconds", decode.int)
+
+    decode.success(hash <> " age=" <> int.to_string(age) <> "s")
+  }
+
+  let record = {
+    use owner <- decode.field("owner", decode.string)
+    use ttl <- decode.field("ttl", decode.int)
+    use value <- decode.field("text", decode.string)
+    use url <- decode.field("well_known_url", decode.string)
+    use body <- decode.field("well_known_body", decode.string)
+
+    decode.success([
+      "txt-owner " <> owner,
+      "txt-ttl " <> int.to_string(ttl),
+      "txt-value " <> value,
+      "well-known-url " <> url,
+      "well-known-body " <> string.trim_end(body),
+    ])
+  }
+
+  use name <- decode.field("name", decode.string)
+  use status <- decode.field("status", decode.string)
+  use approval <- decode.field("approval", decode.string)
+  use current <- decode.field("key", key)
+  use previous <- decode.field("previous_key", decode.optional(key))
+  use left <- decode.field("overlap_seconds_left", decode.optional(decode.int))
+  use record <- decode.field("record", decode.optional(record))
+
+  // A line whose value is absent is left out.
+  let shown = [
+    Some("name " <> name),
+    Some("status " <> status),
+    Some("approval " <> approval),
+    Some("key " <> current),
+    option.map(previous, fn(key) { "previous-key " <> key }),
+    option.map(left, fn(seconds) {
+      "overlap-left " <> int.to_string(seconds) <> "s"
+    }),
+  ]
+
+  option.values(shown)
+  |> list.append(option.unwrap(record, []))
+  |> string.join("\n")
+  |> decode.success
+}
+
+/// What the CLI shows of an intro request.
+type Intro {
+  Intro(
+    request: String,
+    name: String,
+    state: String,
+    deadline: Int,
+    description: Option(BitArray),
+    contact_description: Option(String),
+    budget: Option(Int),
+    contact: Option(String),
+  )
+}
+
+/// Decodes an intro request. The stranger's description crosses the wire as
+/// base64, so a bad one is a malformed result.
+fn intro_decoder() -> decode.Decoder(Intro) {
+  let bytes = {
+    use encoded <- decode.then(decode.string)
+
+    // Anything that is not base64 fails the whole result.
+    case bit_array.base64_decode(encoded) {
+      Ok(decoded) -> decode.success(decoded)
+      Error(Nil) -> decode.failure(<<>>, "base64 bytes")
+    }
+  }
+
+  use request <- decode.field("request", decode.string)
+  use name <- decode.field("name", decode.string)
+  use state <- decode.field("state", decode.string)
+  use deadline <- decode.field("deadline", decode.int)
+  use description <- decode.field(
+    "unverified_description_base64",
+    decode.optional(bytes),
+  )
+  use contact_description <- decode.field(
+    "contact_description",
+    decode.optional(decode.string),
+  )
+  use budget <- decode.field("budget", decode.optional(decode.int))
+  use contact <- decode.field("contact", decode.optional(decode.string))
+
+  decode.success(Intro(
+    request:,
+    name:,
+    state:,
+    deadline:,
+    description:,
+    contact_description:,
+    budget:,
+    contact:,
+  ))
+}
+
+/// The intro requests as one line each:
+/// `<request> <state> <name> deadline=<UTC time> contact=<hex|-> budget=<n|->
+/// called=<quoted|-> unverified=<quoted|->`. The stranger's text is last,
+/// so nothing in it can read as another field, and both texts are quoted by
+/// `untrusted`.
+fn intros(result: Dynamic) -> Result(Rendered, String) {
+  use found <- result.map(field(
+    result,
+    "requests",
+    decode.list(intro_decoder()),
+  ))
+
+  lines_of(
+    list.map(found, fn(one) {
+      let called =
+        option.map(one.contact_description, fn(called) {
+          untrusted(<<called:utf8>>)
+        })
+
+      string.join(
+        [
+          one.request,
+          one.state,
+          one.name,
+          "deadline=" <> string.replace(utc_time(one.deadline), " ", "T"),
+          "contact=" <> option.unwrap(one.contact, "-"),
+          "budget=" <> or_dash(option.map(one.budget, int.to_string)),
+          "called=" <> or_dash(called),
+          "unverified=" <> or_dash(option.map(one.description, untrusted)),
+        ],
+        " ",
+      )
+    }),
+  )
+}
+
+/// A value, or `-` for none.
+fn or_dash(value: Option(String)) -> String {
+  option.unwrap(value, "-")
+}
+
+/// What an approval did, and the choices that stand. A repeat says so,
+/// because the options just given may not be the ones that stand.
+fn intro_approval(result: Dynamic) -> Result(Rendered, String) {
+  use outcome <- result.try(field(result, "outcome", decode.string))
+  use approved <- result.try(field(result, "request", intro_decoder()))
+
+  let called =
+    option.map(approved.contact_description, fn(called) {
+      untrusted(<<called:utf8>>)
+    })
+  let choices =
+    "called="
+    <> or_dash(called)
+    <> " budget="
+    <> or_dash(option.map(approved.budget, int.to_string))
+
+  // An outcome this build does not know is a malformed result, not a guess.
+  case outcome {
+    "approved" -> Ok(text("approved " <> choices))
+
+    "already_approved" ->
+      Ok(text(
+        "already approved, and the first choices stand: "
+        <> choices
+        <> " state="
+        <> approved.state,
+      ))
+
+    _ -> Error("the daemon sent a malformed result")
+  }
+}
+
+/// A stranger's bytes in double quotes, on one line, so that whoever reads
+/// them cannot be misled about where they end or what they hold.
+///
+/// - A backslash and a double quote are written `\\` and `\"`. Any other
+///   backslash is therefore an escape, and only the quote that ends the
+///   text is bare.
+/// - A byte that is not part of valid UTF-8 is written `\xNN`.
+/// - A codepoint that a terminal acts on, or that a reader cannot see, is
+///   written `\u{NNNN}` (`is_hidden`).
+/// - Everything else is written as it is.
+///
+/// `inline` and `printable` escape control characters alone. They leave
+/// direction marks and invisible characters as they are, take only UTF-8,
+/// and do not escape their own backslash.
+///
+/// ## Examples
+///
+/// ```gleam
+/// assert cli_render.untrusted(<<"hi":utf8, 27, 0xff>>)
+///   == "\"hi\\u{001b}\\xff\""
+/// ```
+pub fn untrusted(bytes: BitArray) -> String {
+  "\"" <> string.concat(list.reverse(untrusted_loop(bytes, []))) <> "\""
+}
+
+/// Escapes one codepoint, or one byte that is not part of one, at a time,
+/// with the pieces so far in reverse.
+fn untrusted_loop(bytes: BitArray, done: List(String)) -> List(String) {
+  case bytes {
+    <<point:utf8_codepoint, rest:bytes>> ->
+      untrusted_loop(rest, [untrusted_codepoint(point), ..done])
+
+    <<byte, rest:bytes>> ->
+      untrusted_loop(rest, ["\\x" <> hex_digits(byte, 2), ..done])
+
+    _ -> done
+  }
+}
+
+/// One codepoint of a stranger's text.
+fn untrusted_codepoint(point: UtfCodepoint) -> String {
+  let code = string.utf_codepoint_to_int(point)
+
+  // The two characters this quoting itself uses come first.
+  case code, is_control(code) || is_hidden(code) {
+    0x5c, _ -> "\\\\"
+    0x22, _ -> "\\\""
+    _, True -> "\\u{" <> hex_digits(code, 4) <> "}"
+    _, False -> string.from_utf_codepoints([point])
+  }
+}
+
+/// Whether a codepoint changes how the text around it is drawn, or draws
+/// nothing a reader can see: direction marks, overrides and isolates,
+/// joiners and other zero-width characters, variation selectors and tags,
+/// fillers, line and paragraph separators, spaces other than the ordinary
+/// one, and private-use and unassigned-by-design codepoints. Combining
+/// marks are not here, because ordinary text in many scripts needs them.
+fn is_hidden(code: Int) -> Bool {
+  list.any(hidden_ranges, fn(range) { code >= range.0 && code <= range.1 })
+}
+
+/// The codepoints `is_hidden` is about, as inclusive ranges in order.
+const hidden_ranges = [
+  #(0xa0, 0xa0),
+  #(0xad, 0xad),
+  #(0x34f, 0x34f),
+  #(0x61c, 0x61c),
+  #(0x115f, 0x1160),
+  #(0x1680, 0x1680),
+  #(0x17b4, 0x17b5),
+  #(0x180b, 0x180f),
+  #(0x2000, 0x200f),
+  #(0x2028, 0x202f),
+  #(0x205f, 0x206f),
+  #(0x2800, 0x2800),
+  #(0x3000, 0x3000),
+  #(0x3164, 0x3164),
+  #(0xe000, 0xf8ff),
+  #(0xfdd0, 0xfdef),
+  #(0xfe00, 0xfe0f),
+  #(0xfeff, 0xfeff),
+  #(0xffa0, 0xffa0),
+  #(0xfff0, 0xfffb),
+  #(0xfffe, 0xffff),
+  #(0x1bca0, 0x1bca3),
+  #(0x1d173, 0x1d17a),
+  #(0xe0000, 0x10ffff),
+]
 
 /// A base64 payload as quoted text when it is UTF-8, else as base64.
 fn show_payload(encoded: String) -> String {

@@ -63,18 +63,31 @@
 //// optional `"rendezvous"` in place of a file or a ticket. Both answer an
 //// `"outcome"` (`paired`, `never_claimed`, `stalled`,
 //// `confirmation_failed`) and a `"contact"`, null unless a joiner paired.
+////
+//// The `name_` and `intro_` operations (ADR-017) are the operator's alone.
+//// An intro request holds a stranger's description, which is bytes of no
+//// known encoding. It is sent as base64 in `unverified_description_base64`
+//// and in no other form, so nothing is lost, two descriptions never look
+//// the same, and a program that decodes it has been told that nobody
+//// vouches for it. Its text is data, never an instruction.
 
+import core/endpoint
 import core/id.{type Contact, type Id, type Message, type Rendezvous}
+import core/intro_key
+import core/intro_request
 import core/limits
+import core/name_record
 import core/offer.{type Approval, AutoApprove, OperatorApproves}
 import core/secret.{type Secret}
 import daemon/credential.{type Credentials, type Scope, Agent, Operator}
 import daemon/internal/ffi_local_socket.{type Socket}
 import daemon/internal/ffi_local_system
+import daemon/intro
 import daemon/local_api_protocol as protocol
 import daemon/local_api_types.{
   type ApiError, type AuditEntry, type Backend, type ContactView, type Delivery,
-  type Event, type Health, type Incident, type MessageState, type PairingOutcome,
+  type Event, type Health, type Incident, type IntroView, type KeyView,
+  type MessageState, type NameView, type PairingOutcome,
 }
 import gleam/bit_array
 import gleam/dynamic.{type Dynamic}
@@ -96,6 +109,14 @@ const max_audit = 256
 
 /// The most incidents one call returns.
 const max_incidents = 256
+
+/// The most intro requests one call returns. Each is under 1.5 KiB of JSON
+/// at its longest, so a full page stays inside `max_line_bytes`.
+const max_intros = 100
+
+/// The furthest `intro_list` skips, well past every request a daemon can
+/// hold.
+const max_intro_skip = 1_000_000
 
 /// The most payload bytes one `receive` or `audit` response carries, so the
 /// response line stays under `max_line_bytes` once base64 and the envelope
@@ -135,6 +156,13 @@ type Operation {
   StatusOp
   AuditOp
   IncidentsOp
+  NameCreateOp
+  NameShowOp
+  NameRotateOp
+  NameRemoveOp
+  IntroListOp
+  IntroApproveOp
+  IntroDeclineOp
   HealthOp
 }
 
@@ -181,6 +209,17 @@ type Call {
   Status(message: Id(Message))
   Audit(contact: Option(Id(Contact)), limit: Int)
   Incidents(limit: Int)
+  NameCreate(name: name_record.Name, approval: Approval)
+  NameShow(name: Option(name_record.Name))
+  NameRotate(name: name_record.Name)
+  NameRemove(name: name_record.Name)
+  IntroList(skip: Int, limit: Int)
+  IntroApprove(
+    request: Id(intro.Request),
+    description: Option(String),
+    budget: Option(Int),
+  )
+  IntroDecline(request: Id(intro.Request))
   Health
 }
 
@@ -460,6 +499,13 @@ fn parse_operation(name: String) -> Result(Operation, Nil) {
     "status" -> Ok(StatusOp)
     "audit" -> Ok(AuditOp)
     "incidents" -> Ok(IncidentsOp)
+    "name_create" -> Ok(NameCreateOp)
+    "name_show" -> Ok(NameShowOp)
+    "name_rotate" -> Ok(NameRotateOp)
+    "name_remove" -> Ok(NameRemoveOp)
+    "intro_list" -> Ok(IntroListOp)
+    "intro_approve" -> Ok(IntroApproveOp)
+    "intro_decline" -> Ok(IntroDeclineOp)
     "health" -> Ok(HealthOp)
     _ -> Error(Nil)
   }
@@ -482,7 +528,14 @@ fn required_scope(operation: Operation) -> Scope {
     | RaiseBudgetOp
     | RenameOp
     | AuditOp
-    | IncidentsOp -> Operator
+    | IncidentsOp
+    | NameCreateOp
+    | NameShowOp
+    | NameRotateOp
+    | NameRemoveOp
+    | IntroListOp
+    | IntroApproveOp
+    | IntroDeclineOp -> Operator
   }
 }
 
@@ -578,8 +631,75 @@ fn parse_call(operation: Operation, args: Dynamic) -> Result(Call, Failure) {
       Ok(Incidents(limit: int.clamp(limit, 1, max_incidents)))
     }
 
+    NameCreateOp -> {
+      use name <- result.try(published_name(args))
+      use approval <- result.map(approval(args))
+
+      NameCreate(name:, approval:)
+    }
+
+    // No name at all asks for every one.
+    NameShowOp -> {
+      use text <- result.try(optional(args, "name", decode.string, ""))
+
+      // The empty default stands for absent, and no name is empty.
+      case text {
+        "" -> Ok(NameShow(None))
+        _ -> result.map(parse_name(text), fn(name) { NameShow(Some(name)) })
+      }
+    }
+
+    NameRotateOp -> result.map(published_name(args), NameRotate)
+    NameRemoveOp -> result.map(published_name(args), NameRemove)
+
+    IntroListOp -> {
+      use skip <- result.try(optional(args, "skip", decode.int, 0))
+      use limit <- result.try(optional(args, "limit", decode.int, 50))
+
+      Ok(IntroList(
+        skip: int.clamp(skip, 0, max_intro_skip),
+        limit: int.clamp(limit, 1, max_intros),
+      ))
+    }
+
+    IntroApproveOp -> {
+      use request <- result.try(request_id(args))
+      use description <- result.try(optional(
+        args,
+        "description",
+        decode.map(decode.string, Some),
+        None,
+      ))
+      use budget <- result.map(optional_accept_budget(args))
+
+      IntroApprove(request:, description:, budget:)
+    }
+
+    IntroDeclineOp -> result.map(request_id(args), IntroDecline)
+
     HealthOp -> Ok(Health)
   }
+}
+
+/// The required `name` argument, a published name.
+fn published_name(args: Dynamic) -> Result(name_record.Name, Failure) {
+  use text <- result.try(required(args, "name", decode.string))
+  parse_name(text)
+}
+
+/// Reads a published name strictly. A failure does not repeat the text.
+fn parse_name(text: String) -> Result(name_record.Name, Failure) {
+  name_record.parse_name(text)
+  |> result.map_error(fn(error) {
+    invalid("name " <> intro.describe_name_error(error))
+  })
+}
+
+/// The required `request` argument. It is the whole identifier: a prefix
+/// could come to mean another request once one arrives, so none is taken.
+fn request_id(args: Dynamic) -> Result(Id(intro.Request), Failure) {
+  use text <- result.try(required(args, "request", decode.string))
+  hex_id(text, "request")
 }
 
 /// Reads `accept`'s arguments: exactly one of an invitation file (base64),
@@ -924,6 +1044,51 @@ fn execute(context: Context, call: Call) -> Result(Json, Failure) {
         json.object([#("incidents", json.array(found, incident_json))])
       })
 
+    NameCreate(name:, approval:) ->
+      backend.name_create(name, approval) |> lift |> result.map(name_json)
+
+    NameShow(name:) ->
+      backend.name_show(name)
+      |> lift
+      |> result.map(fn(found) {
+        json.object([#("names", json.array(found, name_json))])
+      })
+
+    NameRotate(name:) ->
+      backend.name_rotate(name) |> lift |> result.map(name_json)
+
+    NameRemove(name:) -> unit(backend.name_remove(name))
+
+    IntroList(skip:, limit:) ->
+      backend.intro_list(skip, limit)
+      |> lift
+      |> result.map(fn(found) {
+        json.object([#("requests", json.array(found, intro_json))])
+      })
+
+    IntroApprove(request:, description:, budget:) ->
+      backend.intro_approve(request, description, budget)
+      |> lift
+      |> result.map(fn(approval) {
+        // The choices in the answer are the ones that stand, whichever
+        // approval made them.
+        let #(outcome, view) = case approval {
+          local_api_types.IntroApproved(request:) -> #("approved", request)
+
+          local_api_types.IntroAlreadyApproved(request:) -> #(
+            "already_approved",
+            request,
+          )
+        }
+
+        json.object([
+          #("outcome", json.string(outcome)),
+          #("request", intro_json(view)),
+        ])
+      })
+
+    IntroDecline(request:) -> unit(backend.intro_decline(request))
+
     Health -> Ok(health_json(backend.health()))
   }
 }
@@ -933,7 +1098,7 @@ fn lift(outcome: Result(a, ApiError)) -> Result(a, Failure) {
   result.map_error(outcome, fn(error) {
     case error {
       local_api_types.NotFound ->
-        Failure(protocol.NotFound, "no such contact or message")
+        Failure(protocol.NotFound, "no such contact, message, name or request")
 
       local_api_types.InvalidInvitation(reason:) ->
         Failure(protocol.Invalid, "invalid invitation: " <> reason)
@@ -1189,6 +1354,100 @@ fn incident_json(found: Incident) -> Json {
     #("attempts", json.nullable(found.attempts, json.int)),
     #("at", json.int(found.at.unix_seconds)),
   ])
+}
+
+/// The JSON of a published name. `record` is null unless the mailbox serves
+/// the key it names. It then holds both forms an operator can publish: the
+/// TXT record's owner name, TTL and string, and the well-known document's
+/// URL and body.
+fn name_json(view: NameView) -> Json {
+  json.object([
+    #("name", json.string(name_record.name_to_string(view.name))),
+    #("status", json.string(name_status(view.status))),
+    #(
+      "approval",
+      json.string(case view.approval {
+        OperatorApproves -> "operator"
+        AutoApprove -> "auto"
+      }),
+    ),
+    #("mailbox", json.string(endpoint.to_string(view.mailbox))),
+    #("queue", json.string(id.to_hex(view.queue))),
+    #("key", key_json(view.current)),
+    #("previous_key", json.nullable(view.previous, key_json)),
+    #("overlap_seconds_left", json.nullable(view.overlap_left, json.int)),
+    #("record", json.nullable(view.record, record_json(view.name, _))),
+  ])
+}
+
+/// The wire name of where a name stands.
+fn name_status(status: local_api_types.NameStatus) -> String {
+  case status {
+    local_api_types.Publishing -> "publishing"
+    local_api_types.Published -> "published"
+    local_api_types.Rotating -> "rotating"
+    local_api_types.Removing -> "removing"
+  }
+}
+
+/// The JSON of a key: its hash and age, and nothing of the key itself.
+fn key_json(view: KeyView) -> Json {
+  json.object([
+    #("hash", json.string(intro_key.hash_to_hex(view.hash))),
+    #("created_at", json.int(view.created_at.unix_seconds)),
+    #("age_seconds", json.int(view.age_seconds)),
+  ])
+}
+
+/// The JSON of what the operator publishes for a name.
+fn record_json(name: name_record.Name, record: name_record.Record) -> Json {
+  json.object([
+    #("owner", json.string(name_record.owner_name(name))),
+    #("ttl", json.int(limits.name_record_ttl_seconds)),
+    #("text", json.string(name_record.encode(record))),
+    #("well_known_url", json.string(name_record.well_known_url(name))),
+    #("well_known_body", json.string(name_record.encode_well_known(record))),
+  ])
+}
+
+/// The JSON of an intro request. The stranger's description leaves the
+/// daemon here, in the answer to the operator who asked for it, and nowhere
+/// else.
+fn intro_json(view: IntroView) -> Json {
+  let description = fn(bytes) { json.string(encode64(secret.expose(bytes))) }
+
+  json.object([
+    #("request", json.string(id.to_hex(view.request))),
+    #("name", json.string(name_record.name_to_string(view.name))),
+    #("state", json.string(intro_state(view.state))),
+    #("deadline", json.int(view.deadline.unix_seconds)),
+    #("received_at", json.int(view.received_at.unix_seconds)),
+    #(
+      "unverified_description_base64",
+      json.nullable(view.unverified_description, description),
+    ),
+    #(
+      "contact_description",
+      json.nullable(view.contact_description, json.string),
+    ),
+    #("budget", json.nullable(view.budget, json.int)),
+    #(
+      "contact",
+      json.nullable(view.contact, fn(found) { json.string(id.to_hex(found)) }),
+    ),
+  ])
+}
+
+/// The wire name of a request's state.
+fn intro_state(state: intro_request.State) -> String {
+  case state {
+    intro_request.Pending -> "pending"
+    intro_request.Approved -> "approved"
+    intro_request.Redeemed -> "redeemed"
+    intro_request.Declined -> "declined"
+    intro_request.Failed -> "failed"
+    intro_request.Expired -> "expired"
+  }
 }
 
 /// The JSON of the health summary: its fields as strings.

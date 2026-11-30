@@ -259,10 +259,39 @@ pub const name_record_ttl_seconds = 3600
 /// show` warns when the live record's TTL is longer.
 pub const max_name_record_ttl_seconds = 86_400
 
-/// How long a named daemon keeps a rotated-out intro key (48 hours): the
-/// longest TTL plus the invitation window, so a request sealed against a
-/// record cached just before the switch can still be opened.
-pub const intro_key_overlap_seconds = 172_800
+/// How long a named daemon keeps a rotated-out intro key (49 hours): the
+/// longest record TTL, the invitation window, and the hour of clock
+/// difference by which a sealed deadline may exceed that window. A request
+/// sealed against a record cached just before the operator changed DNS can
+/// then still be opened, if the change was made as soon as the record was
+/// given out. The daemon cannot see when DNS changes.
+pub const intro_key_overlap_seconds = 176_400
+
+/// How many names one daemon holds, counting those it is still removing
+/// (8, ADR-017). Each live name keeps an intro queue, a long poll and up to
+/// `max_pending_intro_requests` stored requests of under a kilobyte each,
+/// so this bounds what strangers can make a daemon store before its
+/// operator decides at about 2 MB. A removed name counts until its
+/// overlap ends, which stops a daemon that creates and removes names in a
+/// loop from collecting key pairs.
+pub const max_published_names = 8
+
+/// How many requests one name approves by itself in
+/// `auto_approval_seconds` (16, ADR-017). An approval with nobody watching
+/// makes a relationship that is never deleted, a queue that spends the
+/// daemon's provisioning allowance, and a fetcher. The mailbox's hourly
+/// rate is no bound on that, because the mailbox itself can seal requests.
+/// A request past this waits for the operator like any other.
+pub const max_auto_approvals = 16
+
+/// The window `max_auto_approvals` is counted over (24 hours). It is a
+/// fixed window, so up to twice the number can fall around its boundary.
+pub const auto_approval_seconds = 86_400
+
+/// The inbound budget of a contact that a name approved by itself (10
+/// messages). It is far below the daemon's default for an `accept`, since
+/// nobody chose this contact; the operator raises it for one worth keeping.
+pub const auto_approval_budget = 10
 
 /// The largest DNSSEC authentication chain the verifier reads (32 KiB).
 pub const max_dnssec_chain_bytes = 32_768

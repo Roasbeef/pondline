@@ -258,7 +258,7 @@ gives the shortest trace, with no crash and no fault:
 
 The current code checks liveness in `after_ack` (`fetcher.gleam:269`),
 after the round's acknowledgements, and the fetch manager's `reconcile`
-also asks `engine.draining_inboxes` (`fetch_manager.gleam:161`) for retired
+also asks `engine.draining_inboxes` (`fetch_manager.gleam:174`) for retired
 queues with unacknowledged rows. Both halves are needed:
 
 - `FetcherMutNoDrain` keeps ack-first but drops draining. TLC still
@@ -294,7 +294,7 @@ mirrors, with its line. The tables below give the same map, against main at
 | `Handle`, end or lost marker | `settle`'s `AllDelivered` and `RunLost` arms (`scheduler.gleam:646`), `close` (`scheduler.gleam:703`) |
 | `Handle`, restart | `supervised` (`scheduler.gleam:268`), `builder` with `continuing(Tick)` (`scheduler.gleam:287`) |
 | `Dispatch` operator | `dispatch` (`scheduler.gleam:454`), reading `due_outbox` (`scheduler.gleam:459`), and `start_batch` (`scheduler.gleam:490`) |
-| `Finish` macro | `finish` (`scheduler.gleam:722`), whose `Held` insert is at `scheduler.gleam:753`; `record_send` (`engine.gleam:1575`), `answer` (`engine.gleam:432`) |
+| `Finish` macro | `finish` (`scheduler.gleam:722`), whose `Held` insert is at `scheduler.gleam:753`; `record_send` (`engine.gleam:1691`), `answer` (`engine.gleam:548`) |
 | `Run`, complete | `send_row` (`scheduler.gleam:557`) and `classify` (`scheduler.gleam:338`); `Crashed` and `Failed` settle as Transient (`settlement`, `scheduler.gleam:655`) |
 | `Run`, end | the relay's `AllDelivered` after the scope's `Done` (`start_relayed` in weft) |
 | `Run`, deadline | `send_batch` (`scheduler.gleam:518`) with `weft.deadline`: running tasks are `Abandoned` |
@@ -312,14 +312,14 @@ mirrors, with its line. The tables below give the same map, against main at
 | `Machine`, Acked | `acked` (`fetcher.gleam:278`), then `after_ack` (`fetcher.gleam:269`) with `liveness` (`fetcher.gleam:368`), then `begin_poll` (`fetcher.gleam:313`) |
 | `Machine`, Polled | `polled` (`fetcher.gleam:295`), which begins the next round |
 | `Fail` macro | `failed` (`fetcher.gleam:319`) and its state timeout |
-| `Worker`, unacked | `ack_pending` (`fetcher.gleam:380`), `unacked` (`engine.gleam:1594`) |
+| `Worker`, unacked | `ack_pending` (`fetcher.gleam:380`), `unacked` (`engine.gleam:1710`) |
 | `Worker`, call | `acknowledge` (`fetcher.gleam:403`), the mailbox `Ack` |
-| `Worker`, mark | `mark_acked` (`engine.gleam:1609`), then `ack_pending` repeats |
+| `Worker`, mark | `mark_acked` (`engine.gleam:1725`), then `ack_pending` repeats |
 | `Worker`, fetch | `fetch_batch` (`fetcher.gleam:437`) |
-| `Worker`, process | `process_batch` (`fetcher.gleam:468`), `process` (`engine.gleam:1089`); a repeat's `repeat` (`engine.gleam:1147`) and a poison envelope's `attempt` (`engine.gleam:1164`) |
+| `Worker`, process | `process_batch` (`fetcher.gleam:468`), `process` (`engine.gleam:1205`); a repeat's `repeat` (`engine.gleam:1263`) and a poison envelope's `attempt` (`engine.gleam:1280`) |
 | `Worker`, abandon | `start_run` (`fetcher.gleam:334`) with its deadline, and `RunLost`, both read by `step_result` (`fetcher.gleam:352`) as a failed step |
 | `Timer` | the state timeout armed in `failed` (`fetcher.gleam:319`) |
-| `Manager` | `reconcile` (`fetch_manager.gleam:150`) and `draining_inboxes` (`engine.gleam:1530`) |
+| `Manager` | `reconcile` (`fetch_manager.gleam:163`) and `draining_inboxes` (`engine.gleam:1646`) |
 
 ## Abstractions, and what each could hide
 
@@ -389,7 +389,7 @@ mirrors, with its line. The tables below give the same map, against main at
   outcome being handled.
 - Each half of the closed-queue fix is necessary: ack-first alone loses a
   commit across a crash, and draining alone loops without acknowledging.
-- The outbox writes in `record_send` (`daemon/store.gleam:1376`) are not guarded
+- The outbox writes in `record_send` (`daemon/store.gleam:1448`) are not guarded
   by `status = 'queued'` (`MarkStored`, `MarkFailed` and `Reschedule` in
   `outbox.sql`). The claims are what keep two outcomes for one row from
   landing, so the store relies on `OneOwner`; the model writes the rows the

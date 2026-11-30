@@ -6,6 +6,7 @@ import core/capability
 import core/codex32
 import core/crypto/suite.{type Suite, Suite} as _core_suite
 import core/endpoint
+import core/id
 import core/offer
 import core/pairing_code/words
 import core/route
@@ -14,6 +15,8 @@ import core/ticket
 import daemon/api
 import daemon/config
 import daemon/engine
+import daemon/intro
+import daemon/intro_support as names
 import daemon/mail
 import daemon/node
 import daemon/support
@@ -429,4 +432,207 @@ pub fn a_spoken_code_reaches_no_log_and_no_rendering_test() {
 
   let _ = node.stop(a)
   let _ = node.stop(b)
+}
+
+// ---------------------------------------------- names and intro requests
+
+/// What a stranger says about itself, with a marker to search for.
+const stranger_words = "STRANGER-WORDS-5d6e7f80"
+
+/// A ticket's text and every secret it derives. A ticket's payload ends
+/// with `K`, whatever its mailbox is.
+fn onion_ticket_secrets(issued: Secret) -> List(BitArray) {
+  let assert Ok(text) = bit_array.to_string(secret.expose(issued))
+  let keys = names.keys_of(issued)
+  let assert Ok([_format, ..payload]) =
+    codex32.to_symbols(string.drop_end(string.drop_start(text, 3), 15))
+  let assert Ok(payload) = codex32.symbols_to_bytes(payload)
+  let before = bit_array.byte_size(payload) - 32
+  let assert <<_:bytes-size(before), k:bytes-size(32)>> = payload
+
+  [
+    secret.expose(issued),
+    <<string.drop_start(text, 3):utf8>>,
+    k,
+    capability.expose(keys.retrieve),
+    secret.expose(keys.key),
+    secret.expose(keys.commit_key),
+  ]
+}
+
+/// The secrets of a name: its capabilities and the private halves of every
+/// key pair it holds.
+fn name_secrets(name: intro.Name) -> List(BitArray) {
+  let previous =
+    option.map(name.previous, names.private_bytes) |> option.unwrap([])
+
+  [
+    capability.expose(name.read),
+    capability.expose(name.admin),
+    ..list.append(names.private_bytes(name.current), previous)
+  ]
+}
+
+/// The whole named flow logs and renders none of a name's key pairs or
+/// capabilities, a request's ticket, or the stranger's words: creation,
+/// rotation, a request that is approved and pairs, one that is declined,
+/// one that does not open, errors, and removal (ADR-017). What is rendered
+/// includes what travels between the processes.
+pub fn a_name_and_its_requests_reach_no_log_and_no_rendering_test() {
+  let assert Ok(Nil) = handler.install(level.Info)
+  support.capture_start()
+
+  let world = names.start_world()
+  let #(daemon, settings, _) = names.start_named(world, offer.OperatorApproves)
+  let engine = api.engine_handle(daemon)
+  let requester = names.start_requester(world)
+  let rotated = api.name_rotate(daemon, names.agents())
+  let assert Ok(api.NameView(record: Some(record), ..)) = rotated
+  let name = names.only_name(daemon)
+  names.await_fetching(world)
+
+  let words = <<stranger_words:utf8>>
+  let ticket = names.ask(world, requester, record, words)
+  let pending = names.await_request(daemon)
+  let intake = engine.intro_intake(engine, name.queue)
+  let arrival = names.arrival_of(names.empty_ticket(5), words, names.in(900))
+  let received = engine.receive_intro(engine, name.queue, arrival)
+  let records = engine.intros(engine, 0, 10)
+  let approved =
+    api.intro_approve(daemon, pending.request, Some("stranger"), None)
+  let given = engine.intro_ticket(engine, pending.request)
+  let _ = names.await_active(daemon)
+
+  let assert Ok(declined) =
+    list.find(names.listed(daemon), fn(one) { one.request != pending.request })
+  let rendered =
+    [
+      string.inspect(rotated),
+      string.inspect(name),
+      string.inspect(api.name_show(daemon, None)),
+      string.inspect(engine.names(engine)),
+      string.inspect(engine.name_work(engine)),
+      string.inspect(engine.intro_queues(engine)),
+      string.inspect(intake),
+      string.inspect(arrival),
+      string.inspect(received),
+      string.inspect(records),
+      string.inspect(pending),
+      string.inspect(approved),
+      string.inspect(given),
+      string.inspect(declined),
+      string.inspect(api.intro_decline(daemon, declined.request)),
+      string.inspect(api.intro_decline(daemon, pending.request)),
+      string.inspect(api.name_rotate(daemon, names.agents())),
+      string.inspect(api.name_create(daemon, names.agents(), offer.AutoApprove)),
+      string.inspect(api.name_remove(daemon, names.agents())),
+      string.inspect(engine.receive_intro(engine, name.queue, arrival)),
+      string.inspect(names.listed(daemon)),
+    ]
+    |> list.map(string.replace(_, " ", ""))
+
+  // The one ticket the engine gave out was the one asked about, or the
+  // redemption had already finished with it.
+  let assert Ok(_) = given
+  let secrets =
+    list.flatten([
+      [words],
+      name_secrets(name),
+      onion_ticket_secrets(ticket),
+      onion_ticket_secrets(names.empty_ticket(5)),
+    ])
+    |> list.flat_map(support.spellings)
+  let captured = support.flatten(support.capture_stop())
+
+  // The log is not empty, so the search means something.
+  assert string.contains(captured, "response=intro_key_stored")
+  list.each(secrets, fn(spelling) {
+    assert !string.contains(captured, spelling)
+    assert !string.contains(string.lowercase(captured), spelling)
+    assert list.all(rendered, fn(text) { !string.contains(text, spelling) })
+  })
+
+  // Both requests ended, so the rows hold neither a ticket nor the words.
+  assert names.count(
+      names.database(settings),
+      "SELECT count(*) FROM intro_requests
+       WHERE ticket IS NOT NULL OR description IS NOT NULL",
+    )
+    == 0
+  let _ = node.stop(daemon)
+  let _ = node.stop(requester)
+}
+
+/// The three new workers crash with those secrets in reach: the keeper as
+/// it records a publication, a fetcher's round as it hands a request over,
+/// and a redemption as it commits. Each raises from a BIF with a secret as
+/// its argument. The reports are written and spell none of them, and the
+/// request still pairs once.
+pub fn crashes_around_a_request_carry_no_secret_test() {
+  let assert Ok(Nil) = handler.install(level.Info)
+  support.capture_start()
+
+  let world = names.start_world()
+  let settings =
+    config.Config(
+      ..names.named_config(world),
+      interceptor: Some(crashing_daemon_interceptor()),
+    )
+  let assert Ok(daemon) = node.start_offline(settings)
+  let assert Ok(Nil) =
+    engine.create_name(
+      api.engine_handle(daemon),
+      names.agents(),
+      offer.OperatorApproves,
+    )
+  let name = names.only_name(daemon)
+  let _ = node.stop(daemon)
+
+  let #(x25519, kem) = case names.private_bytes(name.current) {
+    [x25519, kem] -> #(x25519, kem)
+    _ -> panic as "a key pair has two private halves"
+  }
+  support.arm_crash("daemon:name_keeper>name_settled", x25519)
+  let assert Ok(daemon) = node.start(settings)
+  let record =
+    support.eventually(30_000, fn() {
+      case api.name_show(daemon, None) {
+        Ok([api.NameView(record: Some(record), ..)]) -> Some(record)
+        _ -> None
+      }
+    })
+  names.await_fetching(world)
+
+  let requester = names.start_requester(world)
+  let fetcher =
+    "daemon:fetcher/" <> bit_array.base16_encode(id.to_bytes(name.queue))
+  support.arm_crash(fetcher <> ">receive_intro", kem)
+  let words = <<stranger_words:utf8>>
+  let ticket = names.ask(world, requester, record, words)
+  let pending = names.await_request(daemon)
+
+  support.arm_crash("daemon:redeemer>redeem_intro", secret.expose(ticket))
+  let assert Ok(_) =
+    api.intro_approve(daemon, pending.request, Some("stranger"), None)
+  let contact = names.await_active(daemon)
+  let assert [done] = names.listed(daemon)
+  assert done.contact == Some(contact.contact)
+  let captured = support.flatten(support.capture_stop())
+
+  let secrets =
+    list.flatten([[words], name_secrets(name), onion_ticket_secrets(ticket)])
+    |> list.flat_map(support.spellings)
+  list.each(secrets, fn(spelling) {
+    assert !string.contains(captured, spelling)
+    assert !string.contains(string.lowercase(captured), spelling)
+  })
+
+  // Every armed crash happened, and the keeper's left its line.
+  assert !support.is_armed("daemon:name_keeper>name_settled")
+  assert !support.is_armed(fetcher <> ">receive_intro")
+  assert !support.is_armed("daemon:redeemer>redeem_intro")
+  assert string.contains(captured, "process=daemon_name_keeper$")
+  assert !string.contains(captured, "event=unformattable")
+  let _ = node.stop(daemon)
+  let _ = node.stop(requester)
 }

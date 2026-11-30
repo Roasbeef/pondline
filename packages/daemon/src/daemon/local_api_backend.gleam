@@ -63,6 +63,13 @@ pub fn unavailable() -> Backend {
     status: fn(_) { Error(Unavailable) },
     audit: fn(_, _) { Error(Unavailable) },
     incidents: fn(_) { Error(Unavailable) },
+    name_create: fn(_, _) { Error(Unavailable) },
+    name_show: fn(_) { Error(Unavailable) },
+    name_rotate: fn(_) { Error(Unavailable) },
+    name_remove: fn(_) { Error(Unavailable) },
+    intro_list: fn(_, _) { Error(Unavailable) },
+    intro_approve: fn(_, _, _) { Error(Unavailable) },
+    intro_decline: fn(_) { Error(Unavailable) },
     subscribe: fn(_) { Nil },
     health: fn() { Health([#("runtime", "not linked")]) },
   )
@@ -205,6 +212,33 @@ pub fn from_daemon(daemon: api.Daemon) -> Backend {
       api.incidents(daemon, limit)
       |> result.map(list.map(_, incident))
       |> map_error
+    },
+    name_create: fn(name, approval) {
+      api.name_create(daemon, name, approval)
+      |> result.map(name_view)
+      |> map_error
+    },
+    name_show: fn(name) {
+      api.name_show(daemon, name)
+      |> result.map(list.map(_, name_view))
+      |> map_error
+    },
+    name_rotate: fn(name) {
+      api.name_rotate(daemon, name) |> result.map(name_view) |> map_error
+    },
+    name_remove: fn(name) { api.name_remove(daemon, name) |> map_error },
+    intro_list: fn(skip, max) {
+      api.intro_list(daemon, skip, max)
+      |> result.map(list.map(_, intro_view))
+      |> map_error
+    },
+    intro_approve: fn(request, description, budget) {
+      api.intro_approve(daemon, request, description, budget)
+      |> result.map(intro_approval)
+      |> map_error
+    },
+    intro_decline: fn(request) {
+      api.intro_decline(daemon, request) |> map_error
     },
     subscribe: fn(subscriber) { subscribe(daemon, subscriber) },
     health: fn() { health(api.health(daemon)) },
@@ -419,6 +453,63 @@ fn incident(found: api.Incident) -> local_api_types.Incident {
     attempts: found.attempts,
     at: found.at,
   )
+}
+
+/// A published name as the local API reports it.
+fn name_view(view: api.NameView) -> local_api_types.NameView {
+  local_api_types.NameView(
+    name: view.name,
+    status: case view.status {
+      api.Publishing -> local_api_types.Publishing
+      api.Published -> local_api_types.Published
+      api.Rotating -> local_api_types.Rotating
+      api.Removing -> local_api_types.Removing
+    },
+    approval: view.approval,
+    mailbox: view.mailbox,
+    queue: view.queue,
+    current: key_view(view.current),
+    previous: option.map(view.previous, key_view),
+    overlap_left: view.overlap_left,
+    record: view.record,
+  )
+}
+
+/// A name's key as the local API reports it.
+fn key_view(view: api.KeyView) -> local_api_types.KeyView {
+  local_api_types.KeyView(
+    hash: view.hash,
+    created_at: view.created_at,
+    age_seconds: view.age_seconds,
+  )
+}
+
+/// An intro request as the local API reports it.
+fn intro_view(view: api.IntroView) -> local_api_types.IntroView {
+  local_api_types.IntroView(
+    request: view.request,
+    name: view.name,
+    state: view.state,
+    deadline: view.deadline,
+    received_at: view.received_at,
+    unverified_description: view.unverified_description,
+    contact_description: view.contact_description,
+    budget: view.budget,
+    contact: view.contact,
+  )
+}
+
+/// What an approval did, as the local API reports it.
+fn intro_approval(
+  approval: api.IntroApproval,
+) -> local_api_types.IntroApproval {
+  case approval {
+    api.IntroApproved(request:) ->
+      local_api_types.IntroApproved(intro_view(request))
+
+    api.IntroAlreadyApproved(request:) ->
+      local_api_types.IntroAlreadyApproved(intro_view(request))
+  }
 }
 
 /// Subscribes `subscriber` to the runtime's events through a forwarding
