@@ -122,10 +122,15 @@ SELECT floor FROM intro_floor WHERE id = 1;
 UPDATE intro_floor SET floor = ? WHERE id = 1;
 
 -- The names a contact may not be given again: what each open relationship
--- is called, and what each approved request's contact will be.
+-- is called, and what the contact of each approved request, and of each
+-- request of ours that may still be answered, will be.
 
 -- name: ContactNamesInUse :many
 SELECT description FROM relationships WHERE phase <> 'closed'
 UNION ALL
 SELECT COALESCE(contact_description, '') FROM intro_requests
-WHERE state = 'approved';
+WHERE state = 'approved'
+UNION ALL
+SELECT intro_sends.contact_name AS description
+FROM intro_sends JOIN offers ON offers.invitation = intro_sends.invitation
+WHERE offers.phase IN ('provisioning', 'open');
