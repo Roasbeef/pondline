@@ -15,18 +15,17 @@
 //// ## Flow
 ////
 //// `parse_name` → `from_txt_strings` or `decode_well_known` → `check_pin`
-//// → `accept_change`
 ////
 //// 1. `parse_name` reads a name, and `check_domain` refuses a domain that
 ////    must not be looked up.
 //// 2. `owner_name` and `well_known_url` say where its record is.
 //// 3. `from_txt_strings` and `decode_well_known` take the line out of what
 ////    was found there, and both give it to `decode`.
-//// 4. `check_pin` compares the finding with the pin. `causes_of` collects
-////    every reason the operator must be asked, with `route_causes` for the
-////    mailbox and the queue.
-//// 5. `change_text` is stored when a change is shown, `approve` makes an
-////    approval from that text, and `accept_change` accepts that exact change.
+//// 4. `parse_change_id` reads the identifier the operator typed, if any.
+//// 5. `check_pin` compares the finding with the pin and that identifier, and
+////    says what the caller may do. `causes_of` collects every reason to ask,
+////    `new_change` gives the change its identifier, and `without_approval`
+////    refuses an identifier that nothing needed.
 //// 6. `pin_to_row` and `pin_from_row` carry a pin to a store and back.
 ////
 //// ## The name
@@ -72,8 +71,9 @@
 ////   (RFC 7686): a query would show the onion address to the exit relay
 ////   and the resolver.
 //// - A domain of one label.
-//// - Any domain whose last label is all digits. This covers every IPv4
-////   address, and forms such as `1.2` that some programs read as one.
+//// - Any domain whose last label is a number: all digits, or `0x` and then
+////   zero or more hex digits. This covers every IPv4 address, and forms such
+////   as `1.2` and `1.2.3.0x4` that some programs read as one.
 ////
 //// ## Pins
 ////
@@ -83,72 +83,116 @@
 //// Whoever runs that mailbox cannot read the requests, but can drop them
 //// and see when they arrive.
 ////
-//// `check_pin` compares a lookup's `Finding` with the pin. This is the whole
-//// table. "Route" means the mailbox and the queue, and either one differing
-//// makes the route different. With each of them the same or different, its
-//// 16 rows are all 32 combinations:
+//// `check_pin` compares a lookup's `Finding` with the pin. Any change to
+//// the record needs the operator's approval, whoever vouches for it, and so
+//// does a move from DNSSEC to the web origin. A DNSSEC signature shows that
+//// the zone's owner signed a record, and not that the record is current. An
+//// older one can be replayed until its signatures expire, and it could
+//// otherwise return a requester to a mailbox the owner had left. This is the
+//// whole table. Its 8 rows are all 32 combinations, because "changed" covers
+//// any change to the key, the mailbox or the queue:
 ////
-//// | Pinned by | Found by | Key | Route | Result |
-//// |---|---|---|---|---|
-//// | DNSSEC | DNSSEC | same | same | `SameRecord` |
-//// | DNSSEC | DNSSEC | same | different | `Updated` |
-//// | DNSSEC | DNSSEC | different | same | key |
-//// | DNSSEC | DNSSEC | different | different | key |
-//// | DNSSEC | web origin | same | same | move |
-//// | DNSSEC | web origin | same | different | move, route |
-//// | DNSSEC | web origin | different | same | key, move |
-//// | DNSSEC | web origin | different | different | key, move, route |
-//// | web origin | DNSSEC | same | same | `Updated` |
-//// | web origin | DNSSEC | same | different | `Updated` |
-//// | web origin | DNSSEC | different | same | key |
-//// | web origin | DNSSEC | different | different | key |
-//// | web origin | web origin | same | same | `SameRecord` |
-//// | web origin | web origin | same | different | route |
-//// | web origin | web origin | different | same | key |
-//// | web origin | web origin | different | different | key, route |
+//// | Pinned by | Found by | Record | Result |
+//// |---|---|---|---|
+//// | DNSSEC | DNSSEC | same | `SameRecord` |
+//// | DNSSEC | DNSSEC | changed | ask: each field that changed |
+//// | DNSSEC | web origin | same | ask: the move |
+//// | DNSSEC | web origin | changed | ask: the move, and each field that changed |
+//// | web origin | DNSSEC | same | `Updated` |
+//// | web origin | DNSSEC | changed | ask: each field that changed |
+//// | web origin | web origin | same | `SameRecord` |
+//// | web origin | web origin | changed | ask: each field that changed |
 ////
-//// A row that lists causes is `NeedsApproval` with all of them: "key" is
-//// `KeyChanged`, "move" is `MovedToWebOrigin`, and "route" is
-//// `MailboxChanged`, `QueueChanged` or both. The route is a cause only when
-//// the web origin vouches for it, because a new route that DNSSEC vouches
-//// for is the zone owner's own change. Accepting a change accepts the whole
-//// finding. A caller must therefore show both whole records, and not only
-//// the causes.
+//// The causes are `KeyChanged`, `MovedToWebOrigin`, `MailboxChanged` and
+//// `QueueChanged`, and a change lists every one that applies. A mailbox is
+//// its address and its port.
 ////
 //// ## How a change is approved
 ////
-//// A `Change` can become a pin only through `accept_change`, which needs an
-//// `Approval`. An approval covers one exact change, the one the operator was
-//// shown:
+//// A change has an identifier: the whole SHA-256, in lowercase hex, of text
+//// that holds the old pin and the new finding (`change_text`). No pending
+//// approval is stored, so nothing can replace what the operator saw:
 ////
-//// 1. A lookup gives `NeedsApproval(change)`. The caller shows the change,
-////    stores `change_text(change)` for the name, and sends nothing.
-//// 2. The operator says yes. That ends in a new request, and so in a new
-////    lookup and a new `check_pin`.
-//// 3. If that gives a change too, the caller makes an `Approval` from the
-////    text stored in step 1, never from the new change. `accept_change`
-////    compares the two. If the new change differs in any way, or the pin has
-////    been replaced since, it is refused as `DifferentChange`, and the caller
-////    goes back to step 1 with the new change.
+//// 1. A lookup gives `NeedsApproval(change, ..)`. The caller sends nothing,
+////    and shows both records, every cause and the identifier
+////    (`change_id`). The operator should confirm the change with the name's
+////    owner some other way.
+//// 2. The operator repeats the request with that identifier. The caller
+////    reads it with `parse_change_id`, does a new lookup, and passes the
+////    identifier to `check_pin`.
+//// 3. If it is the identifier of the change this lookup found, the result is
+////    `Approved`. Otherwise it is `NeedsApproval` again, with the new change
+////    and `AnotherChangeGiven`, and the caller goes back to step 1.
 ////
-//// The text holds the whole pin, with its date, and the whole finding. An
-//// approval that was used no longer matches anything, because the pin it
-//// names has been replaced by one with a later date. The caller deletes the
-//// stored text anyway, for the case where both dates are the same second.
+//// `check_pin` always takes the identifier, or `None`. One call therefore
+//// decides everything, and a caller cannot forget to look at an identifier.
+//// If one was given and nothing needed approval (first contact, the same
+//// record or an update), the result is `ApprovalNotNeeded` and nothing may
+//// be sent. The same request without the identifier would then proceed.
+////
+//// A `ChangeId` is made only by `parse_change_id`, and a change gives its
+//// identifier only as text. Passing a change's own identifier back to
+//// `check_pin` would approve whatever the lookup found. **The types cannot
+//// prevent that, because text can always be parsed.** A caller must make a
+//// `ChangeId` only from the argument the operator typed.
+////
+//// The text has one reading. It has eight lines, joined by newlines, and no
+//// line can hold a newline:
+////
+//// | Line | Why it has no newline |
+//// |---|---|
+//// | `pin-change-v1` | it is fixed |
+//// | the name | letters, digits, hyphens, dots and one `@` |
+//// | the pinned record's line | `encode` writes lowercase letters, digits and `:;=.` |
+//// | who vouched for it | `dnssec` or `web-origin` |
+//// | the pin's date, in Unix seconds | a decimal integer, with a minus sign if it is negative |
+//// | the pin's revision | a decimal integer |
+//// | the found record's line | as above |
+//// | who vouches for it | as above |
+////
+//// The name is there once, because `check_pin` compares nothing if the pin
+//// and the finding have different ones. Changing what the text holds needs a
+//// new version, so that an identifier never has two meanings.
+////
+//// ## How a pin is replaced
 ////
 //// Every result that stores a pin carries a `PinWrite`: the pin to store,
 //// and the one it replaces. The caller writes it in the transaction that
-//// commits its own decision (the request it is about to seal, and the
-//// deletion of the stored text), and only if the stored pin is still the one
-//// being replaced. If it is not, another request got there first, and this
-//// one starts again at `check_pin`. The record to use is the pin's, from
-//// `pin_record`. `NeedsApproval` has no pin, so a caller that takes the
-//// record from a pin cannot use one that nobody accepted.
+//// commits the request it is about to seal, and only if the stored pin
+//// still equals `replaces` in every field, the date and the revision
+//// included. If it does not, nothing is written or sent, and the caller
+//// starts again at `check_pin`. `SameRecord` writes no pin, and the same
+//// transaction must check that its pin is still the stored one.
+////
+//// The **revision** makes that comparison and the identifiers sound. It is 1
+//// at first contact, and each pin that replaces another has one more. It
+//// therefore only rises while a name keeps a pin, and no two of that name's
+//// pins are equal:
+////
+//// - Two requests that were both given the same old pin carry writes with
+////   the same `replaces`. The first to commit stores a pin with a higher
+////   revision. The second then no longer finds the pin it expects, whatever
+////   it was about to store.
+//// - An identifier holds the revision of the pin it changes. Once that pin
+////   has been replaced, no later pin has that revision, so no later change
+////   has that identifier, even if the pin returns to the same record.
+////
+//// A date cannot do this. It is in whole seconds, and a clock can be set
+//// back, so a pin could move away and come back with its old date. Old
+//// identifiers would then match again, and an old `PinWrite` could pass its
+//// check. Deleting a name's pin starts again at 1, and restoring a backup
+//// brings back an older revision. After either, an old identifier can match
+//// again if every other field is the same too, the date included.
+////
+//// The record to use is the pin's, from `pin_record`. `NeedsApproval` has
+//// no pin, so a caller that takes the record from a pin cannot use one that
+//// nobody accepted. A pin's date is when the whole pin was last accepted,
+//// and does not say how long its key has been in use.
 ////
 //// A pin change and the web fallback are two separate permissions, and
 //// nothing here grants the second. A lookup takes its own policy
-//// (`daemon/resolver`), from its own flag, and `accept_change` takes an
-//// `Approval`. Neither function accepts the other's argument. An accepted
+//// (`daemon/resolver`), from its own flag, and `check_pin` takes a
+//// `ChangeId`. Neither function accepts the other's argument. An accepted
 //// move to the web origin is therefore remembered, but the next request
 //// still contacts the origin only if its operator allows that again.
 ////
@@ -214,16 +258,21 @@ pub type Finding {
   Finding(name: Name, record: Record, vouched_by: VouchedBy)
 }
 
-/// What a requester has accepted for a name. Only `check_pin`,
-/// `accept_change` and `pin_from_row` make one, and the last reads back
-/// what `pin_to_row` wrote. A finding therefore becomes a pin only by the
-/// rules above.
+/// What a requester has accepted for a name. Only `check_pin` and
+/// `pin_from_row` make one, and the second reads back what `pin_to_row`
+/// wrote. A finding therefore becomes a pin only by the rules above.
 pub opaque type Pin {
-  Pin(accepted: Finding, pinned_at: Instant)
+  Pin(
+    accepted: Finding,
+    /// When the whole pin was accepted.
+    pinned_at: Instant,
+    /// 1 at first contact, and one more than the pin it replaced after that.
+    revision: Int,
+  )
 }
 
 /// A pin as plain values, for a store to keep. `pin_from_row` reads it back
-/// and checks every field. It is never made from a lookup.
+/// and checks it. It is never made from a lookup.
 pub type PinRow {
   PinRow(
     /// The name in its one spelling, which is also the key to store it under.
@@ -234,6 +283,8 @@ pub type PinRow {
     vouched_by: String,
     /// When it was pinned, in Unix seconds.
     pinned_at: Int,
+    /// The pin's revision, at least 1.
+    revision: Int,
   )
 }
 
@@ -247,10 +298,14 @@ pub type PinRowError {
 
   /// `vouched_by` is neither of its two values.
   BadPinVouching
+
+  /// The revision is below 1.
+  BadPinRevision
 }
 
-/// A pin to store. Store it in the same transaction as the decision it
-/// belongs to, and only if the name's stored pin is still `replaces`.
+/// A pin to store. Store it in the same transaction as the request it
+/// belongs to, and only if the name's stored pin still equals `replaces` in
+/// every field.
 pub type PinWrite {
   PinWrite(
     /// The pin that must still be stored, or `None` if there must be none.
@@ -260,27 +315,42 @@ pub type PinWrite {
   )
 }
 
-/// What a lookup's finding is against the name's pin.
+/// What a caller may do with a finding. Every variant but `NeedsApproval`
+/// holds the pin to use, and only `SameRecord` has nothing to store.
 pub type PinCheck {
   /// There was no pin, so this is first contact.
   FirstContact(write: PinWrite)
 
-  /// The finding is exactly what is pinned. There is nothing to store.
+  /// The finding is exactly what is pinned.
   SameRecord(pin: Pin)
 
-  /// The finding differs in a way that DNSSEC vouches for, and it updates
-  /// the pin without asking.
+  /// The same record moved from the web origin to DNSSEC. This is the only
+  /// change that is accepted without asking.
   Updated(write: PinWrite)
 
-  /// The operator must accept this exact change before anything is sent.
-  NeedsApproval(change: Change)
+  /// The operator's identifier is this change's, so it is accepted.
+  Approved(write: PinWrite)
+
+  /// The operator must approve this exact change before anything is sent.
+  NeedsApproval(change: Change, given: GivenId)
+}
+
+/// What the operator gave for a change that still needs approval, so that
+/// the caller can say why it is asking.
+pub type GivenId {
+  /// No identifier was given.
+  NoIdGiven
+
+  /// The identifier was for another change. The change found now must be
+  /// shown.
+  AnotherChangeGiven
 }
 
 /// A change that needs approval: the pin, the finding that differs from it,
-/// and why that needs approval. Opaque, so it has at least one cause and
-/// only `accept_change` can turn it into a pin.
+/// why that needs approval, and its identifier. Opaque, so it always has a
+/// cause, and no function turns one into a pin.
 pub opaque type Change {
-  Change(previous: Pin, found: Finding, causes: Causes)
+  Change(previous: Pin, found: Finding, causes: Causes, id: String)
 }
 
 /// Every cause of one change. There is always a first one.
@@ -296,29 +366,34 @@ pub type Cause {
   /// DNSSEC vouched for the pin, and only the web origin vouches for this.
   MovedToWebOrigin
 
-  /// The web origin names another mailbox.
+  /// The mailbox is another one. Its port is part of it.
   MailboxChanged(from: endpoint.Endpoint, to: endpoint.Endpoint)
 
-  /// The web origin names another queue.
+  /// The queue is another one.
   QueueChanged(from: Id(Queue), to: Id(Queue))
 }
 
-/// The operator's approval of one exact change, made by `approve`.
-pub opaque type Approval {
-  Approval(text: String)
+/// The identifier of the one change an operator approves: 64 lowercase hex
+/// digits. Only `parse_change_id` makes one, and a caller gives it only the
+/// argument the operator typed.
+pub opaque type ChangeId {
+  ChangeId(text: String)
 }
 
-/// Why an approval did not accept a change.
-pub type ApprovalError {
-  /// The change is not the one that was approved. The operator must be
-  /// shown this one.
-  DifferentChange
+/// Why text is not a change's identifier. It carries none of the text.
+pub type ChangeIdError {
+  /// The text is not exactly 64 lowercase hex digits.
+  BadChangeId
 }
 
-/// Why a finding could not be compared with a pin.
+/// Why nothing may be done with a finding.
 pub type PinError {
   /// The pin is for another name, which is a mistake in the caller.
   PinForAnotherName
+
+  /// The operator gave an identifier, and nothing needed approval. Nothing
+  /// may be sent. The same request without the identifier would proceed.
+  ApprovalNotNeeded
 }
 
 /// Why text is not a name. No variant carries any of the text.
@@ -340,8 +415,9 @@ pub type NameError {
   /// The domain is a single label.
   SingleLabelDomain
 
-  /// The domain's last label is all digits. It is an IPv4 address, or a
-  /// program might read it as one.
+  /// The domain's last label is a number: all digits, or `0x` and then zero
+  /// or more hex digits. The domain is an IPv4 address, or a program might
+  /// read it as one.
   NumericDomain
 
   /// The owner name would be longer than `max_owner_wire_bytes` in wire
@@ -432,10 +508,20 @@ fn check_domain(reversed: List(String)) -> Result(Nil, NameError) {
     ["onion", ..] -> Error(OnionDomain)
     [] | [_] -> Error(SingleLabelDomain)
     [last, _, ..] ->
-      case all_bytes(<<last:utf8>>, is_digit_byte) {
+      case is_number(last) {
         True -> Error(NumericDomain)
         False -> Ok(Nil)
       }
+  }
+}
+
+/// Whether a label reads as a number: all digits, or `0x` and then zero or
+/// more hex digits. Labels are already lowercase and never empty. `0x` alone
+/// counts, because some parsers read it as zero.
+fn is_number(label: String) -> Bool {
+  case label {
+    "0x" <> digits -> all_bytes(<<digits:utf8>>, is_hex_byte)
+    _ -> all_bytes(<<label:utf8>>, is_digit_byte)
   }
 }
 
@@ -674,49 +760,148 @@ pub fn decode_well_known(body: BitArray) -> Result(Record, RecordError) {
 
 // --------------------------------------------------------------------- pin
 
-/// Compares what a lookup found at `at` with the name's pin, by the table in
-/// the module doc. The caller looks the pin up by name. A pin for another
-/// name is an error, and never a match.
+/// Reads the identifier of a change that an operator typed. It must be
+/// exactly 64 lowercase hex digits, with nothing around them. A prefix is
+/// refused, so a match is always on the whole hash.
+///
+/// Give this only the operator's own argument. See the module doc for what
+/// goes wrong if it is given a change's identifier instead.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// name_record.check_pin(None, finding, now)
+/// assert name_record.parse_change_id("AB") == Error(BadChangeId)
+/// ```
+pub fn parse_change_id(typed: String) -> Result(ChangeId, ChangeIdError) {
+  case hex_bytes(typed, 32) {
+    Ok(_) -> Ok(ChangeId(text: typed))
+    Error(Nil) -> Error(BadChangeId)
+  }
+}
+
+/// A typed identifier as text, to pass it from one process to another.
+///
+/// ## Examples
+///
+/// ```gleam
+/// name_record.change_id_to_text(id)
+/// // -> "3f1c..."
+/// ```
+pub fn change_id_to_text(id: ChangeId) -> String {
+  id.text
+}
+
+/// Says what a caller may do with what a lookup found at `at`, by the table
+/// in the module doc. `sha256` is the hash that identifies a change. `pin`
+/// is the name's stored pin. A pin for another name is an error, and never a
+/// match.
+///
+/// `approval` is the identifier the operator typed, or `None`. It accepts
+/// the one change it identifies. Given when nothing needs approval, it is
+/// `ApprovalNotNeeded`.
+///
+/// A `sha256` that returns anything but 32 bytes gives an identifier that
+/// `parse_change_id` refuses, so no change can be approved with it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// name_record.check_pin(suite.sha256, None, finding, None, now)
 /// // -> Ok(FirstContact(PinWrite(replaces: None, pin:)))
 /// ```
 pub fn check_pin(
+  sha256: fn(BitArray) -> BitArray,
   pin: Option(Pin),
   found: Finding,
+  approval: Option(ChangeId),
   at: Instant,
 ) -> Result(PinCheck, PinError) {
+  // Every arm that needs no approval goes through `without_approval`, so no
+  // identifier is ever ignored.
   case pin {
     None ->
-      Ok(FirstContact(PinWrite(replaces: None, pin: Pin(found, pinned_at: at))))
+      FirstContact(PinWrite(None, Pin(found, pinned_at: at, revision: 1)))
+      |> without_approval(approval)
 
     Some(previous) if previous.accepted.name != found.name ->
       Error(PinForAnotherName)
 
-    // Every cause is collected before anything is accepted, so no cause can
-    // hide another. With none, only a finding equal to the pin leaves
-    // nothing to store.
-    Some(previous) ->
+    Some(previous) -> {
+      let write = PinWrite(Some(previous), successor(previous, found, at))
+
+      // Every cause is collected before anything is accepted, so no cause
+      // can hide another. Without one, the record is the same. Who vouched
+      // is then the same too, or it moved from the web origin to DNSSEC.
       case causes_of(previous.accepted, found) {
         [first, ..rest] ->
-          Ok(NeedsApproval(Change(previous, found, Causes(first, rest))))
-        [] if previous.accepted == found -> Ok(SameRecord(previous))
-        [] -> Ok(Updated(PinWrite(Some(previous), Pin(found, pinned_at: at))))
+          new_change(sha256, previous, found, Causes(first, rest))
+          |> judge(approval, write)
+          |> Ok
+        [] if previous.accepted == found ->
+          SameRecord(previous) |> without_approval(approval)
+        [] -> Updated(write) |> without_approval(approval)
       }
+    }
   }
 }
 
-/// Every reason the finding needs approval. Each rule looks at its own field
-/// and reads no other rule's answer.
-fn causes_of(before: Finding, after: Finding) -> List(Cause) {
-  // Another key is a cause whoever vouches for it.
-  let key = case key_hash(before.record), key_hash(after.record) {
-    from, to if from == to -> []
-    from, to -> [KeyChanged(from:, to:)]
+/// The pin that would replace `previous`. Its revision is one higher, so it
+/// never equals a pin that came before it.
+fn successor(previous: Pin, found: Finding, at: Instant) -> Pin {
+  Pin(found, pinned_at: at, revision: previous.revision + 1)
+}
+
+/// The result when nothing needs approval. An identifier here means the
+/// operator expected a change that is not there, so it is refused.
+fn without_approval(
+  check: PinCheck,
+  approval: Option(ChangeId),
+) -> Result(PinCheck, PinError) {
+  case approval {
+    None -> Ok(check)
+    Some(_) -> Error(ApprovalNotNeeded)
   }
+}
+
+/// Accepts a change only if the operator's identifier is the whole of its
+/// own.
+fn judge(
+  change: Change,
+  approval: Option(ChangeId),
+  write: PinWrite,
+) -> PinCheck {
+  case approval {
+    None -> NeedsApproval(change, NoIdGiven)
+    Some(id) if id.text == change.id -> Approved(write)
+    Some(_) -> NeedsApproval(change, AnotherChangeGiven)
+  }
+}
+
+/// Every reason the finding needs approval, in a fixed order. Each rule
+/// looks at its own field and reads no other rule's answer.
+///
+/// The records are taken apart field by field and no field is skipped. A
+/// field added to `Record` does not compile here until it has a rule, so it
+/// cannot change without asking.
+fn causes_of(before: Finding, after: Finding) -> List(Cause) {
+  let Record(address:, port:, queue:, key_hash:) = before.record
+  let Record(
+    address: new_address,
+    port: new_port,
+    queue: new_queue,
+    key_hash: new_key,
+  ) = after.record
+
+  // Each field changes by itself, whoever vouches for it. The address and
+  // the port together are the mailbox.
+  let key = changed(key_hash, new_key, KeyChanged)
+  let mailbox =
+    changed(
+      Onion(address:, port:),
+      Onion(address: new_address, port: new_port),
+      MailboxChanged,
+    )
+  let queue = changed(queue, new_queue, QueueChanged)
 
   // Only this move gives up a proof. The opposite one gains it.
   let move = case before.vouched_by, after.vouched_by {
@@ -726,32 +911,46 @@ fn causes_of(before: Finding, after: Finding) -> List(Cause) {
     WebOriginVouched, WebOriginVouched -> []
   }
 
-  // The zone's owner may move its mailbox or queue. A web origin may not do
-  // so without being asked about it.
-  let route = case after.vouched_by {
-    DnssecVouched -> []
-    WebOriginVouched -> route_causes(before.record, after.record)
-  }
-
-  list.flatten([key, move, route])
+  list.flatten([key, move, mailbox, queue])
 }
 
-/// The differences in the mailbox and the queue. The mailbox's port is part
-/// of the mailbox.
-fn route_causes(before: Record, after: Record) -> List(Cause) {
-  // The address and the port are compared together.
-  let moved = case mailbox(before), mailbox(after) {
-    from, to if from == to -> []
-    from, to -> [MailboxChanged(from:, to:)]
+/// The cause of one field, with its old and new values, if it changed.
+fn changed(from: a, to: a, cause: fn(a, a) -> Cause) -> List(Cause) {
+  case from == to {
+    True -> []
+    False -> [cause(from, to)]
   }
+}
 
-  // The queue is judged whatever the mailbox did, so both can be causes.
-  let requeued = case queue(before), queue(after) {
-    from, to if from == to -> []
-    from, to -> [QueueChanged(from:, to:)]
-  }
+/// Builds a change and its identifier from the same pin and finding.
+fn new_change(
+  sha256: fn(BitArray) -> BitArray,
+  previous: Pin,
+  found: Finding,
+  causes: Causes,
+) -> Change {
+  let digest = sha256(<<change_text(previous, found):utf8>>)
+  let id = digest |> bit_array.base16_encode |> string.lowercase
 
-  list.append(moved, requeued)
+  Change(previous:, found:, causes:, id:)
+}
+
+/// The text a change's identifier is the hash of. The module doc lists its
+/// lines, and why none of them can hold the newline that separates them.
+fn change_text(previous: Pin, found: Finding) -> String {
+  string.join(
+    [
+      "pin-change-v1",
+      name_to_string(found.name),
+      encode(previous.accepted.record),
+      vouching_text(previous.accepted.vouched_by),
+      int.to_string(previous.pinned_at.unix_seconds),
+      int.to_string(previous.revision),
+      encode(found.record),
+      vouching_text(found.vouched_by),
+    ],
+    "\n",
+  )
 }
 
 /// The pin that a change differs from, with its date.
@@ -792,74 +991,17 @@ pub fn change_causes(change: Change) -> Causes {
   change.causes
 }
 
-/// The text that identifies a change, to store when the change is shown.
-/// Two changes have the same text only if they have the same pin, its date
-/// included, and the same finding. No field contains a newline, so the
-/// fields cannot run together.
-///
-/// The text is for `approve`, and not for an operator to read.
+/// A change's identifier as text, to show to the operator. It is text, and
+/// not a `ChangeId`, because a `ChangeId` is what an operator has typed.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// name_record.change_text(change)
-/// // -> "pin-change-v1\nagents@example.com\npondline:v=1;...\ndnssec\n..."
+/// name_record.change_id(change)
+/// // -> "3f1c..."
 /// ```
-pub fn change_text(change: Change) -> String {
-  let before = pin_to_row(change.previous)
-  let after = change.found
-
-  string.join(
-    [
-      "pin-change-v1",
-      before.name,
-      before.record,
-      before.vouched_by,
-      int.to_string(before.pinned_at),
-      name_to_string(after.name),
-      encode(after.record),
-      vouching_text(after.vouched_by),
-    ],
-    "\n",
-  )
-}
-
-/// Records that the operator approved a change, given the text that was
-/// stored when the change was shown.
-///
-/// Call this only after the operator has said yes, and only with stored
-/// text. Text made from the change being accepted would approve whatever the
-/// latest lookup found, which is what this type exists to prevent.
-///
-/// ## Examples
-///
-/// ```gleam
-/// name_record.approve(stored_text)
-/// // -> Approval
-/// ```
-pub fn approve(shown: String) -> Approval {
-  Approval(text: shown)
-}
-
-/// Accepts a change if it is exactly the one that was approved. This is the
-/// only way from a change to a pin, and it has no effect on whether the web
-/// origin may be contacted.
-///
-/// ## Examples
-///
-/// ```gleam
-/// name_record.accept_change(change, approval, now)
-/// // -> Ok(PinWrite(replaces: Some(previous), pin:))
-/// ```
-pub fn accept_change(
-  change: Change,
-  approval: Approval,
-  at: Instant,
-) -> Result(PinWrite, ApprovalError) {
-  case approval.text == change_text(change) {
-    True -> Ok(PinWrite(Some(change.previous), Pin(change.found, at)))
-    False -> Error(DifferentChange)
-  }
+pub fn change_id(change: Change) -> String {
+  change.id
 }
 
 /// The name a pin is for.
@@ -898,8 +1040,8 @@ pub fn pin_vouched_by(pin: Pin) -> VouchedBy {
   pin.accepted.vouched_by
 }
 
-/// When a pin was made. An update makes a new pin, so this is when the
-/// whole pin was last accepted, and its key may be older.
+/// When the whole pin was last accepted. It does not say how long the key
+/// has been in use.
 ///
 /// ## Examples
 ///
@@ -917,7 +1059,7 @@ pub fn pin_date(pin: Pin) -> Instant {
 ///
 /// ```gleam
 /// name_record.pin_to_row(pin)
-/// // -> PinRow("agents@example.com", "pondline:v=1;...", "dnssec", 1_800_000_000)
+/// // -> PinRow("agents@example.com", "pondline:v=1;...", "dnssec", 1_800_000_000, 1)
 /// ```
 pub fn pin_to_row(pin: Pin) -> PinRow {
   PinRow(
@@ -925,6 +1067,7 @@ pub fn pin_to_row(pin: Pin) -> PinRow {
     record: encode(pin.accepted.record),
     vouched_by: vouching_text(pin.accepted.vouched_by),
     pinned_at: pin.pinned_at.unix_seconds,
+    revision: pin.revision,
   )
 }
 
@@ -950,6 +1093,7 @@ pub fn pin_from_row(row: PinRow) -> Result(Pin, PinRowError) {
   use <- bool.lazy_guard(encode(record) != row.record, fn() {
     Error(BadPinRecord)
   })
+  use <- bool.guard(row.revision < 1, Error(BadPinRevision))
 
   // Only the two spellings that `vouching_text` writes are read.
   use vouched_by <- result.map(case row.vouched_by {
@@ -961,6 +1105,7 @@ pub fn pin_from_row(row: PinRow) -> Result(Pin, PinRowError) {
   Pin(
     accepted: Finding(name:, record:, vouched_by:),
     pinned_at: Instant(unix_seconds: row.pinned_at),
+    revision: row.revision,
   )
 }
 

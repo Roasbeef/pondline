@@ -31,8 +31,8 @@
 //// one of them and is never hidden.
 ////
 //// This permission and the approval of a pin change are separate. The policy
-//// decides whether the origin may be asked. `name_record.Approval` decides
-//// whether what was found may replace the pin. Neither type can stand in for
+//// decides whether the origin may be asked. A `name_record.ChangeId`
+//// approves one change to the pin. Neither type can stand in for
 //// the other, so a caller reads each from its own flag and passes each to
 //// its own function. A pin by the web origin does not allow the next
 //// request to contact the origin.
@@ -332,7 +332,7 @@ pub type OriginFailure {
 
   /// An exit does not accept the name's domain as a host, because its last
   /// label has no letter in it. `name_record.parse_name` refuses a last
-  /// label that is all digits, but not one such as `1-2`. No web stream was
+  /// label that is a number, but not one such as `1-2`. No web stream was
   /// opened.
   NotAnOrigin
 

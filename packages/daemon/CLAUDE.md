@@ -585,8 +585,8 @@ table.
   Under `DnssecOnly` it never contacts the origin or reads the certificate
   file, and returns `FallbackNotAllowed` with every resolver's failure. The
   policy is one request's permission, so it is an argument with no default
-  and never part of `Config`. It is separate from `name_record.Approval`,
-  which accepts a pin change. Read each from its own flag.
+  and never part of `Config`. It is separate from `name_record.ChangeId`,
+  which approves one pin change. Read each from its own flag.
   `from_chain(trust, name, bytes)` verifies a chain the operator supplies.
   `Trust` has nothing that can open a stream, so that call cannot reach a
   network or fall back.

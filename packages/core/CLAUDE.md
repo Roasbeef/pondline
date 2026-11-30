@@ -150,7 +150,8 @@ cryptographer has reviewed this code.
 - `core/name_record` (ADR-017, spec §4.1): `Name` (made only by
   `parse_name`; one lowercase LDH user label, a lowercase ASCII domain that
   is not `onion` or under it, has at least two labels, and whose last label
-  is not all digits), `owner_name`
+  is not a number, meaning all digits, or `0x` and zero or more hex
+  digits), `owner_name`
   (`<user>.user._pondline.<domain>`, at most 255 bytes in wire form),
   `Record` (an onion address, a port, an intro queue id and a `KeyHash`,
   so a non-onion mailbox is unrepresentable), the line
@@ -159,16 +160,20 @@ cryptographer has reviewed this code.
   well-known document (`decode_well_known`: the line and one final
   newline), and the pin rules. The decoder works on bytes, never
   graphemes.
-- The pins in `core/name_record`: `check_pin(pin, finding, at)` compares a
-  `Finding` (name, record, `DnssecVouched` or `WebOriginVouched`) with the
-  name's `Pin`. The result is `FirstContact`, `SameRecord`, `Updated` or
-  `NeedsApproval(change)`. A `Change` has a non-empty `Causes`, and becomes a
-  pin only through `accept_change(change, approval, at)`. The approval is
-  made by `approve` from the `change_text` that was stored when the change
-  was shown. A `PinWrite` holds the pin to store and the one it replaces, so
-  that a store can compare and swap in the same transaction as its own
-  decision. `pin_to_row` and `pin_from_row` are the stored form. The module
-  doc has the whole table.
+- The pins in `core/name_record`: `check_pin(sha256, pin, finding,
+  approval, at)` compares a `Finding` (name, record, `DnssecVouched` or
+  `WebOriginVouched`) with the name's `Pin`, and takes the identifier the
+  operator typed, or `None`. Any change to the record needs approval,
+  whoever vouches for it, and so does a move from DNSSEC to the web origin.
+  The result is `FirstContact`, `SameRecord`, `Updated` (only the same record
+  moving from the web origin to DNSSEC), `Approved`, or
+  `NeedsApproval(change, given)`. An identifier that nothing needed is
+  `ApprovalNotNeeded`. A `Change` has a non-empty `Causes` and an identifier
+  (`change_id`): the SHA-256 of its canonical text in hex, as text. A
+  `ChangeId` comes only from `parse_change_id`. A `PinWrite` holds the pin to
+  store and the one it replaces, for a compare-and-swap in the transaction
+  that commits the request. `pin_to_row` and `pin_from_row` are the stored
+  form. The module doc has the whole table and the text's layout.
 - `core/intro_pow` (ADR-017, profile §13): `epoch`, `challenge(hmac,
   mailbox_secret, queue, epoch)`, `verify(sha256, ...)` and `solve(sha256,
   ...)` for the hashcash over SHA-256 that admits an intro append. They
@@ -369,14 +374,22 @@ None. `core` sends no messages and owns no processes.
   RRset, and an owner name that mirrors BIP 353 (`.user._pondline.`).
   Mutation-checked in `test/core/name_record_test.gleam`. Never cut a
   record's newline with a grapheme function: CR LF is one grapheme.
-- A pin that needs approval cannot become an accepted one without it.
-  `Pin`, `Change` and `Approval` are opaque. A pin is made only by
-  `check_pin`, by `accept_change`, or by `pin_from_row` from a stored row,
-  so never build a row from a lookup. An approval is for one exact change:
-  the whole pin with its date, and the whole finding. Make it from stored
-  text, never from the change being accepted. No cause hides another, and
-  all 32 combinations are tested. The permission to use the web origin is
-  `resolver.OriginPolicy`, which is separate, and neither grants the other.
+- A pin change that needs approval cannot become a pin without the
+  operator's identifier. `Pin`, `Change` and `ChangeId` are opaque. Only
+  `check_pin` turns a finding into a pin. `pin_from_row` reads back a stored
+  one, so never build a row from a lookup. An identifier matches one exact
+  change, on the whole hash of the old pin (its date and revision included)
+  and the new finding. Make a `ChangeId` only from what the operator typed.
+  The types cannot enforce that, because `change_id`'s text can be parsed.
+  No cause hides another, and all 32 combinations are tested. The permission
+  to use the web origin is `resolver.OriginPolicy`, which is separate, and
+  neither grants the other.
+- A pin's revision is 1 at first contact and rises by one each time the pin
+  is replaced, so no two pins of a name are equal while it keeps one.
+  Compare the whole pin, the revision included, in the compare-and-swap. A
+  date is not enough: it is in whole seconds, and a clock can be set back. A
+  pin could then move away and back, and an old identifier or `PinWrite`
+  would work again. Deleting a pin or restoring a backup resets this.
 - A proof of work is judged on the leading bits of byte 0 downward, within
   16 to 28 bits, over the label, queue, challenge, request digest and
   nonce in that order; the challenge is checked against an independent
