@@ -248,7 +248,7 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    returned. An idempotency key (`KeyedSend`, ADR-011) commits its
    `send_keys` row in the same transaction, so a retry after a lost answer
    queues nothing new.
-4. **Dispatch.** The scheduler's `dispatch` (`daemon/scheduler.gleam:448`)
+4. **Dispatch.** The scheduler's `dispatch` (`daemon/scheduler.gleam:454`)
    reads due rows through `engine.due_outbox`, skips rows already in
    flight, and starts one weft run for the batch with `limit`
    `max_in_flight` (8) and `deadline` `send_deadline_ms` (130_000). The
@@ -406,7 +406,7 @@ rather than by a recovery routine.
 
 Both SQLite files use `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`
 and `checkpoint_fullfsync=ON` (`daemon/store.gleam:528`,
-`mailbox/store.gleam:340`), so a commit that returned is on disk. The table
+`mailbox/store.gleam:401`), so a commit that returned is on disk. The table
 lists where a crash can land and what finds the work afterwards.
 
 | Crash or loss point | Durable state at that moment | What resumes the work |

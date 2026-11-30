@@ -489,7 +489,8 @@ rendezvous and payer privacy stay open.
 | --- | --- | --- | --- |
 | Pending requests per intro queue | `max_pending_intro_requests` | 256 | At the padded size below this is 1 MiB per name at the mailbox and at the named daemon. An operator reviewing daily who sees more than 256 in a day is being flooded, and the rate below cannot reach it in under four hours. |
 | Admitted appends per hour per name | `max_intro_appends_per_hour` | 60 | One a minute sustained. Postage prices each append; this caps what any amount of postage can buy. Counted at the mailbox over a sliding hour per intro queue, and an append past it is `QuotaExceeded` before any postage is checked. |
-| Intro request on the wire | `max_intro_request_bytes` | 4 096 | The smallest padding bucket. The request is 2 169 bytes (below), so every request is one bucket and its size says nothing. |
+| Intro request as stored | `max_intro_request_bytes` | 4 096 | The smallest padding bucket, which the mailbox pads to when it stores a request and charges to the queue. On the wire every request is exactly 2 169 bytes (`intro_request_bytes`), so its size says nothing. |
+| Admission window | `intro_window_seconds` | 3 600 | The hour the rate is counted over, and how long an admission row is kept. It must be longer than two challenge epochs. |
 | Sealed plaintext, padded | `intro_plaintext_bytes` | 512 | Ticket (length byte and at most `max_ticket_bytes`), deadline (8), description (2-byte length and at most `max_description_bytes`) is at most 459 bytes, padded to one fixed length. |
 | Intro key document | `intro_key_bytes` | 1 601 | Version, X25519 public key, ML-KEM-1024 encapsulation key. |
 | Intro key documents held per queue | `max_intro_keys` | 2 | The current key and, during a rotation, its predecessor. |
@@ -500,7 +501,7 @@ rendezvous and payer privacy stay open.
 | DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | Three chains from a TXT record to the root, captured on 2026-11-29, are 2.5 to 4.0 KiB, the all-RSA one the largest; a fourth, the keys of an Ed25519 zone with no TXT record, is 2.2 KiB. Each crosses three zones. Eight times the largest leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
 | Chain depth | `max_dnssec_zones` | 8 | Zone cuts from the name to the root, root included. |
 | Signature verifications per chain | `max_dnssec_verifications` | 64 | Eight zones have at most 16 RRsets, so four attempts each. Key tags can collide, and without a cap a chain can force a verification for every pair of key and signature (KeyTrap, CVE-2023-50387). Each zone's keys are authenticated once, whatever the number of signatures that name them, so the work does not multiply with depth. |
-| Proof-of-work difficulty | `min_intro_pow_bits`, `max_intro_pow_bits` | 16, 28 | The mailbox picks a difficulty in this range per intro queue; a requester refuses a challenge above the maximum, so a mailbox cannot demand unbounded work. Solve times are to be measured when the solver lands; the expected work is 2^16 to 2^28 hashes. |
+| Proof-of-work difficulty | `min_intro_pow_bits`, `max_intro_pow_bits` | 16, 28 | The mailbox picks a difficulty in this range per intro queue; a requester refuses a challenge above the maximum, so a mailbox cannot demand unbounded work. The expected work is 2^16 to 2^28 hashes. A new queue gets 22 bits (`intro_pow_bits`). At the rate measured on one laptop core, about three million hashes a second, that is 1.3 seconds on average and 85 seconds at 28 bits. |
 | Proof-of-work challenge epoch | `intro_challenge_seconds` | 600 | The mailbox accepts the current and the previous epoch's challenge, so work must be spent within twenty minutes of the fetch. |
 | Well-known document | `max_well_known_bytes` | 1 024 | The record line and a newline, with headroom. |
 
@@ -557,9 +558,8 @@ with it.
 connection to a Lightning node today, and adding one is its own change
 with its own ADR. The first release admits intro appends by proof of
 work only. The wire leaves room: `IntroAppend` carries an admission field
-whose only v1 variant is the proof, a mailbox that wants payment answers
-`PaymentRequired` with the L402 challenge, and a daemon that cannot pay
-reports that to its operator. Postage by L402 lands when the daemon can
+whose only v1 variant is the proof, so a paid admission can be added as another.
+The refusal that carries an L402 challenge is added with it. Postage by L402 lands when the daemon can
 pay, at the integration point Appendix A.1 already fixes.
 
 **The well-known document is the record line.** The fallback serves
@@ -602,7 +602,7 @@ own rules to the set.
 
 | Operation | Authority | Purpose |
 | --- | --- | --- |
-| `CreateQueue` with `mode = intro` | provisioning grant | An intro queue: no append capability is issued. |
+| `CreateIntroQueue` | provisioning grant | An intro queue. It is a separate request with no append capability field, so nothing can give an intro queue one. |
 | `PutIntroKey` | the queue's admin capability | Store the key documents (one or two). |
 | `GetIntroKey` | none | The key documents, the current challenge and the difficulty. |
 | `IntroAppend` | admission (a proof of work in v1) | Append one request, bounded by the limits above, with a retention deadline no later than the request's own and within `invitation_window_seconds`. |
@@ -658,3 +658,45 @@ necessary. Both bindings stay, for the computational argument the model
 cannot check. The model does not cover the pin, how a record is vouched
 for, deadlines, the proof of work, a collision of key prefixes, crashes,
 or single redemption.
+
+**What building the mailbox established.** The order of the checks, the
+answers and the time floor are in spec §6.2.
+
+- **The window alone did not stop a proof being spent twice.** A clock
+  that jumps ahead lets the mailbox delete an admission row. When the
+  clock is set back, the old challenge is valid again and nothing records
+  that its proof was spent. The stored time floor prevents that. While the
+  clock is behind the floor, the challenge stays the same, so it can be
+  accepted for more than 20 minutes of real time. A jump ahead can also
+  admit more than 60 requests in one real hour. Admissions made while the
+  clock is ahead keep counting until the clock passes them by an hour, so
+  sixty of them close the queue until then.
+- **The proof of work does not stop one sender from taking every slot.**
+  Sixty proofs at 22 bits are about 80 seconds of one laptop core. For
+  that each hour, a sender can take the name's whole hourly rate, and
+  everyone else gets `QuotaExceeded`. An acknowledgement frees a pending
+  place but not an hourly one. If the operator does not decide, a sender
+  that uses 24-hour deadlines fills all 256 pending places in just over
+  four hours. Even at 28 bits, sixty proofs are about 85 minutes of that
+  core an hour, so two cores are enough, and each honest requester waits
+  85 seconds on average. No difficulty in the range fixes this. The limits
+  protect the mailbox and the named daemon, not a stranger's access. A
+  price in money is the remedy this record has, which is a reason to build
+  L402. Until then a published name can be closed cheaply to new
+  requests. Existing relationships are not affected.
+- **Recreating a queue forgets its admissions.** A queue deleted and
+  created again under the same identifier accepts a spent proof once more
+  while its challenge lives. That needs the queue's admin capability and
+  unused allowance, so a stranger cannot do it. Restoring a backup from
+  before the admission has the same effect. Both are accepted.
+- **Whoever copies the mailbox's database can compute its challenges in
+  advance**, because `mailbox_secret` is stored as it is. "Cannot be
+  precomputed" above holds only against everyone else. The secret grants
+  no authority, and the rate still applies.
+- **A refused append takes the mailbox's one write lock**, because the
+  checks share a transaction with the insert. It writes nothing, and costs
+  at most one hash of the request, two HMACs and two proof hashes.
+- **The daemon must allow for clocks that differ.** A requester whose
+  clock is ahead and that asks for the full 24 hours gets `BadDeadline`,
+  so it needs the slack or the shorter offers of ADR-008. A known request
+  keeps its first deadline, so a shorter first offer cannot be extended.

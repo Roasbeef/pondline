@@ -215,15 +215,15 @@ nine states:
 6. The dispatch that ends `close` starts row 1 in run 1's recycled slot
    while run 2 is still sending it, and `NoDoubleSend` fails.
 
-With the current `close` (`close` at `scheduler.gleam:697`, its filter on
-`Sending(sink:)` at `scheduler.gleam:701`), step 5 releases only run 1's
+With the current `close` (`close` at `scheduler.gleam:703`, its filter on
+`Sending(sink:)` at `scheduler.gleam:707`), step 5 releases only run 1's
 own `Sending` claims, and row 1 stays with run 2.
 
 `SchedulerMutBatchOwner` and `SchedulerMutAnyEnd` find a shorter path to
 the same hazard, with no failed record at all: a run whose deadline reports
 `NeverStarted` for both rows. The first `NeverStarted` deletes row 1's
 claim and the dispatch that follows puts row 1 into a newer run (in
-`conclude`, the `Unattempted` arm at `scheduler.gleam:683`); the old run's end
+`conclude`, the `Unattempted` arm at `scheduler.gleam:689`); the old run's end
 marker then releases row 1 although the newer run holds it. The per-run
 claim closes this path too, which the comments did not mention.
 
@@ -286,18 +286,18 @@ mirrors, with its line. The tables below give the same map, against main at
 
 | Model step | Code |
 |---|---|
-| `Handle`, Tick | the Tick arm of `handle` (`scheduler.gleam:406`): `release_held` (`scheduler.gleam:535`), `retransmit_due` (`scheduler.gleam:417`), then `dispatch` |
-| `Handle`, Nudge | the Nudge arm of `handle` (`scheduler.gleam:405`) |
-| `Handle`, Finished | the `Finished` arm (`scheduler.gleam:407`), for the `Finished` an expired row is sent (`scheduler.gleam:469`) |
-| `Handle`, outcome with an attempt | `settle` (`scheduler.gleam:618`), `settlement` (`scheduler.gleam:649`), `conclude` (`scheduler.gleam:674`), `finish` (`scheduler.gleam:716`) |
-| `Handle`, outcome NeverStarted | in `conclude`, the `Unattempted` arm (`scheduler.gleam:683`): the claim is deleted whatever it is |
-| `Handle`, end or lost marker | `settle`'s `AllDelivered` and `RunLost` arms (`scheduler.gleam:640`), `close` (`scheduler.gleam:697`) |
+| `Handle`, Tick | the Tick arm of `handle` (`scheduler.gleam:412`): `release_held` (`scheduler.gleam:541`), `retransmit_due` (`scheduler.gleam:423`), then `dispatch` |
+| `Handle`, Nudge | the Nudge arm of `handle` (`scheduler.gleam:411`) |
+| `Handle`, Finished | the `Finished` arm (`scheduler.gleam:413`), for the `Finished` an expired row is sent (`scheduler.gleam:475`) |
+| `Handle`, outcome with an attempt | `settle` (`scheduler.gleam:624`), `settlement` (`scheduler.gleam:655`), `conclude` (`scheduler.gleam:680`), `finish` (`scheduler.gleam:722`) |
+| `Handle`, outcome NeverStarted | in `conclude`, the `Unattempted` arm (`scheduler.gleam:689`): the claim is deleted whatever it is |
+| `Handle`, end or lost marker | `settle`'s `AllDelivered` and `RunLost` arms (`scheduler.gleam:646`), `close` (`scheduler.gleam:703`) |
 | `Handle`, restart | `supervised` (`scheduler.gleam:268`), `builder` with `continuing(Tick)` (`scheduler.gleam:287`) |
-| `Dispatch` operator | `dispatch` (`scheduler.gleam:448`), reading `due_outbox` (`scheduler.gleam:453`), and `start_batch` (`scheduler.gleam:484`) |
-| `Finish` macro | `finish` (`scheduler.gleam:716`), whose `Held` insert is at `scheduler.gleam:747`; `record_send` (`engine.gleam:1523`), `answer` (`engine.gleam:430`) |
-| `Run`, complete | `send_row` (`scheduler.gleam:551`) and `classify` (`scheduler.gleam:338`); `Crashed` and `Failed` settle as Transient (`settlement`, `scheduler.gleam:649`) |
+| `Dispatch` operator | `dispatch` (`scheduler.gleam:454`), reading `due_outbox` (`scheduler.gleam:459`), and `start_batch` (`scheduler.gleam:490`) |
+| `Finish` macro | `finish` (`scheduler.gleam:722`), whose `Held` insert is at `scheduler.gleam:753`; `record_send` (`engine.gleam:1523`), `answer` (`engine.gleam:430`) |
+| `Run`, complete | `send_row` (`scheduler.gleam:557`) and `classify` (`scheduler.gleam:338`); `Crashed` and `Failed` settle as Transient (`settlement`, `scheduler.gleam:655`) |
 | `Run`, end | the relay's `AllDelivered` after the scope's `Done` (`start_relayed` in weft) |
-| `Run`, deadline | `send_batch` (`scheduler.gleam:512`) with `weft.deadline`: running tasks are `Abandoned` |
+| `Run`, deadline | `send_batch` (`scheduler.gleam:518`) with `weft.deadline`: running tasks are `Abandoned` |
 | `Run`, early deadline | `NeverStarted`, spent from the run-fault budget |
 | `Run`, lost | `RunLost`, spent from the run-fault budget |
 | `Timer` | `builder`'s `actor.periodic` (`scheduler.gleam:292`) |
@@ -315,8 +315,8 @@ mirrors, with its line. The tables below give the same map, against main at
 | `Worker`, unacked | `ack_pending` (`fetcher.gleam:380`), `unacked` (`engine.gleam:1542`) |
 | `Worker`, call | `acknowledge` (`fetcher.gleam:403`), the mailbox `Ack` |
 | `Worker`, mark | `mark_acked` (`engine.gleam:1557`), then `ack_pending` repeats |
-| `Worker`, fetch | `fetch_batch` (`fetcher.gleam:435`) |
-| `Worker`, process | `process_batch` (`fetcher.gleam:464`), `process` (`engine.gleam:1037`); a repeat's `repeat` (`engine.gleam:1095`) and a poison envelope's `attempt` (`engine.gleam:1112`) |
+| `Worker`, fetch | `fetch_batch` (`fetcher.gleam:437`) |
+| `Worker`, process | `process_batch` (`fetcher.gleam:468`), `process` (`engine.gleam:1037`); a repeat's `repeat` (`engine.gleam:1095`) and a poison envelope's `attempt` (`engine.gleam:1112`) |
 | `Worker`, abandon | `start_run` (`fetcher.gleam:334`) with its deadline, and `RunLost`, both read by `step_result` (`fetcher.gleam:352`) as a failed step |
 | `Timer` | the state timeout armed in `failed` (`fetcher.gleam:319`) |
 | `Manager` | `reconcile` (`fetch_manager.gleam:150`) and `draining_inboxes` (`engine.gleam:1478`) |
@@ -549,11 +549,11 @@ reservation, not the start, is the gate.
 
 | Name | Kind | Statement | Code |
 |---|---|---|---|
-| `FirstClaimStands` | invariant | A stored slot stays bound to the first party that claimed it, and no request is ever served to a party of neither side. | `claim_rendezvous` (`mailbox/service.gleam:1141`), `repeat_claim` (`mailbox/service.gleam:1218`), the `IS NULL` guard of `ClaimRendezvous`, `find_side` (`mailbox/service.gleam:1410`) |
-| `PlateUnique` | invariant | No two stored slots share a nameplate, so no two live ones do. | the purge at the top of `place_rendezvous` (`mailbox/service.gleam:964`), `draw_nameplate` (`mailbox/service.gleam:1087`) with `nameplate_taken` (`mailbox/service.gleam:1117`), and the schema's `UNIQUE` |
-| `LiveCap` | invariant | At most `Cap` slots are live. | `admit_rendezvous` (`mailbox/service.gleam:1023`) and `max_live_rendezvous` (`core/limits.gleam:209`) |
+| `FirstClaimStands` | invariant | A stored slot stays bound to the first party that claimed it, and no request is ever served to a party of neither side. | `claim_rendezvous` (`mailbox/service.gleam:1229`), `repeat_claim` (`mailbox/service.gleam:1306`), the `IS NULL` guard of `ClaimRendezvous`, `find_side` (`mailbox/service.gleam:1498`) |
+| `PlateUnique` | invariant | No two stored slots share a nameplate, so no two live ones do. | the purge at the top of `place_rendezvous` (`mailbox/service.gleam:1052`), `draw_nameplate` (`mailbox/service.gleam:1175`) with `nameplate_taken` (`mailbox/service.gleam:1205`), and the schema's `UNIQUE` |
+| `LiveCap` | invariant | At most `Cap` slots are live. | `admit_rendezvous` (`mailbox/service.gleam:1111`) and `max_live_rendezvous` (`core/limits.gleam:209`) |
 | `NoUseAfterExpiry` | invariant | No claim, send, fetch or close is served on a slot past its expiry, whether or not the sweep has run. | `RendezvousById` and `RendezvousByNameplate`, which filter on `expires_at >= now`, behind `find_side` and `claim_rendezvous` |
-| `MessagesStayInSlot` | invariant | No fetch returns a message filed in another generation of the slot under that identifier. | `ON DELETE CASCADE` on `rendezvous_messages`, with `PRAGMA foreign_keys=ON` (`mailbox/store.gleam:344`) |
+| `MessagesStayInSlot` | invariant | No fetch returns a message filed in another generation of the slot under that identifier. | `ON DELETE CASCADE` on `rendezvous_messages`, with `PRAGMA foreign_keys=ON` (`mailbox/store.gleam:405`) |
 | `RunsEnd` | liveness | With the inviters, the joiner and the clock weakly fair, every run ends, paired or not. | every wait's `Gone` (`fetch_once`, `judge_send`) and the slot's expiry |
 | `TypeOK` | invariant | The state has the declared types. | |
 

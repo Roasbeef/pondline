@@ -384,7 +384,7 @@ a fault caused is still a stall when liveness reads it.
 
 Determinism is checked by `sim.double_run`, which runs a seed twice and compares
 snapshots: the event trace, op outcomes, sorted log lines, and a digest of each
-row of the listed tables. The list (`sim/runner.gleam:2077`) holds nine daemon
+row of the listed tables. The list (`sim/runner.gleam:2085`) holds nine daemon
 tables and six mailbox tables, `rendezvous_failures`, `rendezvous` and
 `rendezvous_messages` among them. `fingerprints`, `incidents`, `attempts`,
 `send_keys` and `blobs` are not in it, so a divergence only those tables show

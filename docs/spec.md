@@ -385,6 +385,7 @@ Unknown required features fail closed. Unknown optional fields must not grant au
 | `ClaimRendezvous` | *Added by ADR-016.* Bind a second side's read and append capabilities to the unclaimed live slot a nameplate names, and learn the slot's identifier. |
 | `RendezvousSend` / `RendezvousFetch` | *Added by ADR-016.* Store one numbered message for the other side; return the other side's messages past an index, optionally waiting for one. |
 | `CloseRendezvous` | *Added by ADR-016.* Delete the slot and its messages; either side may. |
+| `CreateIntroQueue` | *Added by ADR-017.* Allocate an intro queue within a provisioning allowance, with read and admin capabilities only. |
 | `PutIntroKey` | *Added by ADR-017.* Store an intro queue's key documents (the current one and, during a rotation, its predecessor) under the queue's admin capability. |
 | `GetIntroKey` | *Added by ADR-017.* Unauthenticated: return an intro queue's key documents, the current proof-of-work challenge and the queue's difficulty. |
 | `IntroAppend` | *Added by ADR-017.* Append one sealed request to an intro queue, admitted by postage instead of a capability. |
@@ -401,9 +402,22 @@ Unknown required features fail closed. Unknown optional fields must not grant au
 
 `CloseRendezvous` is authorized by either side's read capability, deletes the slot with its messages, and ends both sides' waiting fetches. A second close finds no slot and is `Unauthorized`.
 
-*Added by ADR-017.* An **intro queue** is created by `CreateQueue` in intro mode under a provisioning allowance. It has admin and read capabilities like any queue and no append capability. `Fetch` and `Ack` on it are unchanged. `GetIntroKey` answers a fixed-size response whatever is asked: the key documents, the challenge for the current epoch (crypto profile §13), and the difficulty, which the mailbox sets per queue within the bounds of §11.3. It keeps no per-challenge state. A queue that does not exist, or is not an intro queue, answers the same `Unauthorized`.
+*Added by ADR-017.* An **intro queue** is created by `CreateIntroQueue` under a provisioning allowance. The request has no append capability to give, and `Append` and `PutBlob` on an intro queue are `Unauthorized`. `Fetch`, `Ack` and `DeleteQueue` are unchanged; deleting the queue deletes its keys and admission rows. The mailbox sets the queue's difficulty when it creates the queue (§11.3).
 
-`IntroAppend` carries the queue identifier, the request (exactly the length the crypto profile's §13 fixes), a retention deadline and an admission. It carries no envelope identifier. The mailbox derives it as the first 16 bytes of the request's SHA-256, so the same bytes are always the same envelope and one proof cannot admit them under many identifiers. For each admitted append the mailbox keeps a row with the request's full digest and the time, even after the envelope is acknowledged or expires, until it leaves the hourly window. The hourly rate counts these rows. The window is longer than the life of a challenge, so a proof cannot be spent again once its envelope is gone. In v1 the only admission is a proof of work: a nonce over the queue, a challenge from the current or the previous epoch and the request's digest, meeting the queue's difficulty. A mailbox that wants payment instead answers `PaymentRequired` with an L402 challenge (Appendix A.1). The mailbox checks, in order: the request's size; whether the request is already stored or has an admission row in the window, which answers as before, storing nothing and leaving the first deadline in place, without any further check, so a retry whose first answer was lost succeeds even after its challenge has expired; the per-queue hourly rate and the pending bound (§11.3), refusing with `QuotaExceeded` before any postage is examined; the deadline, which must be no later than `invitation_window_seconds` from now; then the admission. The same envelope with the same request bytes is admitted once, whatever its nonce (§6.4), so a requester whose append was never stored may solve a fresh challenge for the same bytes; a different digest under the same derived identifier is a `Conflict`. These checks, the admission row and the stored envelope are one transaction. The mailbox cannot open a request and keeps none past its deadline.
+`GetIntroKey` answers the key documents, the current challenge and the difficulty. A successful answer has one size whether there are one or two documents, and the mailbox stores nothing per challenge. A missing queue, an ordinary queue and an intro queue that has no key yet all answer `Unauthorized`.
+
+`IntroAppend` carries the queue identifier, the request, a retention deadline and an admission, and no envelope identifier. The mailbox derives that as the first 16 bytes of the request's SHA-256, so one proof cannot admit the same bytes under many identifiers. In v1 the only admission is a proof of work, a nonce. The mailbox tries it against the current and the previous epoch's challenge. Payment by L402 (Appendix A.1) is not built and has no wire form yet. The first check that fails is the answer:
+
+1. The request is exactly `intro_request_bytes` long, or `Malformed`. This depends on the request alone, so it reveals nothing about a queue.
+2. The queue is an intro queue that has a key, or `Unauthorized`.
+3. If the mailbox already knows the request from its envelope, a tombstone or an admission row in the window, it answers with the first receipt and the first deadline. It stores nothing, counts nothing and wakes no waiting fetch, and it needs no valid proof. A different full digest under the same identifier is a `Conflict`.
+4. The queue has room under the hourly rate, the pending bound (§11.3) and its byte quota, or `QuotaExceeded`.
+5. The deadline is after now and at most `invitation_window_seconds` away, or `BadDeadline`.
+6. The proof is valid, or `BadAdmission`. The requester then fetches a new challenge and solves it for the same bytes.
+
+Steps 2 to 6, the admission row and the stored envelope are one transaction. The request is padded to its bucket only when it is stored; the receipt's digest covers the bytes before padding, and whoever fetches the request removes the padding before opening it. The mailbox cannot open a request. It cannot compare the retention deadline with the one sealed inside either, so the requester must keep it no later than that one.
+
+An **admission row** holds an admitted request's full digest, accepted deadline and time. It outlives the envelope until it is `intro_window_seconds` old, and the hourly rate counts these rows. The window is longer than the two epochs in which a proof can be spent. That is not enough if the mailbox's clock jumps ahead and is then set back, because the row could be deleted while its challenge becomes current again. The mailbox therefore keeps a **time floor**. Deleting rows raises the floor, in the same transaction, to the time when the newest deleted row left the window. Epochs and the window use the later of the clock and the floor. Deadlines and the pending bound use the clock alone.
 
 The network binding should translate into typed domain commands. Storage logic must not depend on HTTP objects.
 
@@ -834,11 +848,12 @@ These are engineering starting points, not measured optimal values.
 | Rendezvous message | At most 2048 bytes (`max_rendezvous_body_bytes`), at most 4 per side (`max_rendezvous_messages`) (ADR-016) |
 | Live rendezvous slots | At most 4 per provisioning grant (`max_grant_rendezvous`) and 1000 per mailbox (`max_live_rendezvous`) (ADR-016) |
 | Confirmation failures per rendezvous endpoint | 3 (`max_rendezvous_failures`) within 24 hours (`rendezvous_failure_window_seconds`), then codes are refused there; enforced by the daemon (ADR-016) |
-| Intro queue | At most 256 pending requests (`max_pending_intro_requests`) and 60 admitted appends per sliding hour (`max_intro_appends_per_hour`) per intro queue; every request is 2169 bytes (`intro_request_bytes`) padded to the 4 KiB bucket (ADR-017) |
+| Intro queue | At most 256 pending requests (`max_pending_intro_requests`) and 60 admitted appends per sliding hour (`max_intro_appends_per_hour`) per intro queue; every request is 2169 bytes on the wire (`intro_request_bytes`) and stored padded to the 4 KiB bucket (ADR-017) |
 | Intro key | 1601-byte documents (`intro_key_bytes`), at most 2 per queue (`max_intro_keys`); a rotated-out key is kept 48 hours (`intro_key_overlap_seconds`) (ADR-017) |
 | Name record | At most 255 bytes (`max_name_record_bytes`), printed with a 1-hour TTL (`name_record_ttl_seconds`), TTLs over 24 hours flagged (`max_name_record_ttl_seconds`); the well-known document at most 1024 bytes (`max_well_known_bytes`) (ADR-017) |
 | DNSSEC chain | At most 32 KiB (`max_dnssec_chain_bytes`) across at most 8 zones, the root included (`max_dnssec_zones`), costing at most 64 signature verifications in all (`max_dnssec_verifications`) (ADR-017) |
-| Intro proof of work | 16 to 28 leading zero bits (`min_intro_pow_bits`, `max_intro_pow_bits`), challenges good for the current and previous 10-minute epoch (`intro_challenge_seconds`) (ADR-017) |
+| Intro admission window | 1 hour (`intro_window_seconds`), which must stay longer than two challenge epochs (ADR-017) |
+| Intro proof of work | 16 to 28 leading zero bits (`min_intro_pow_bits`, `max_intro_pow_bits`), 22 on every new queue (`intro_pow_bits`), challenges good for the current and previous 10-minute epoch (`intro_challenge_seconds`) (ADR-017) |
 | Initial queue capacity | 64 MiB, with separate message/rate limits |
 | Ratchet work limits | Fixed by the crypto profile; never unbounded |
 
@@ -993,7 +1008,7 @@ Usage limits require durable accounting even when payment authorization can be c
 
 Longer retention must remain compatible with recipient policy and key-retention horizons.
 
-*Added by ADR-017.* An `IntroAppend` is the one mailbox operation admitted by postage with no capability at all: the first step of the flow above is empty, and the entitlement is the postage itself. The rate and pending limits of the intro queue are checked before the postage, so a payment can buy a slot but never more slots than the limits allow, and never the named party's approval. A retried append presents the same envelope and admission and is not charged again. In v1 the admission is a proof of work; L402 is specified here and not built until the daemon can pay, and a mailbox that requires it answers `PaymentRequired` with its challenge.
+*Added by ADR-017.* An `IntroAppend` is the one mailbox operation admitted by postage with no capability at all: the first step of the flow above is empty, and the entitlement is the postage itself. The rate and pending limits of the intro queue are checked before the postage, so a payment can buy a slot but never more slots than the limits allow, and never the named party's approval. A retried append presents the same request, with any nonce, and is not charged again. In v1 the admission is a proof of work. L402 is not built until the daemon can pay, and its wire form comes with it.
 
 ## A.2 Lightning onion messages: non-Tor ingress
 

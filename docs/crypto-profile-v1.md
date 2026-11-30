@@ -739,8 +739,9 @@ length, so the concatenation needs no framing.
 
 `e` and the encapsulation randomness are fresh per seal, so each key and
 nonce is used once. A requester seals once, stores the request, and
-resends exactly those bytes on a retry, because a second seal would be a
-different request under the same envelope identifier (§6.4 of the spec).
+resends exactly those bytes on a retry. The mailbox derives the envelope
+identifier from the request, so a second seal would be another request,
+need its own proof and take another slot (§6.2 of the spec).
 
 ### Plaintext
 
