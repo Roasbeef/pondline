@@ -1,17 +1,19 @@
 -- Queues: their capability hashes and their byte quota. A queue's
 -- envelopes, tombstones, blobs, intro keys and intro admissions go with it
--- through the foreign keys' cascade. intro_difficulty is NULL for an
--- ordinary queue (ADR-017).
+-- through the foreign keys' cascade. kind is 0 for an ordinary queue and 1
+-- for an intro queue, and only an intro queue has postage settings, of
+-- which intro_difficulty is the one there is (ADR-017).
 
 -- name: QueueById :one
 SELECT read_hash, append_hash, admin_hash, created_at, bytes_used,
-       capacity, intro_difficulty
+       capacity, kind, intro_difficulty
 FROM queues WHERE queue_id = ?;
 
 -- name: InsertQueue :exec
 INSERT INTO queues (queue_id, read_hash, append_hash, admin_hash,
-                    created_at, bytes_used, capacity, intro_difficulty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    created_at, bytes_used, capacity, kind,
+                    intro_difficulty)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: DeleteQueue :exec
 DELETE FROM queues WHERE queue_id = ?;

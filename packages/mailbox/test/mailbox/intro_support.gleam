@@ -8,7 +8,9 @@ import core/id.{type Envelope, type Id, type Queue}
 import core/intro_key.{type IntroKey}
 import core/intro_pow
 import core/limits
-import core/mailbox/protocol.{type Response, IntroKeys}
+import core/mailbox/protocol.{
+  type Admission, type Response, IntroKeys, ProofOfWork, UnknownAdmission,
+}
 import core/time.{type Instant}
 import gleam/bit_array
 import gleam/int
@@ -30,14 +32,30 @@ pub fn qb() -> Id(Queue) {
   qid(9)
 }
 
-/// What an `IntroAppend` is made from, its admission as the nonce alone.
+/// What an `IntroAppend` is made from.
 pub type Request {
-  Request(queue: Id(Queue), bytes: BitArray, deadline: Instant, nonce: BitArray)
+  Request(
+    queue: Id(Queue),
+    bytes: BitArray,
+    deadline: Instant,
+    admission: Admission,
+  )
 }
 
-/// Request number `n`, to queue A.
+/// Request number `n`, to queue A, admitted by a proof of work.
 pub fn request(n: Int, deadline: Instant, nonce: BitArray) -> Request {
-  Request(queue: qa(), bytes: bytes_of(n), deadline:, nonce:)
+  Request(
+    queue: qa(),
+    bytes: bytes_of(n),
+    deadline:,
+    admission: ProofOfWork(nonce:),
+  )
+}
+
+/// Request number `n`, to queue A, with an admission of a kind this build
+/// does not know.
+pub fn unfamiliar(n: Int, deadline: Instant) -> Request {
+  Request(..request(n, deadline, <<>>), admission: UnknownAdmission)
 }
 
 /// The bytes of request number `n`: the right length, and its own for each
@@ -129,11 +147,19 @@ pub fn populate(db: Store, path: String) -> Capability(Provision) {
   provision
 }
 
+/// The one offer the mailbox answers at `at`: its challenge and difficulty.
+pub fn offered(db: Store, at: Instant, queue: Id(Queue)) -> #(BitArray, Int) {
+  let assert protocol.IntroKeyServed(
+    offers: [protocol.ProofOfWorkOffer(challenge:, difficulty:)],
+    ..,
+  ) = serve(db, at, protocol.GetIntroKey(queue))
+
+  #(challenge, difficulty)
+}
+
 /// The challenge the mailbox answers at `at`.
 pub fn challenge(db: Store, at: Instant, queue: Id(Queue)) -> BitArray {
-  let assert protocol.IntroKeyServed(challenge:, ..) =
-    serve(db, at, protocol.GetIntroKey(queue))
-  challenge
+  offered(db, at, queue).0
 }
 
 /// A proof at the least difficulty for `bytes` over a challenge. Ten
@@ -170,7 +196,7 @@ pub fn intro_append(asked: Request) -> protocol.Request {
     queue: asked.queue,
     request: asked.bytes,
     retention_deadline: asked.deadline,
-    admission: protocol.ProofOfWork(nonce: asked.nonce),
+    admission: asked.admission,
   )
 }
 
@@ -183,7 +209,7 @@ pub fn admit(
   deadline: Instant,
 ) -> Response {
   let nonce = prove(db, at, queue, n)
-  append(db, at, Request(queue:, bytes: bytes_of(n), deadline:, nonce:))
+  append(db, at, Request(..request(n, deadline, nonce), queue:))
 }
 
 /// The answer a stored request `n` gets.
@@ -279,6 +305,12 @@ pub fn pending_from(
   Nil
 }
 
+/// Runs `body`, and returns its answer with how many times it called
+/// `primitives.sha256` and `primitives.hmac_sha256`. The count covers the
+/// whole VM, so nothing else may be running.
+@external(erlang, "support_ffi", "crypto_calls")
+pub fn crypto_calls(body: fn() -> a) -> #(a, Int, Int)
+
 // ----------------------------------------------------------------- raw SQL
 
 /// Sets a queue's difficulty. The mailbox has no operation for it.
@@ -321,6 +353,32 @@ pub fn inserted(path: String) -> Int {
     path,
     "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'envelopes'",
   )
+}
+
+/// Whether the database takes these statements, run through a connection of
+/// their own. Closing it undoes a transaction that a refusal left open.
+pub fn accepts(path: String, statements: String) -> Bool {
+  let assert Ok(other) = sqlight.open(path)
+  let outcome = sqlight.exec(statements, on: other)
+  let assert Ok(Nil) = sqlight.close(other)
+
+  case outcome {
+    Ok(Nil) -> True
+
+    // Anything but a failed constraint means the statement itself is wrong.
+    Error(error) -> {
+      assert list.contains(
+        [sqlight.ConstraintCheck, sqlight.ConstraintNotnull, sqlight.Constraint],
+        error.code,
+      )
+      False
+    }
+  }
+}
+
+/// An identifier as SQL text.
+pub fn sql_id(queue: Id(Queue)) -> String {
+  blob(id.to_bytes(queue))
 }
 
 pub fn execute(path: String, statements: String) -> Nil {

@@ -61,7 +61,7 @@
 //// | 12   | `RendezvousMessages` | 54 rendezvous messages                  |
 //// | 13   | `RendezvousClosed`   | none                                    |
 //// | 14   | `IntroKeyStored` | none                                        |
-//// | 15   | `IntroKeyServed` | 56 intro keys, 62 challenge, 64 difficulty  |
+//// | 15   | `IntroKeyServed` | 56 intro keys, 62 postage offers            |
 ////
 //// ### Field types
 ////
@@ -97,9 +97,8 @@
 //// | 54   | rendezvous messages | sequence of length-prefixed nested streams: 48, 50; at most `max_rendezvous_messages` |
 //// | 56   | intro keys          | `max_intro_keys` slots of `intro_key_bytes`: the current document, then the previous one or zeros |
 //// | 58   | intro request       | exactly `intro_request_bytes`             |
-//// | 60   | admission           | u8 kind, then its body; 1 is a proof of work, body an 8-byte nonce |
-//// | 62   | challenge           | 32 bytes                                  |
-//// | 64   | difficulty          | u8, leading zero bits                     |
+//// | 60   | admission           | u8 postage kind, then a body of at most `max_intro_admission_bytes` |
+//// | 62   | postage offers      | 1 to `max_intro_offers` offers of different kinds, each a u8 postage kind, a u8 length and a body of at most `max_intro_offer_bytes` |
 ////
 //// Kinds 6 and 7 and types 34 to 38 were added by ADR-009, for the sealed
 //// invitation a ticket names. A peer that predates them refuses either
@@ -117,7 +116,7 @@
 //// per-side bound is the mailbox's `QuotaExceeded`, which a malformed
 //// refusal would hide.
 ////
-//// Request kinds 13 to 16, response kinds 14 and 15, types 56 to 64 and
+//// Request kinds 13 to 16, response kinds 14 and 15, types 56 to 62 and
 //// refusal code 9 were added by ADR-017, for intro queues, and an older
 //// peer refuses them the same way. `CreateIntroQueue` reads no append
 //// capability, so one sent to it is an unknown even type and the request
@@ -125,12 +124,32 @@
 //// key documents are two fixed slots rather than a list, so that anyone's
 //// `GetIntroKey` gets an answer of one size. An absent previous document
 //// is all zeros, which cannot be mistaken for one, because a document
-//// begins with its version byte, 1. The admission starts with a kind byte
-//// so that a later kind of postage can share the type number, and a
-//// mailbox that does not know the kind refuses it. The difficulty is not
-//// bounded here, for the reason the index is not: `intro_pow.solve` tells
-//// the operator that a mailbox asks for too much work, which a malformed
-//// response would hide.
+//// begins with its version byte, 1.
+////
+//// ### Postage kinds (inside types 60 and 62)
+////
+//// | Kind | Postage       | Offer body                        | Admission body |
+//// |------|---------------|-----------------------------------|----------------|
+//// | 0    | reserved      | never assigned                    | never assigned |
+//// | 1    | proof of work | challenge (32), u8 difficulty     | nonce (8)      |
+////
+//// A body of a known kind must be exactly that kind's, and anything else is
+//// malformed. Any other kind decodes, within the bounds, as `UnknownOffer`
+//// or `UnknownAdmission`, with its body dropped. A requester can then skip
+//// an offer that was added after it was built and use the one beside it.
+//// A mailbox answers an admission it does not know with `BadAdmission`
+//// when it comes to judge it, and not `Malformed`, because the message is
+//// well formed (ADR-017). These two fields are the exception to the rule
+//// that whatever decodes encodes back to the same bytes.
+////
+//// A queue with no offers could admit nothing, so an empty list is
+//// malformed. Two offers of one kind are malformed too, whether or not the
+//// kind is known, because nothing says which of them to use. A method with
+//// two prices can put both in one body. Kind 0 is never assigned, so that
+//// `UnknownAdmission`, which keeps no kind, has bytes of its own to encode
+//// to. The difficulty is not bounded here, for the reason the index is
+//// not: `intro_pow.solve` tells the operator that a mailbox asks for too
+//// much work, which a malformed response would hide.
 ////
 //// ### Refusal codes (type 32)
 ////
@@ -167,7 +186,7 @@
 ////    kind's decoder, such as `append_decoder`, which reads only its own
 ////    fields.
 //// 4. Each value is bounded by its own field function, such as `id_field`,
-////    `intro_keys_field` or `refusal_field`.
+////    `intro_keys_field`, `offers_field` or `refusal_field`.
 //// 5. `refusal` turns a decoding error into the answer for it.
 ////
 //// ## Errors and secrets
@@ -187,6 +206,7 @@ import core/mailbox/protocol.{type Refusal, type Request, type Response}
 import core/nameplate.{type Nameplate}
 import core/time.{type Instant}
 import core/tlv
+import gleam/bit_array
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
@@ -725,11 +745,10 @@ pub fn encode_response(response: Response) -> BitArray {
 
     protocol.IntroKeyStored -> tlv.encode(header(14))
 
-    protocol.IntroKeyServed(keys:, challenge:, difficulty:) ->
+    protocol.IntroKeyServed(keys:, offers:) ->
       header(15)
       |> tlv.put(intro_keys_tag, encode_intro_keys(keys))
-      |> tlv.put(challenge_tag, challenge)
-      |> tlv.put(difficulty_tag, tlv.encode_u8(difficulty))
+      |> tlv.put(offers_tag, tlv.encode_items(list.map(offers, encode_offer)))
       |> tlv.encode
   }
 }
@@ -816,12 +835,8 @@ fn response_decoder() -> tlv.Decoder(Response) {
 
     15 -> {
       use keys <- tlv.required(intro_keys_tag, intro_keys_field())
-      use challenge <- tlv.required(
-        challenge_tag,
-        tlv.fixed_bytes(intro_pow.challenge_bytes),
-      )
-      use difficulty <- tlv.required(difficulty_tag, tlv.u8)
-      tlv.success(protocol.IntroKeyServed(keys:, challenge:, difficulty:))
+      use offers <- tlv.required(offers_tag, offers_field())
+      tlv.success(protocol.IntroKeyServed(keys:, offers:))
     }
 
     _ -> tlv.fail(tlv.InvalidField(kind_tag))
@@ -962,26 +977,117 @@ fn empty_key_slot() -> BitArray {
   <<0:size({ limits.intro_key_bytes * 8 })>>
 }
 
+/// One offer: its kind, its body's length and its body.
+fn encode_offer(offer: protocol.Offer) -> BitArray {
+  // An unknown offer kept no body, so it has none to write.
+  let #(kind, body) = case offer {
+    protocol.ProofOfWorkOffer(challenge:, difficulty:) -> #(proof_of_work_kind, <<
+      challenge:bits,
+      difficulty,
+    >>)
+    protocol.UnknownOffer(kind:) -> #(kind, <<>>)
+  }
+
+  <<kind, { bit_array.byte_size(body) }, body:bits>>
+}
+
+/// Reads the postage offers: at least one, at most
+/// `limits.max_intro_offers`, and no two of one kind.
+fn offers_field() -> tlv.Field(List(protocol.Offer)) {
+  tlv.try_map(tlv.bytes, fn(raw) {
+    use offers <- result.try(read_offers(raw, limits.max_intro_offers, []))
+    let kinds = list.map(offers, offer_kind)
+
+    // A queue offers something, and offers each kind once.
+    case offers != [] && list.unique(kinds) == kinds {
+      True -> Ok(offers)
+      False -> Error(Nil)
+    }
+  })
+}
+
+/// Reads offers off the front of `raw` until it is empty, stopping at the
+/// first that is over a bound, cut short, or one more than `remaining`
+/// allows.
+fn read_offers(
+  raw: BitArray,
+  remaining: Int,
+  read: List(protocol.Offer),
+) -> Result(List(protocol.Offer), Nil) {
+  // Both bounds are checked before the body is read.
+  case raw {
+    <<>> -> Ok(list.reverse(read))
+
+    <<kind, length, body:bytes-size(length), rest:bytes>>
+      if remaining > 0 && length <= limits.max_intro_offer_bytes
+    -> {
+      use offer <- result.try(read_offer(kind, body))
+      read_offers(rest, remaining - 1, [offer, ..read])
+    }
+
+    _ -> Error(Nil)
+  }
+}
+
+/// Reads one offer's body as its kind has it. A known kind's body must be
+/// exactly right, and an unknown kind's is dropped.
+fn read_offer(kind: Int, body: BitArray) -> Result(protocol.Offer, Nil) {
+  let size = intro_pow.challenge_bytes
+
+  // The kind decides first, so a bad body of a known kind can never pass
+  // as an offer of an unknown one.
+  case kind == proof_of_work_kind, body {
+    True, <<challenge:bytes-size(size), difficulty>> ->
+      Ok(protocol.ProofOfWorkOffer(challenge:, difficulty:))
+    True, _ -> Error(Nil)
+    False, _ -> Ok(protocol.UnknownOffer(kind:))
+  }
+}
+
+/// The wire kind of an offer, which no two offers of one answer share.
+fn offer_kind(offer: protocol.Offer) -> Int {
+  case offer {
+    protocol.ProofOfWorkOffer(..) -> proof_of_work_kind
+    protocol.UnknownOffer(kind:) -> kind
+  }
+}
+
 /// An admission: its kind, then that kind's body.
 fn encode_admission(admission: protocol.Admission) -> BitArray {
   case admission {
     protocol.ProofOfWork(nonce:) -> <<proof_of_work_kind, nonce:bits>>
+    protocol.UnknownAdmission -> <<reserved_kind>>
   }
 }
 
-/// Reads an admission. A kind this build does not know is refused, so an
-/// unknown kind of postage never admits anything.
+/// Reads an admission: a kind, then a body of at most
+/// `limits.max_intro_admission_bytes`.
 fn admission_field() -> tlv.Field(protocol.Admission) {
-  tlv.try_map(tlv.bytes, fn(raw) {
-    let size = intro_pow.nonce_bytes
-
-    // The kind and the body's exact length are matched together.
+  field.bounded_bytes(1 + limits.max_intro_admission_bytes)
+  |> tlv.try_map(fn(raw) {
     case raw {
-      <<kind, nonce:bytes-size(size)>> if kind == proof_of_work_kind ->
-        Ok(protocol.ProofOfWork(nonce:))
+      <<kind, body:bytes>> -> read_admission(kind, body)
       _ -> Error(Nil)
     }
   })
+}
+
+/// Reads an admission's body as its kind has it. A known kind's body must
+/// be exactly right. An unknown kind is not an error here, because the
+/// mailbox refuses it when it judges the admission, and its body is
+/// dropped.
+fn read_admission(
+  kind: Int,
+  body: BitArray,
+) -> Result(protocol.Admission, Nil) {
+  let size = intro_pow.nonce_bytes
+
+  // The kind decides first, as for an offer.
+  case kind == proof_of_work_kind, body {
+    True, <<nonce:bytes-size(size)>> -> Ok(protocol.ProofOfWork(nonce:))
+    True, _ -> Error(Nil)
+    False, _ -> Ok(protocol.UnknownAdmission)
+  }
 }
 
 /// An intro request, refused at any length but its one.
@@ -1086,12 +1192,13 @@ const intro_request_tag = 58
 
 const admission_tag = 60
 
-const challenge_tag = 62
+const offers_tag = 62
 
-const difficulty_tag = 64
-
-/// The kind byte of a proof of work inside an admission.
+/// The postage kind of a proof of work, in an offer and in an admission.
 const proof_of_work_kind = 1
+
+/// The postage kind no method will ever have.
+const reserved_kind = 0
 
 fn header(kind: Int) -> tlv.Builder {
   tlv.new()

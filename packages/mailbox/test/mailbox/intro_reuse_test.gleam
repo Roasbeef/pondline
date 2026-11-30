@@ -18,7 +18,8 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import mailbox/intro_support.{
-  ack, admit, append, count, inserted, named, qa, receipt, request, with_intro,
+  ack, admit, append, count, inserted, named, qa, receipt, request, unfamiliar,
+  with_intro,
 }
 import mailbox/service
 import mailbox/store.{type Store}
@@ -63,9 +64,30 @@ pub fn an_immediate_retry_is_the_first_append_test() {
   intro_support.pending(db, qa(), 256, later(7200))
   assert append(db, now, request(2, later(60), <<0:64>>)) == quota
   assert append(db, later(1200), request(1, now, <<0:64>>)) == first
+  assert append(db, now, unfamiliar(1, now)) == first
 
   assert inserted(path) == 1 + 256
   assert store.intro_admissions(db, qa(), now) == Ok(60)
+}
+
+/// A known request gets its first receipt again even with an admission of
+/// an unknown kind, from each of the three records that can know it: the
+/// envelope, its tombstone, and the admission row alone. Once none does,
+/// that admission is refused.
+pub fn a_known_request_needs_no_known_admission_test() {
+  use db, path <- with_intro
+  let first = admit(db, now, qa(), 1, later(60))
+  let retry = fn(at) { append(db, at, unfamiliar(1, time.add(at, 60))) }
+
+  assert retry(now) == first
+  assert ack(db, now, qa(), [named(1)]) == protocol.Acked
+  assert retry(now) == first
+  sweep(db, later(61))
+  assert count(path, "SELECT count(*) FROM tombstones") == 0
+  assert retry(later(61)) == first
+
+  assert retry(later(limits.intro_window_seconds)) == bad_admission
+  assert inserted(path) == 1
 }
 
 /// After an acknowledgment, a retry is answered the same receipt and the

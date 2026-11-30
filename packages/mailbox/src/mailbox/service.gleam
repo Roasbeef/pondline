@@ -42,10 +42,11 @@
 ////   it has no append capability. A missing queue, an ordinary one and an
 ////   intro queue with no key yet all answer `Unauthorized` to both public
 ////   operations (`open_queue`). An append passes its checks in one fixed
-////   order, the cheapest first, in the transaction that stores it: what is
-////   already known, the hourly rate and the pending bound, the deadline,
-////   and last the proof of work, which costs at most two HMACs and two
-////   hashes. A retry answers the first receipt and costs nothing.
+////   order, in the transaction that stores it: what is already known, the
+////   hourly rate and the pending bound, the deadline, and last the
+////   postage, which `mailbox/postage` judges without a network call. This
+////   module names no postage method. A retry answers the first receipt and
+////   costs nothing.
 //// - A refusal is an ordinary answer, not a failure: every check precedes
 ////   the first write, so a refused request commits an empty transaction.
 ////   Only a storage fault rolls back, and it surfaces as `Unavailable`.
@@ -58,8 +59,8 @@
 //// ## Randomness
 ////
 //// Two requests draw. `OpenRendezvous` draws its nameplate, and the first
-//// `CreateIntroQueue` a mailbox admits draws the secret behind every
-//// proof-of-work challenge, in the transaction that creates the queue. A
+//// `CreateIntroQueue` a mailbox admits draws the secret behind its
+//// postage offers, in the transaction that creates the queue. A
 //// mailbox that never holds an intro queue therefore never draws one, and
 //// no start of the mailbox can replace it. `serve` takes the randomness
 //// source as an argument so a test can force a collision, and `handle`
@@ -82,10 +83,10 @@
 ////    `find_side`, which compares hashes in `side_of`.
 //// 5. `create_queue` creates both kinds of queue, and `prepare_kind` gives
 ////    the first intro queue its secret. `put_intro_key` stores the
-////    documents, `serve_intro_key` answers them with the challenge, and
+////    documents, `serve_intro_key` answers them with `postage.offers`, and
 ////    `intro_append` reads its request with `read_arrival` and runs its
-////    checks through `known_request`, `admit_request` and `admits`, then
-////    writes in `store_request`. Both public operations find their queue
+////    checks through `known_request`, `admit_request` and
+////    `postage.admits`, then writes in `store_request`. Both public operations find their queue
 ////    with `open_queue`.
 
 import core/capability.{type Capability, type Read}
@@ -106,6 +107,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import mailbox/postage.{type Policy}
 import mailbox/store.{
   type QueueRecord, type RendezvousRecord, type Side, type Store, Claimant,
   Intro, Opener, Ordinary,
@@ -332,7 +334,7 @@ pub fn serve(
         store,
         random,
         provision,
-        new_queue(now, queue, Intro(limits.intro_pow_bits), read, admin),
+        new_queue(now, queue, Intro(postage.default_policy()), read, admin),
       )
       |> result.map(unwoken)
 
@@ -539,7 +541,7 @@ fn same_queue_or_conflict(
 }
 
 /// Whether a stored queue is of the kind a creation asks for. The client
-/// does not send a difficulty, so a queue created under an older default is
+/// does not send a policy, so a queue created under an older default is
 /// still the same queue.
 fn same_kind(stored: store.QueueKind, wanted: store.QueueKind) -> Bool {
   case stored, wanted {
@@ -1572,11 +1574,11 @@ fn other(side: Side) -> Side {
 type OpenQueue {
   OpenQueue(
     record: QueueRecord,
-    difficulty: Int,
+    policy: Policy,
     keys: IntroKeys,
-    /// The key of the queue's challenges.
+    /// The secret its postage offers are made and judged with.
     mailbox_secret: Secret,
-    /// The time its challenges and its hourly window read
+    /// The time its postage and its hourly window read
     /// (`store.intro_time`).
     at: Instant,
   )
@@ -1598,7 +1600,7 @@ type Arrival {
 }
 
 /// Makes sure of what a new queue of this kind depends on: for an intro
-/// queue, the secret behind its challenges. It runs in the transaction that
+/// queue, the secret behind its postage offers. It runs in the transaction that
 /// inserts the queue, so an intro queue never exists without one.
 fn prepare_kind(
   store: Store,
@@ -1611,7 +1613,7 @@ fn prepare_kind(
   }
 }
 
-/// Draws the mailbox's challenge secret if it has none. The look and the
+/// Draws the mailbox's postage secret if it has none. The look and the
 /// insert share the caller's write lock, so two creations cannot both draw
 /// one, whatever process or connection each runs in. A draw of the wrong
 /// length fails the schema's check, which rolls the creation back.
@@ -1621,7 +1623,7 @@ fn ensure_intro_state(
 ) -> Result(Nil, store.Error) {
   use existing <- result.try(store.intro_state(store))
 
-  // Every challenge handed out depends on the secret, so one that exists is
+  // Every offer handed out depends on the secret, so one that exists is
   // never replaced.
   case existing {
     Some(_) -> Ok(Nil)
@@ -1661,9 +1663,9 @@ fn put_intro_key(
   }
 }
 
-/// Answers an open intro queue's key documents, the current challenge and
-/// the difficulty to anyone. It only reads, so it takes no write lock, and
-/// it computes one HMAC.
+/// Answers an open intro queue's key documents and postage offers to
+/// anyone. It only reads, so it takes no write lock, and making the offers
+/// is cheap (`postage.offers`).
 fn serve_intro_key(
   store: Store,
   now: Instant,
@@ -1679,8 +1681,7 @@ fn serve_intro_key(
     Some(open) ->
       protocol.IntroKeyServed(
         keys: open.keys,
-        challenge: challenge(open, intro_pow.epoch(open.at)),
-        difficulty: open.difficulty,
+        offers: postage.offers(open.policy, open.mailbox_secret, queue, open.at),
       )
   }
 }
@@ -1700,7 +1701,7 @@ fn open_queue(
   case record {
     None | Some(store.QueueRecord(kind: Ordinary(..), ..)) -> Ok(None)
 
-    Some(store.QueueRecord(kind: Intro(difficulty:), ..) as record) -> {
+    Some(store.QueueRecord(kind: Intro(policy:), ..) as record) -> {
       use keys <- result.try(store.intro_keys(store, queue))
       use state <- result.try(store.intro_state(store))
 
@@ -1712,7 +1713,7 @@ fn open_queue(
           Ok(
             Some(OpenQueue(
               record:,
-              difficulty:,
+              policy:,
               keys:,
               mailbox_secret: state.mailbox_secret,
               at: store.intro_time(state, now),
@@ -1779,8 +1780,8 @@ fn read_arrival(
 
 /// Answers a request the queue already knows, and passes a new one on to
 /// the checks. What is known comes first, so a retry whose first answer was
-/// lost is answered even once its challenge has expired, the queue is full
-/// or its new deadline is bad.
+/// lost is answered even once its postage is no longer valid, the queue is
+/// full or its new deadline is bad.
 fn file_request(
   store: Store,
   now: Instant,
@@ -1840,8 +1841,9 @@ fn known_request(
 
 /// Checks a new request in the order spec §6.2 gives: the limits, then the
 /// deadline, then the admission. The limits come first so that no amount of
-/// postage buys past them, and the proof comes last because it is the
-/// costliest check. Nothing is written until all have passed, so a refused
+/// postage buys past them, and the postage comes last because it is the
+/// costliest check. Judging it here keeps it in the append's transaction,
+/// after every other check. Nothing is written until all have passed, so a refused
 /// append never counts against the rate.
 fn admit_request(
   store: Store,
@@ -1859,15 +1861,15 @@ fn admit_request(
     arrival.deadline.unix_seconds > now.unix_seconds
     && arrival.deadline.unix_seconds <= latest.unix_seconds
 
-  // The proof is checked only in the last arm, so nothing a full queue or a
-  // bad deadline refuses costs a hash.
+  // The postage is judged only in the last arm, so an append refused for a
+  // full queue or a bad deadline never reaches it.
   case room, deadline_ok {
     False, _ -> Ok(unwoken(protocol.Refused(protocol.QuotaExceeded)))
 
     True, False -> Ok(unwoken(protocol.Refused(protocol.BadDeadline)))
 
     True, True ->
-      case admits(open, arrival) {
+      case admitted(open, arrival) {
         False -> Ok(unwoken(protocol.Refused(protocol.BadAdmission)))
         True -> store_request(store, now, open, arrival)
       }
@@ -1893,44 +1895,16 @@ fn has_room(
   && bytes_used + limits.max_intro_request_bytes <= capacity
 }
 
-/// Whether the admission admits this request to this queue: in v1, a proof
-/// of work over a challenge from the current epoch or the one before it.
-/// Why a proof failed is dropped: whatever the reason, its sender's next
-/// step is to fetch the challenge and solve it again.
-fn admits(open: OpenQueue, arrival: Arrival) -> Bool {
-  let protocol.ProofOfWork(nonce:) = arrival.admission
-
-  // The nonce names no epoch, so this tries each in turn and stops at the
-  // first that the proof passes.
-  list.any(accepted_epochs(open.at), fn(epoch) {
-    intro_pow.verify(
-      primitives.sha256,
-      open.record.queue,
-      challenge(open, epoch),
-      arrival.digest,
-      nonce,
-      open.difficulty,
-    )
-    |> result.is_ok
-  })
-}
-
-/// The epochs whose challenges are accepted, the current one first. Epoch 0
-/// has none before it.
-fn accepted_epochs(at: Instant) -> List(Int) {
-  case intro_pow.epoch(at) {
-    0 -> [0]
-    epoch -> [epoch, epoch - 1]
-  }
-}
-
-/// The queue's challenge for an epoch, under this mailbox's secret.
-fn challenge(open: OpenQueue, epoch: Int) -> BitArray {
-  intro_pow.challenge(
-    primitives.hmac_sha256,
+/// Whether the arrival's admission is one its queue accepts. This is the
+/// one place an admission is judged, and `mailbox/postage` does it.
+fn admitted(open: OpenQueue, arrival: Arrival) -> Bool {
+  postage.admits(
+    open.policy,
     open.mailbox_secret,
     open.record.queue,
-    epoch,
+    open.at,
+    arrival.digest,
+    arrival.admission,
   )
 }
 

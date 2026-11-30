@@ -54,21 +54,37 @@ process.
   `delete_rendezvous` are the writes. `SweepReport` gained `rendezvous`,
   the count of expired slots the sweep deleted.
 - The intro queue (ADR-017), end to end. `004_intro.sql` adds
-  `queues.intro_difficulty`, which is set on an intro queue and NULL on an
-  ordinary one. Its `CHECK` requires an intro queue's append hash to be
-  empty and an ordinary queue's not to be. The migration also adds
+  `queues.kind`, 0 for an ordinary queue (and every older row) and 1 for an
+  intro queue, and `queues.intro_difficulty`, NULL where proof of work is
+  not offered. `CHECK`s require an intro queue's append hash to be empty and
+  an ordinary queue's not to be, and allow a difficulty only on an intro
+  queue. The kind never depends on the difficulty, so a later postage method
+  adds its own nullable column with the same check and no table rebuild.
+  Nothing ties the `intro_keys` or `intro_admissions` rows to an intro
+  queue in the schema; only `service` writes them. The migration also adds
   `intro_keys` (one row per queue: the current and the previous document),
   `intro_admissions` (queue, derived identifier, full digest, accepted
   deadline, time admitted) and `intro_state` (one row: the 32-byte
   `mailbox_secret` and `time_floor`). In `mailbox/store`, a `QueueRecord`
-  has a `QueueKind`, `Ordinary(append_hash)` or `Intro(difficulty)`.
+  has a `QueueKind`, `Ordinary(append_hash)` or `Intro(policy)`.
   `IntroState` wraps the secret in a `Secret`, `intro_time` is the time that
   epochs and the window read, and `purge_intro_admissions` is the only
   deletion of admission rows besides the queue's cascade.
   `limits.intro_window_seconds` (3600) is the window. In `mailbox/service`,
-  `limits.intro_pow_bits` (22) is what new intro queues get, and `open_queue`
-  finds the queue for both public operations. Nothing changes a stored
-  difficulty. `SweepReport` does not count admission rows.
+  `open_queue` finds the queue for both public operations. Nothing changes
+  a stored policy. `SweepReport` does not count admission rows.
+- `mailbox/postage` (ADR-017): the only module that names a postage method.
+  `Policy` is opaque, with one variant, a proof of work of some difficulty.
+  `default_policy` (`limits.intro_pow_bits`, 22) is what new intro queues
+  get, and `from_stored` and `to_stored` map a policy to the optional
+  `queues.intro_difficulty`. `from_stored` fails without a difficulty, or
+  with one outside `min_intro_pow_bits` to `max_intro_pow_bits`. The store
+  reports either as `Corrupt`, so every request that names that queue,
+  `DeleteQueue` included, is `Unavailable` until the row is repaired. No
+  other queue is affected. Narrowing the range needs a migration first. `offers` makes what `GetIntroKey` answers, and
+  `admits` judges an admission. They are pure functions of their arguments.
+  A new method is a variant of `Policy` here, and of `Offer` and `Admission`
+  in `core/mailbox/protocol`.
 - `mailbox/coordinator`: the storage coordinator, a `weft/actor`, the one
   writer. It receives complete commands and tells the notifier after an
   append commits. It opens the store in its initialiser so a bad file fails
@@ -214,7 +230,7 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
   Any queue of the other kind under the same identifier is a `Conflict`.
 - A missing queue, an ordinary one and an intro queue with no key yet all
   answer `Unauthorized` to `GetIntroKey` and `IntroAppend`. `GetIntroKey`
-  opens no transaction and computes one HMAC.
+  opens no transaction, and its one offer costs one HMAC.
 - An `IntroAppend` is checked in this order: the request's length
   (`Malformed`, from its bytes alone and before any lock); then, in one
   write transaction, that the queue is open (`Unauthorized`); whether the
@@ -222,9 +238,16 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
   in the window (the first receipt again, or `Conflict` if the full digest
   differs); the hourly rate, the pending bound and the bytes
   (`QuotaExceeded`); the deadline, after now and at most
-  `invitation_window_seconds` away (`BadDeadline`); and the proof
-  (`BadAdmission`), tried against at most two epochs. A refused append
-  writes nothing, so it never counts, but it does take the write lock.
+  `invitation_window_seconds` away (`BadDeadline`); and the admission
+  (`BadAdmission`). A refused append writes nothing, so it never counts,
+  but it does take the write lock.
+- Postage is judged only in that last check, inside the transaction, by
+  `postage.admits`, which makes no network call. A proof of work is tried
+  against at most two epochs. An admission of an unknown kind costs no
+  HMAC or proof hash, and its body is dropped by the codec, so nothing here
+  can record it. Offers and admissions read `intro_time`, not the clock
+  (`intro_test.postage_costs_nothing_before_its_turn_test`,
+  `intro_test.postage_is_judged_inside_the_transaction_test`).
 - Only the append that stores a request wakes the long poll. A retry needs
   no credential, so if it did, anyone could end the owner's polls for free.
 - An admission row outlives its envelope. It goes once its age reaches

@@ -103,6 +103,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import mailbox/internal/sql_param.{type Param}
+import mailbox/postage.{type Policy}
 import mailbox/schema
 import mailbox/sql
 import sqlight
@@ -178,10 +179,10 @@ pub type QueueKind {
   /// Written with `Append` under the capability whose SHA-256 this is.
   Ordinary(append_hash: BitArray)
 
-  /// An intro queue (ADR-017), written only with `IntroAppend`. Its
-  /// difficulty is the number of leading zero bits a proof of work needs,
-  /// set by the mailbox when the queue was created.
-  Intro(difficulty: Int)
+  /// An intro queue (ADR-017), written only with `IntroAppend`. Its policy
+  /// is the postage it accepts, set by the mailbox when the queue was
+  /// created.
+  Intro(policy: Policy)
 }
 
 /// A queue's row. Every hash, the kind's included, is the SHA-256 of a
@@ -202,8 +203,8 @@ pub type QueueRecord {
 /// with the first intro queue.
 pub type IntroState {
   IntroState(
-    /// The key of every proof-of-work challenge, wrapped so that a rendering
-    /// of this record does not show it.
+    /// The secret `mailbox/postage` makes and judges offers with, wrapped so
+    /// that a rendering of this record does not show it.
     mailbox_secret: Secret,
     /// The earliest time intro admission may read, whatever the clock says
     /// (see the module doc).
@@ -597,27 +598,49 @@ pub fn queue_by_id(
     sql.queue_by_id(queue_id: id.to_bytes(queue)),
   ))
 
-  rows
-  |> list.map(fn(row) {
-    // The difficulty alone decides the kind. The schema's check keeps an
-    // intro queue's append hash empty.
-    let kind = case row.intro_difficulty {
-      None -> Ordinary(append_hash: row.append_hash)
-      Some(difficulty) -> Intro(difficulty:)
-    }
+  // The queue identifier is the table's key, so there is at most one row.
+  case rows {
+    [] -> Ok(None)
 
-    QueueRecord(
-      queue:,
-      kind:,
-      read_hash: row.read_hash,
-      admin_hash: row.admin_hash,
-      created_at: Instant(row.created_at),
-      bytes_used: row.bytes_used,
-      capacity: row.capacity,
-    )
-  })
-  |> first
-  |> Ok
+    [row, ..] -> {
+      use kind <- result.map(queue_kind(
+        row.kind,
+        row.append_hash,
+        row.intro_difficulty,
+      ))
+
+      Some(QueueRecord(
+        queue:,
+        kind:,
+        read_hash: row.read_hash,
+        admin_hash: row.admin_hash,
+        created_at: Instant(row.created_at),
+        bytes_used: row.bytes_used,
+        capacity: row.capacity,
+      ))
+    }
+  }
+}
+
+/// A queue's kind from its columns. The kind column alone decides between
+/// the two, so a missing postage setting never makes an intro queue an
+/// ordinary one. An intro queue whose settings are no policy is damage, and
+/// so is a row the schema's checks would have refused.
+fn queue_kind(
+  kind: Int,
+  append_hash: BitArray,
+  intro_difficulty: Option(Int),
+) -> Result(QueueKind, Error) {
+  case kind, append_hash, intro_difficulty {
+    0, <<_, _:bytes>>, None -> Ok(Ordinary(append_hash:))
+
+    1, <<>>, stored ->
+      postage.from_stored(stored)
+      |> result.map(Intro)
+      |> result.replace_error(Corrupt("an intro queue has no valid postage"))
+
+    _, _, _ -> Error(Corrupt("a queue's kind does not match its columns"))
+  }
 }
 
 /// Inserts a new queue with nothing stored in it.
@@ -630,10 +653,10 @@ pub fn queue_by_id(
 /// ```
 pub fn put_queue(store: Store, record: QueueRecord) -> Result(Nil, Error) {
   // An intro queue's append hash is empty, which the schema requires and no
-  // SHA-256 equals.
-  let #(append_hash, intro_difficulty) = case record.kind {
-    Ordinary(append_hash:) -> #(append_hash, None)
-    Intro(difficulty:) -> #(<<>>, Some(difficulty))
+  // SHA-256 equals. These codes are the ones `queue_kind` reads.
+  let #(kind, append_hash, intro_difficulty) = case record.kind {
+    Ordinary(append_hash:) -> #(0, append_hash, None)
+    Intro(policy:) -> #(1, <<>>, postage.to_stored(policy))
   }
 
   write(
@@ -646,6 +669,7 @@ pub fn put_queue(store: Store, record: QueueRecord) -> Result(Nil, Error) {
       created_at: record.created_at.unix_seconds,
       bytes_used: record.bytes_used,
       capacity: record.capacity,
+      kind:,
       intro_difficulty:,
     ),
   )
