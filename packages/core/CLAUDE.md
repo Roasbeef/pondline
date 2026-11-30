@@ -147,16 +147,28 @@ cryptographer has reviewed this code.
   `encode_plaintext`/`decode_plaintext` are the strict 512-byte plaintext
   codec; `seal_plaintext` seals a ready plaintext so tests can build
   validly sealed but ill-formed requests.
-- `core/name_record` (ADR-017, spec §4.1): `Name` (`parse_name`; one
-  lowercase LDH user label, a lowercase ASCII domain), `owner_name`
+- `core/name_record` (ADR-017, spec §4.1): `Name` (made only by
+  `parse_name`; one lowercase LDH user label, a lowercase ASCII domain that
+  is not `onion` or under it, has at least two labels, and whose last label
+  is not all digits), `owner_name`
   (`<user>.user._pondline.<domain>`, at most 255 bytes in wire form),
   `Record` (an onion address, a port, an intro queue id and a `KeyHash`,
   so a non-onion mailbox is unrepresentable), the line
   `pondline:v=1;mb=...;q=...;ik=...` (`encode`/`decode`), the TXT RRset
   rule (`from_txt_strings`: exactly one `pondline:` string), the
   well-known document (`decode_well_known`: the line and one final
-  newline), and the pin comparison `check_pin` (`Fresh`, `Same`,
-  `Changed`). The decoder works on bytes, never graphemes.
+  newline), and the pin rules. The decoder works on bytes, never
+  graphemes.
+- The pins in `core/name_record`: `check_pin(pin, finding, at)` compares a
+  `Finding` (name, record, `DnssecVouched` or `WebOriginVouched`) with the
+  name's `Pin`. The result is `FirstContact`, `SameRecord`, `Updated` or
+  `NeedsApproval(change)`. A `Change` has a non-empty `Causes`, and becomes a
+  pin only through `accept_change(change, approval, at)`. The approval is
+  made by `approve` from the `change_text` that was stored when the change
+  was shown. A `PinWrite` holds the pin to store and the one it replaces, so
+  that a store can compare and swap in the same transaction as its own
+  decision. `pin_to_row` and `pin_from_row` are the stored form. The module
+  doc has the whole table.
 - `core/intro_pow` (ADR-017, profile §13): `epoch`, `challenge(hmac,
   mailbox_secret, queue, epoch)`, `verify(sha256, ...)` and `solve(sha256,
   ...)` for the hashcash over SHA-256 that admits an intro append. They
@@ -357,6 +369,14 @@ None. `core` sends no messages and owns no processes.
   RRset, and an owner name that mirrors BIP 353 (`.user._pondline.`).
   Mutation-checked in `test/core/name_record_test.gleam`. Never cut a
   record's newline with a grapheme function: CR LF is one grapheme.
+- A pin that needs approval cannot become an accepted one without it.
+  `Pin`, `Change` and `Approval` are opaque. A pin is made only by
+  `check_pin`, by `accept_change`, or by `pin_from_row` from a stored row,
+  so never build a row from a lookup. An approval is for one exact change:
+  the whole pin with its date, and the whole finding. Make it from stored
+  text, never from the change being accepted. No cause hides another, and
+  all 32 combinations are tested. The permission to use the web origin is
+  `resolver.OriginPolicy`, which is separate, and neither grants the other.
 - A proof of work is judged on the leading bits of byte 0 downward, within
   16 to 28 bits, over the label, queue, challenge, request digest and
   nonce in that order; the challenge is checked against an independent

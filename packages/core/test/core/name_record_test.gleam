@@ -7,8 +7,12 @@ import core/id
 import core/intro_key
 import core/limits
 import core/name_record.{
-  type Record, Changed, DuplicateKey, Fresh, Malformed, MissingKey,
-  MultipleRecords, NoRecord, NotARecord, Pin, Same, TooLong, UnknownVersion,
+  type Finding, type Pin, type Record, type VouchedBy, Causes, DifferentChange,
+  DnssecVouched, DuplicateKey, Finding, FirstContact, KeyChanged, MailboxChanged,
+  Malformed, MissingKey, MovedToWebOrigin, MultipleRecords, NeedsApproval,
+  NoRecord, NotARecord, NumericDomain, OnionDomain, PinForAnotherName, PinRow,
+  PinWrite, QueueChanged, SameRecord, SingleLabelDomain, TooLong, UnknownVersion,
+  Updated, WebOriginVouched,
 }
 import core/time.{Instant}
 import gleam/bit_array
@@ -113,7 +117,8 @@ pub fn a_name_prints_and_has_a_fallback_url_test() {
 pub fn names_that_parse_test() {
   let accepted = [
     "agents@example.com", "a@b.c", "a-b-c@x1.example.org",
-    "support@xn--bcher-kva.example", "0@0.0", "a@localhost",
+    "support@xn--bcher-kva.example", "0@0.a", "a@1.2.3.4a", "a@onion.example",
+    "a@notonion.com",
   ]
 
   assert list.all(accepted, fn(text) {
@@ -151,6 +156,53 @@ pub fn names_that_do_not_parse_test() {
   assert parse("a@example-.com") == Error(name_record.BadDomain)
   assert parse("a@exa_mple.com") == Error(name_record.BadDomain)
   assert parse("") == Error(name_record.NotAName)
+}
+
+/// Domains that fit the grammar and must never be looked up, each under its
+/// own error.
+pub fn domains_that_are_never_looked_up_test() {
+  let refused = fn(domains: List(String), error) {
+    list.each(domains, fn(domain) {
+      assert name_record.parse_name("agents@" <> domain) == Error(error)
+    })
+  }
+
+  // `onion` alone is also a single label, and is reported as the onion.
+  let address = repeat("a", 55) <> "d"
+  refused(
+    ["onion", "example.onion", "a.b.onion", "1.onion", address <> ".onion"],
+    OnionDomain,
+  )
+
+  refused(
+    ["localhost", "com", "a", "1", "xn--p1ai", "4294967295"],
+    SingleLabelDomain,
+  )
+
+  // IPv4 addresses, shorthands for them, numbers too large for one, and
+  // names that only end in a number.
+  refused(
+    [
+      "1.1.1.1", "127.0.0.1", "0.0.0.0", "255.255.255.255", "127.1", "1.2.3",
+      "0.0", "256.256.256.256", "1.2.3.4.5", "0177.0.0.01", "example.com.1",
+      "a.0",
+    ],
+    NumericDomain,
+  )
+}
+
+/// The grammar is judged first, so another spelling of a refused domain is
+/// refused too.
+pub fn other_spellings_of_refused_domains_do_not_parse_test() {
+  list.each(
+    [
+      "a@example.ONION", "a@example.Onion", "a@example.onion.", "a@1.1.1.1.",
+      "a@[::1]", "a@::1", "a@1.1.1.1:53",
+    ],
+    fn(text) {
+      assert name_record.parse_name(text) == Error(name_record.BadDomain)
+    },
+  )
 }
 
 /// A label is at most 63 bytes, in the user and in the domain alike.
@@ -479,18 +531,413 @@ pub fn a_well_known_document_is_bounded_test() {
 
 // --------------------------------------------------------------------- pins
 
-fn hash(byte: Int) -> intro_key.KeyHash {
-  let assert Ok(hash) = intro_key.hash_from_bytes(<<byte:size(256)>>)
-  hash
+/// Whether a field of a finding is the pin's or another value.
+type Field {
+  Kept
+  Other
 }
 
-/// First contact is `Fresh`, the pinned hash is `Same`, and any other hash
-/// is `Changed` with the pinned hash and its date.
-pub fn a_pin_is_fresh_same_or_changed_test() {
-  let pin = Pin(name("a@b.c"), hash(1), Instant(1_800_000_000))
+/// Every combination of who vouched before and after, and of the key, the
+/// mailbox and the queue each kept or changed.
+fn combinations() -> List(#(VouchedBy, VouchedBy, Field, Field, Field)) {
+  let vouchers = [DnssecVouched, WebOriginVouched]
+  let fields = [Kept, Other]
 
-  assert name_record.check_pin(None, hash(1)) == Fresh
-  assert name_record.check_pin(Some(pin), hash(1)) == Same
-  assert name_record.check_pin(Some(pin), hash(2))
-    == Changed(previous: hash(1), pinned_at: Instant(1_800_000_000))
+  use before <- list.flat_map(vouchers)
+  use after <- list.flat_map(vouchers)
+  use key <- list.flat_map(fields)
+  use mailbox <- list.flat_map(fields)
+  use queue <- list.map(fields)
+  #(before, after, key, mailbox, queue)
+}
+
+const pinned_at = Instant(1_800_000_000)
+
+const now = Instant(1_800_000_500)
+
+fn agents() -> name_record.Name {
+  name("agents@example.com")
+}
+
+/// A record whose fields are the sample's, or other ones.
+fn variant(key: Field, mailbox: Field, queue: Field) -> Record {
+  let byte = fn(field, kept, other) {
+    case field {
+      Kept -> kept
+      Other -> other
+    }
+  }
+
+  record_from(
+    run(byte(mailbox, 7, 8), 34),
+    9000,
+    run(byte(queue, 0x0A, 0x1A), 16),
+    run(byte(key, 0x0B, 0x1B), 32),
+  )
+}
+
+fn found(record: Record, vouched_by: VouchedBy) -> Finding {
+  Finding(name: agents(), record:, vouched_by:)
+}
+
+/// A pin of the finding, made as a caller makes one: by first contact.
+fn pin_of(finding: Finding) -> Pin {
+  let assert Ok(FirstContact(PinWrite(replaces: None, pin:))) =
+    name_record.check_pin(None, finding, pinned_at)
+  pin
+}
+
+/// The change between two findings, which must need approval.
+fn change_between(before: Finding, after: Finding) -> name_record.Change {
+  let assert Ok(NeedsApproval(change)) =
+    name_record.check_pin(Some(pin_of(before)), after, now)
+  change
+}
+
+/// What ADR-017 says of one combination, as a table and not as rules, so
+/// that a mistake in the code's rules is not repeated here.
+type Expected {
+  Same
+  Update
+  Ask(causes: List(String))
+}
+
+fn expected(
+  before: VouchedBy,
+  after: VouchedBy,
+  key: Field,
+  mailbox: Field,
+  queue: Field,
+) -> Expected {
+  case before, after, key, mailbox, queue {
+    // DNSSEC before and after.
+    DnssecVouched, DnssecVouched, Kept, Kept, Kept -> Same
+    DnssecVouched, DnssecVouched, Kept, Kept, Other -> Update
+    DnssecVouched, DnssecVouched, Kept, Other, Kept -> Update
+    DnssecVouched, DnssecVouched, Kept, Other, Other -> Update
+    DnssecVouched, DnssecVouched, Other, _, _ -> Ask(["key"])
+
+    // From DNSSEC to the web origin.
+    DnssecVouched, WebOriginVouched, Kept, Kept, Kept -> Ask(["move"])
+    DnssecVouched, WebOriginVouched, Kept, Kept, Other -> Ask(["move", "queue"])
+    DnssecVouched, WebOriginVouched, Kept, Other, Kept ->
+      Ask(["move", "mailbox"])
+    DnssecVouched, WebOriginVouched, Kept, Other, Other ->
+      Ask(["move", "mailbox", "queue"])
+    DnssecVouched, WebOriginVouched, Other, Kept, Kept -> Ask(["key", "move"])
+    DnssecVouched, WebOriginVouched, Other, Kept, Other ->
+      Ask(["key", "move", "queue"])
+    DnssecVouched, WebOriginVouched, Other, Other, Kept ->
+      Ask(["key", "move", "mailbox"])
+    DnssecVouched, WebOriginVouched, Other, Other, Other ->
+      Ask(["key", "move", "mailbox", "queue"])
+
+    // From the web origin to DNSSEC.
+    WebOriginVouched, DnssecVouched, Kept, _, _ -> Update
+    WebOriginVouched, DnssecVouched, Other, _, _ -> Ask(["key"])
+
+    // The web origin before and after.
+    WebOriginVouched, WebOriginVouched, Kept, Kept, Kept -> Same
+    WebOriginVouched, WebOriginVouched, Kept, Kept, Other -> Ask(["queue"])
+    WebOriginVouched, WebOriginVouched, Kept, Other, Kept -> Ask(["mailbox"])
+    WebOriginVouched, WebOriginVouched, Kept, Other, Other ->
+      Ask(["mailbox", "queue"])
+    WebOriginVouched, WebOriginVouched, Other, Kept, Kept -> Ask(["key"])
+    WebOriginVouched, WebOriginVouched, Other, Kept, Other ->
+      Ask(["key", "queue"])
+    WebOriginVouched, WebOriginVouched, Other, Other, Kept ->
+      Ask(["key", "mailbox"])
+    WebOriginVouched, WebOriginVouched, Other, Other, Other ->
+      Ask(["key", "mailbox", "queue"])
+  }
+}
+
+/// A cause's name, once its old and new values are known to be the ones
+/// that changed.
+fn cause_name(
+  cause: name_record.Cause,
+  before: Record,
+  after: Record,
+) -> String {
+  case cause {
+    KeyChanged(from:, to:) -> {
+      assert from == name_record.key_hash(before)
+      assert to == name_record.key_hash(after)
+      "key"
+    }
+    MovedToWebOrigin -> "move"
+    MailboxChanged(from:, to:) -> {
+      assert from == name_record.mailbox(before)
+      assert to == name_record.mailbox(after)
+      "mailbox"
+    }
+    QueueChanged(from:, to:) -> {
+      assert from == name_record.queue(before)
+      assert to == name_record.queue(after)
+      "queue"
+    }
+  }
+}
+
+/// All 32 combinations against the table, with every cause of each and the
+/// exact pin that each accepted one stores.
+pub fn every_pin_combination_follows_the_table_test() {
+  let all = combinations()
+  assert list.length(list.unique(all)) == 32
+
+  list.each(all, fn(combination) {
+    let #(before, after, key, mailbox, queue) = combination
+    let old = variant(Kept, Kept, Kept)
+    let new = variant(key, mailbox, queue)
+    let pin = pin_of(found(old, before))
+    let finding = found(new, after)
+
+    let actual = case name_record.check_pin(Some(pin), finding, now) {
+      Ok(SameRecord(kept)) -> {
+        assert kept == pin
+        Same
+      }
+      Ok(Updated(PinWrite(replaces:, pin: updated))) -> {
+        assert replaces == Some(pin)
+        assert name_record.pin_to_row(updated)
+          == PinRow(
+            ..name_record.pin_to_row(pin_of(finding)),
+            pinned_at: now.unix_seconds,
+          )
+        Update
+      }
+      Ok(NeedsApproval(change)) -> {
+        assert name_record.change_previous(change) == pin
+        assert name_record.change_found(change) == finding
+        let Causes(first, rest) = name_record.change_causes(change)
+        Ask(list.map([first, ..rest], cause_name(_, old, new)))
+      }
+      Ok(FirstContact(_)) -> panic as "there was a pin"
+      Error(PinForAnotherName) -> panic as "the pin is for this name"
+    }
+
+    assert actual == expected(before, after, key, mailbox, queue)
+  })
+}
+
+/// First contact stores what was found, by whoever vouched for it, and
+/// replaces nothing.
+pub fn first_contact_stores_the_finding_test() {
+  list.each([DnssecVouched, WebOriginVouched], fn(vouched_by) {
+    let pin = pin_of(found(sample(), vouched_by))
+
+    assert name_record.pin_name(pin) == agents()
+    assert name_record.pin_record(pin) == sample()
+    assert name_record.pin_vouched_by(pin) == vouched_by
+    assert name_record.pin_date(pin) == pinned_at
+  })
+}
+
+/// The mailbox is its address and its port, so another port is another
+/// mailbox.
+pub fn another_port_is_another_mailbox_test() {
+  let moved = record_from(run(7, 34), 9001, run(0x0A, 16), run(0x0B, 32))
+  let change =
+    change_between(
+      found(sample(), WebOriginVouched),
+      found(moved, WebOriginVouched),
+    )
+
+  assert name_record.change_causes(change)
+    == Causes(
+      MailboxChanged(name_record.mailbox(sample()), name_record.mailbox(moved)),
+      [],
+    )
+}
+
+/// A pin for another name never matches, whatever it holds.
+pub fn a_pin_for_another_name_is_an_error_test() {
+  let finding = found(sample(), DnssecVouched)
+  let other = Finding(..finding, name: name("help@example.com"))
+
+  assert name_record.check_pin(Some(pin_of(other)), finding, now)
+    == Error(PinForAnotherName)
+}
+
+// ---------------------------------------------------------------- approvals
+
+/// A change that has every cause, and so the most to get wrong.
+fn whole_change() -> name_record.Change {
+  change_between(
+    found(variant(Kept, Kept, Kept), DnssecVouched),
+    found(variant(Other, Other, Other), WebOriginVouched),
+  )
+}
+
+/// Approving the change that was shown accepts the whole finding. It
+/// replaces exactly the pin that was shown, and a later lookup then finds
+/// nothing to ask about.
+pub fn an_approved_change_is_accepted_test() {
+  let change = whole_change()
+  let approval = name_record.approve(name_record.change_text(change))
+  let assert Ok(PinWrite(replaces:, pin:)) =
+    name_record.accept_change(change, approval, now)
+  let finding = name_record.change_found(change)
+
+  assert replaces == Some(name_record.change_previous(change))
+  assert name_record.pin_record(pin) == finding.record
+  assert name_record.pin_vouched_by(pin) == WebOriginVouched
+  assert name_record.pin_date(pin) == now
+  assert name_record.check_pin(Some(pin), finding, now) == Ok(SameRecord(pin))
+}
+
+/// The same finding on a later lookup is the same change, so the operator
+/// is asked once.
+pub fn an_approval_survives_an_identical_lookup_test() {
+  let shown = name_record.change_text(whole_change())
+  let assert Ok(_) =
+    name_record.accept_change(whole_change(), name_record.approve(shown), now)
+}
+
+/// For every pair of different changes, an approval of one never accepts
+/// the other. The changes differ in who vouched and in each field of the
+/// finding.
+pub fn an_approval_accepts_no_other_change_test() {
+  let changes =
+    list.filter_map(combinations(), fn(combination) {
+      let #(before, after, key, mailbox, queue) = combination
+      let pin = pin_of(found(variant(Kept, Kept, Kept), before))
+      let finding = found(variant(key, mailbox, queue), after)
+      case name_record.check_pin(Some(pin), finding, now) {
+        Ok(NeedsApproval(change)) -> Ok(change)
+        _ -> Error(Nil)
+      }
+    })
+  assert list.length(changes) == 23
+
+  list.each(changes, fn(shown) {
+    let approval = name_record.approve(name_record.change_text(shown))
+
+    list.each(changes, fn(change) {
+      case name_record.accept_change(change, approval, now) {
+        Ok(_) -> {
+          assert change == shown
+        }
+        Error(DifferentChange) -> {
+          assert change != shown
+        }
+      }
+    })
+  })
+}
+
+/// An approval also names the pin. It is no use for the same finding once
+/// the pin's date, record or name is another one.
+pub fn an_approval_is_for_one_pin_test() {
+  let shown = whole_change()
+  let approval = name_record.approve(name_record.change_text(shown))
+  let finding = name_record.change_found(shown)
+  let row = name_record.pin_to_row(name_record.change_previous(shown))
+  let moved = name_record.encode(variant(Kept, Kept, Other))
+
+  let refused = fn(row, finding) {
+    let assert Ok(pin) = name_record.pin_from_row(row)
+    let assert Ok(NeedsApproval(change)) =
+      name_record.check_pin(Some(pin), finding, now)
+    assert name_record.accept_change(change, approval, now)
+      == Error(DifferentChange)
+  }
+
+  refused(PinRow(..row, pinned_at: row.pinned_at + 1), finding)
+  refused(PinRow(..row, record: moved), finding)
+  refused(
+    PinRow(..row, name: "help@example.com"),
+    Finding(..finding, name: name("help@example.com")),
+  )
+}
+
+/// Using an approval replaces the pin it names. If the same change comes
+/// back later, it must be approved again.
+pub fn an_approval_works_once_test() {
+  let change = whole_change()
+  let approval = name_record.approve(name_record.change_text(change))
+  let original = name_record.change_previous(change)
+  let assert Ok(PinWrite(pin: accepted, ..)) =
+    name_record.accept_change(change, approval, now)
+
+  // The zone's own record returns with its old key, which needs approval.
+  // Once that is accepted, the same web record is a new change.
+  let back = found(name_record.pin_record(original), DnssecVouched)
+  let assert Ok(NeedsApproval(restored)) =
+    name_record.check_pin(Some(accepted), back, now)
+  let assert Ok(PinWrite(pin: restored, ..)) =
+    name_record.accept_change(
+      restored,
+      name_record.approve(name_record.change_text(restored)),
+      now,
+    )
+  let assert Ok(NeedsApproval(again)) =
+    name_record.check_pin(Some(restored), name_record.change_found(change), now)
+
+  assert name_record.accept_change(again, approval, now)
+    == Error(DifferentChange)
+}
+
+/// Text that is not a change's approves nothing.
+pub fn other_text_approves_nothing_test() {
+  let change = whole_change()
+  let text = name_record.change_text(change)
+
+  list.each(
+    ["", "yes", text <> "\n", "\n" <> text, string.uppercase(text)],
+    fn(stored) {
+      assert name_record.accept_change(change, name_record.approve(stored), now)
+        == Error(DifferentChange)
+    },
+  )
+}
+
+/// A change's text, pinned. It has eight lines, and no field can add one.
+pub fn a_changes_text_is_pinned_test() {
+  let before = name_record.encode(variant(Kept, Kept, Kept))
+  let after = name_record.encode(variant(Other, Other, Other))
+
+  assert string.split(name_record.change_text(whole_change()), "\n")
+    == [
+      "pin-change-v1", "agents@example.com", before, "dnssec", "1800000000",
+      "agents@example.com", after, "web-origin",
+    ]
+}
+
+// ------------------------------------------------------------- stored pins
+
+pub fn a_pin_round_trips_through_its_row_test() {
+  property(records(), fn(record) {
+    list.each([DnssecVouched, WebOriginVouched], fn(vouched_by) {
+      let pin = pin_of(found(record, vouched_by))
+      assert name_record.pin_from_row(name_record.pin_to_row(pin)) == Ok(pin)
+    })
+  })
+}
+
+pub fn a_pins_row_is_pinned_test() {
+  assert name_record.pin_to_row(pin_of(found(sample(), DnssecVouched)))
+    == PinRow("agents@example.com", line(), "dnssec", 1_800_000_000)
+  assert name_record.pin_to_row(pin_of(found(sample(), WebOriginVouched)))
+    == PinRow("agents@example.com", line(), "web-origin", 1_800_000_000)
+}
+
+/// Every field of a row is checked. The name is held to the same rules as
+/// one that is typed in, and the record must be exactly what `encode` writes.
+pub fn a_row_that_is_not_a_pin_is_refused_test() {
+  let row = name_record.pin_to_row(pin_of(found(sample(), DnssecVouched)))
+  let read = name_record.pin_from_row
+
+  list.each(
+    ["", "Agents@example.com", "a@x.onion", "a@1.1.1.1", "a@localhost"],
+    fn(name) {
+      assert read(PinRow(..row, name:)) == Error(name_record.BadPinName)
+    },
+  )
+  list.each(["", "pondline:v=2", line() <> ";x=1", line() <> "\n"], fn(record) {
+    assert read(PinRow(..row, record:)) == Error(name_record.BadPinRecord)
+  })
+  list.each(["", "web", "DNSSEC", "dnssec "], fn(vouched_by) {
+    assert read(PinRow(..row, vouched_by:)) == Error(name_record.BadPinVouching)
+  })
 }
