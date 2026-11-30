@@ -89,6 +89,26 @@
 //// (`store.RetransmitStopped`). The copy's bytes come from the committed
 //// row inside the store, so a retransmit never re-encrypts.
 ////
+//// ## Names and intro requests
+////
+//// The named party's jobs (ADR-017) follow the same rule as the rest: a
+//// decision commits here and a worker acts on it afterwards. `daemon/intro`
+//// and `core/intro_request` make the decisions. The key pair and queue of
+//// a new name commit before `daemon/name_keeper` speaks to the mailbox, and
+//// an approval commits before `daemon/redeemer` can read the ticket.
+////
+//// Opening a request costs a decapsulation, so it is not done here.
+//// `daemon/intro_fetcher` opens each one in its own process, with the keys
+//// `intro_intake` gave it, and hands over an `intro.Arrival`. What a
+//// stranger can make the single writer do for one proof of work is a few
+//// indexed reads and one insert.
+////
+//// `redeem_intro` is `accept` for a request. It joins and ends the request
+//// as redeemed in one commit, so no crash leaves a relationship whose
+//// request is still open. An invitation that already has an open contact
+//// ends the request with that contact, and this is checked before the
+//// invitation's deadline is.
+////
 //// ## Job kinds and the fault hook
 ////
 //// Every job is labelled with a `JobKind`, one per public function, which
@@ -110,7 +130,13 @@
 //// 4. `handle_envelope` is the inbound path, and `open_session` the
 ////    outbound one for a joiner whose queue just came up.
 //// 5. `retransmit` sends stored rows again whose receipt never came.
+//// 6. `create_name`, `rotate_name`, `hand_out_name` and `remove_name` change
+////    a name, and `name_work`, `name_settled` and `count_overlaps` are its
+////    keeper's.
+//// 7. `receive_intro` stores a request, `approve_intro` and `decline_intro`
+////    decide it, and `redeem_intro` or `fail_intro` ends an approved one.
 
+import core/capability.{type Capability, type Read}
 import core/crypto/pqxdh
 import core/crypto/suite.{type Suite}
 import core/endpoint.{type CarrierPolicy, type Endpoint}
@@ -121,9 +147,13 @@ import core/id.{
   type Contact, type Envelope, type Id, type Invitation as InvitationKind,
   type Message as MessageKind, type Queue,
 }
+import core/intro_key
+import core/intro_request
+import core/intro_seal.{type Held}
 import core/invitation
 import core/limits
 import core/message
+import core/name_record
 import core/offer.{type Approval}
 import core/plan.{type EnvelopeRef, type Plan, EnvelopeRef}
 import core/relationship.{type Relationship}
@@ -131,8 +161,10 @@ import core/retransmit
 import core/route.{type Inbox}
 import core/secret.{type Secret}
 import core/time.{type Instant}
+import daemon/intro
 import daemon/mail.{type Handle}
 import daemon/store.{type Store}
+import gleam/bool
 import gleam/erlang/process.{type Name, type Subject}
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -187,6 +219,71 @@ pub type Notice {
   /// An offer or relationship changed phase, so the set of queues to create
   /// or fetch may have changed.
   Topology
+
+  /// A published name changed, so its mailbox may be owed something
+  /// (ADR-017).
+  NamesChanged
+
+  /// An intro request was approved, so a redemption may be due (ADR-017).
+  IntroApproved
+}
+
+/// Whether an intro queue may be fetched now.
+pub type Intake {
+  /// The name may take requests. These are the keys to open them with.
+  Room(held: Held)
+
+  /// The name holds `limits.max_pending_intro_requests` pending requests,
+  /// so nothing is fetched until one is decided or expires.
+  Full
+
+  /// The name is gone or is being removed.
+  Retired
+}
+
+/// What became of one opened request.
+pub type Receipt {
+  /// It is settled for good: stored, or a repeat, or refused for its
+  /// deadline. The mailbox may delete it.
+  Settled
+
+  /// There is no room for it, so it stays at the mailbox.
+  NoRoom
+
+  /// The name was removed, so nothing is acknowledged.
+  NameGone
+}
+
+/// What an operator's approval found.
+pub type Approved {
+  /// This approval took effect.
+  ApprovedNow(request: store.IntroRecord)
+
+  /// The request was approved before, and what was chosen then stands.
+  ApprovedBefore(request: store.IntroRecord)
+}
+
+/// What a redemption attempt left.
+pub type Redemption {
+  /// The request is no longer waiting to be redeemed.
+  Ended
+
+  /// It is still approved, and to be tried again.
+  StillApproved
+}
+
+/// Where an intro queue is read. It is not a `route.Inbox`, so an intro
+/// queue cannot be handed to a fetcher that processes frames, nor an inbox
+/// to one that opens requests.
+pub type IntroQueue {
+  IntroQueue(
+    /// The queue.
+    queue: Id(Queue),
+    /// The mailbox it was created at.
+    mailbox: Endpoint,
+    /// The authority to fetch from it and acknowledge in it.
+    read: Capability(Read),
+  )
 }
 
 /// What the engine is started with.
@@ -249,6 +346,25 @@ pub type JobKind {
   RendezvousFailures
   ReserveRendezvousGuess
   ReleaseRendezvousGuess
+  CreateName
+  Names
+  RotateName
+  HandOutName
+  RemoveName
+  NameWork
+  NameSettled
+  CountOverlaps
+  IntroQueues
+  IntroIntake
+  ReceiveIntro
+  SweepIntros
+  Intros
+  ApproveIntro
+  DeclineIntro
+  ApprovedIntros
+  IntroTicket
+  RedeemIntro
+  FailIntro
 }
 
 /// What the fault hook makes of one job. Only a simulation sets a hook; a
@@ -1700,6 +1816,983 @@ fn retransmit_one(
   }
 }
 
+// -------------------------------------------------------------- names
+
+/// Makes a published name: its queue, capabilities and key pair are drawn
+/// and committed here, before the mailbox hears of any of them. Creating a
+/// name this daemon already has, with the same approval and at the same
+/// mailbox, changes nothing and succeeds, so a retry is safe. Any
+/// difference is refused.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.create_name(engine, name, offer.OperatorApproves)
+/// // -> Ok(Nil)
+/// ```
+pub fn create_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+  approval: Approval,
+) -> Result(Nil, Failure) {
+  run(name, CreateName, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    // A name in use decides this. A removed one with the same text does
+    // not, since it has another queue and other keys.
+    case find_live(names, wanted) {
+      Some(held) -> check_same_name(state, held, approval)
+      None -> draw_name(state, names, wanted, approval)
+    }
+  })
+}
+
+/// Whether creating a name again asks for what it already is. During a
+/// rotation that was never handed out, the record a retry would be owed is
+/// `rotate`'s to give, so the operator is sent there.
+fn check_same_name(
+  state: State,
+  held: intro.Name,
+  approval: Approval,
+) -> Result(Nil, Failure) {
+  use <- bool.guard(
+    held.approval != approval,
+    Error(Refused("the name exists with another approval setting")),
+  )
+  use <- bool.guard(
+    held.mailbox != state.mailbox,
+    Error(Refused("the name exists at another mailbox")),
+  )
+  use <- bool.guard(
+    intro.awaits_hand_out(held),
+    Error(Refused("the name is being rotated; rotate it again to finish")),
+  )
+
+  Ok(Nil)
+}
+
+/// Draws and commits everything a new name needs. The mailbox must be an
+/// onion, because a record can name nothing else.
+fn draw_name(
+  state: State,
+  names: List(intro.Name),
+  wanted: name_record.Name,
+  approval: Approval,
+) -> Result(Nil, Failure) {
+  // Checked before anything is drawn, so a daemon whose mailbox cannot be
+  // published never holds a name that will never have a record.
+  use Nil <- result.try(case state.mailbox {
+    endpoint.Onion(..) -> Ok(Nil)
+    endpoint.Loopback(..) ->
+      Error(Refused("a published name needs an onion mailbox"))
+  })
+
+  // Names still being removed count, so creating and removing in a loop
+  // cannot collect keys.
+  let full = list.drop(names, limits.max_published_names - 1) != []
+  use <- bool.guard(
+    full,
+    Error(Refused("the daemon holds as many published names as it may")),
+  )
+
+  use queue <- result.try(
+    field.fresh_id(state.suite) |> result.replace_error(Unavailable),
+  )
+  use read <- result.try(
+    field.fresh_capability(state.suite) |> result.replace_error(Unavailable),
+  )
+  use admin <- result.try(
+    field.fresh_capability(state.suite) |> result.replace_error(Unavailable),
+  )
+  use key <- result.try(fresh_key(state))
+
+  let made =
+    intro.new_name(wanted, approval, state.mailbox, queue, read, admin, key)
+  use Nil <- result.map(fault(store.insert_intro_name(state.store, made)))
+
+  state.notify(NamesChanged)
+}
+
+/// A fresh intro key pair, dated now.
+fn fresh_key(state: State) -> Result(intro.Key, Failure) {
+  intro_key.generate(state.suite)
+  |> result.map(intro.Key(_, state.clock()))
+  |> result.replace_error(Unavailable)
+}
+
+/// Every name this daemon holds, oldest first, those being removed
+/// included.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.names(engine)
+/// // -> Ok([name])
+/// ```
+pub fn names(name: Handle(Message)) -> Result(List(intro.Name), Failure) {
+  run(name, Names, fn(state) { fault(store.intro_names(state.store)) })
+}
+
+/// Starts a rotation: a new pair becomes current and the old one is kept
+/// beside it, in one commit. `hand_out_name` finishes it. Calling this
+/// again before that finishes the same rotation, and calling it during the
+/// overlap is refused.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.rotate_name(engine, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn rotate_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Nil, Failure) {
+  run(name, RotateName, fn(state) {
+    use held <- result.try(live_name(state, wanted))
+    use fresh <- result.try(fresh_key(state))
+    use rotated <- result.try(
+      intro.rotate(held, fresh) |> result.map_error(rotation_failure),
+    )
+
+    update_names(state, [rotated])
+  })
+}
+
+/// A refused rotation in the contract's words.
+fn rotation_failure(refusal: intro.RotationRefusal) -> Failure {
+  Refused(case refusal {
+    intro.NotPublished ->
+      "the mailbox has not confirmed the name's first key yet"
+
+    intro.OverlapRunning ->
+      "the previous key is still kept for the last rotation; name show gives the current record"
+  })
+}
+
+/// Hands out a live name's record: `Some` with the name once the mailbox
+/// has its current keys, and `None` until then. For a rotation, the first
+/// hand-out commits the start of the overlap before the record leaves the
+/// daemon.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.hand_out_name(engine, name)
+/// // -> Ok(Some(name))
+/// ```
+pub fn hand_out_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Option(intro.Name), Failure) {
+  run(name, HandOutName, fn(state) {
+    use held <- result.try(live_name(state, wanted))
+
+    // Only a hand-out that starts an overlap has anything to write.
+    case intro.hand_out(held) {
+      None -> Ok(None)
+      Some(handed) if handed == held -> Ok(Some(handed))
+      Some(handed) ->
+        update_names(state, [handed]) |> result.replace(Some(handed))
+    }
+  })
+}
+
+/// Takes a name out of use. One commit stops its fetching, declines its
+/// pending requests and starts the overlap. Its approved requests are not
+/// touched, since a redemption needs nothing from the name. The keeper then
+/// deletes the queue, and the row keeps its admin capability until that is
+/// confirmed. Removing a name already being removed succeeds.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.remove_name(engine, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn remove_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Nil, Failure) {
+  run(name, RemoveName, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    let known = list.any(names, fn(held) { held.name == wanted })
+
+    // A live name is removed. Without one, a name still being removed is
+    // the retry of a removal whose answer was lost.
+    case find_live(names, wanted), known {
+      Some(held), _ -> update_names(state, [intro.remove(held)])
+      None, True -> Ok(Nil)
+      None, False -> Error(NotFound)
+    }
+  })
+}
+
+/// What the mailbox still has to be told about the names.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.name_work(engine)
+/// // -> Ok([intro.Publish(..)])
+/// ```
+pub fn name_work(name: Handle(Message)) -> Result(List(intro.Work), Failure) {
+  run(name, NameWork, fn(state) {
+    use names <- result.map(fault(store.intro_names(state.store)))
+
+    list.filter_map(names, fn(held) {
+      intro.work(held) |> option.to_result(Nil)
+    })
+  })
+}
+
+/// Records that the mailbox confirmed a name's `revision`. A removed name
+/// whose overlap is over is deleted by its last one. A queue no name has
+/// any more is ignored.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.name_settled(engine, queue, 1)
+/// // -> Ok(Nil)
+/// ```
+pub fn name_settled(
+  name: Handle(Message),
+  queue: Id(Queue),
+  revision: Int,
+) -> Result(Nil, Failure) {
+  run(name, NameSettled, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    // The first confirmation is what opens the queue to its fetcher.
+    case find_queue(names, queue) {
+      None -> Ok(Nil)
+
+      Some(held) ->
+        case intro.settle(held, revision) {
+          intro.Keep(settled) -> update_names(state, [settled])
+          intro.Forget -> fault(store.forget_intro_name(state.store, queue))
+        }
+    }
+  })
+}
+
+/// Takes `seconds` of running time off the overlap of each of `observed`,
+/// and returns the overlaps counting afterwards, each as a queue and its
+/// revision. Only an overlap the caller saw counting for that whole time is
+/// named, so it never pays for time before it began. The revision keeps
+/// time seen for one overlap from counting towards another that the same
+/// name started since. After an error the caller must not give the same
+/// seconds again, because they may have been counted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.count_overlaps(engine, [#(queue, 2)], 60)
+/// // -> Ok([#(queue, 2)])
+/// ```
+pub fn count_overlaps(
+  name: Handle(Message),
+  observed: List(#(Id(Queue), Int)),
+  seconds: Int,
+) -> Result(List(#(Id(Queue), Int)), Failure) {
+  run(name, CountOverlaps, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    let counted =
+      list.map(names, fn(held) {
+        case list.contains(observed, #(held.queue, held.revision)) {
+          True -> intro.count_down(held, seconds)
+          False -> held
+        }
+      })
+    let changed = list.filter(counted, fn(held) { !list.contains(names, held) })
+
+    // A pass that counted nothing writes nothing.
+    use Nil <- result.map(case changed {
+      [] -> Ok(Nil)
+      [_, ..] -> update_names(state, changed)
+    })
+
+    counted
+    |> list.filter(intro.is_counting)
+    |> list.map(fn(held) { #(held.queue, held.revision) })
+  })
+}
+
+/// The intro queues to fetch from.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_queues(engine)
+/// // -> Ok([IntroQueue(..)])
+/// ```
+pub fn intro_queues(
+  name: Handle(Message),
+) -> Result(List(IntroQueue), Failure) {
+  run(name, IntroQueues, fn(state) {
+    use names <- result.map(fault(store.intro_names(state.store)))
+
+    names
+    |> list.filter(intro.is_fetched)
+    |> list.map(fn(held) {
+      IntroQueue(queue: held.queue, mailbox: held.mailbox, read: held.read)
+    })
+  })
+}
+
+/// Commits changed names and tells the workers: the keeper, which may owe
+/// the mailbox something, and the fetch manager, whose set of queues may
+/// have changed.
+fn update_names(state: State, names: List(intro.Name)) -> Result(Nil, Failure) {
+  use Nil <- result.map(fault(store.update_intro_names(state.store, names)))
+
+  state.notify(NamesChanged)
+  state.notify(Topology)
+}
+
+/// The name in use with this text.
+fn live_name(
+  state: State,
+  wanted: name_record.Name,
+) -> Result(intro.Name, Failure) {
+  use names <- result.try(fault(store.intro_names(state.store)))
+
+  find_live(names, wanted) |> option.to_result(NotFound)
+}
+
+/// The one name in use with this text, of which the schema allows no two.
+fn find_live(
+  names: List(intro.Name),
+  wanted: name_record.Name,
+) -> Option(intro.Name) {
+  list.find(names, fn(held) { held.name == wanted && held.state == intro.Live })
+  |> option.from_result
+}
+
+/// The name that has this queue.
+fn find_queue(names: List(intro.Name), queue: Id(Queue)) -> Option(intro.Name) {
+  list.find(names, fn(held) { held.queue == queue }) |> option.from_result
+}
+
+// ----------------------------------------------------- intro requests
+
+/// Whether an intro queue may be fetched, and the keys to open what it
+/// holds. A fetcher asks before it polls, and again once it has a batch. A
+/// request sealed to a new key cannot exist before that key committed, so
+/// keys read after the batch arrived open everything in it. Keys read
+/// before might not, and a request they do not open would be dropped.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_intake(engine, queue)
+/// // -> Ok(Room(held))
+/// ```
+pub fn intro_intake(
+  name: Handle(Message),
+  queue: Id(Queue),
+) -> Result(Intake, Failure) {
+  run(name, IntroIntake, fn(state) {
+    use held <- result.try(receiving(state, queue))
+
+    // A name that stopped receiving ends its fetcher, whatever it holds.
+    case held {
+      None -> Ok(Retired)
+
+      Some(held) -> {
+        use room <- result.map(has_room(state, queue))
+
+        // The keys are given only with the room to use them.
+        case room {
+          True -> Room(intro.held(held))
+          False -> Full
+        }
+      }
+    }
+  })
+}
+
+/// The name that takes requests from this queue, if it still does.
+fn receiving(
+  state: State,
+  queue: Id(Queue),
+) -> Result(Option(intro.Name), Failure) {
+  use names <- result.map(fault(store.intro_names(state.store)))
+
+  find_queue(list.filter(names, intro.is_fetched), queue)
+}
+
+/// Whether a name may hold another pending request.
+fn has_room(state: State, queue: Id(Queue)) -> Result(Bool, Failure) {
+  use pending <- result.map(
+    fault(store.pending_intro_count(state.store, queue)),
+  )
+
+  pending < limits.max_pending_intro_requests
+}
+
+/// Stores one opened request, and says whether the mailbox may delete its
+/// envelope. The order decides what a repeat means:
+///
+/// 1. A name that stopped receiving stores nothing, even from a batch that
+///    was fetched before it was removed.
+/// 2. A locator already held, for any name and in any state, is a repeat.
+///    The request it belongs to does not change, whatever the copy says
+///    about itself, except that its locator is kept for as long as the copy
+///    could still be accepted.
+/// 3. A deadline that has passed, or is too far ahead, is refused and
+///    nothing is stored (`intro.is_timely`).
+/// 4. With no room, the request is left where it is.
+/// 5. Otherwise it is stored in one commit, pending or already approved.
+///
+/// An `Error` says nothing about the request, and it must stay at the
+/// mailbox.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.receive_intro(engine, queue, arrival)
+/// // -> Ok(Settled)
+/// ```
+pub fn receive_intro(
+  name: Handle(Message),
+  queue: Id(Queue),
+  arrival: intro.Arrival,
+) -> Result(Receipt, Failure) {
+  run(name, ReceiveIntro, fn(state) {
+    use held <- result.try(receiving(state, queue))
+
+    // A batch can outlive its name, and nothing of it may be stored then.
+    case held {
+      None -> Ok(NameGone)
+      Some(held) -> file_intro(state, held, arrival)
+    }
+  })
+}
+
+/// Steps 2 to 4 of `receive_intro`.
+fn file_intro(
+  state: State,
+  held: intro.Name,
+  arrival: intro.Arrival,
+) -> Result(Receipt, Failure) {
+  let now = state.clock()
+
+  use floor <- result.try(fault(store.intro_floor(state.store)))
+  use known <- result.try(
+    fault(store.intro_request_by_locator(state.store, arrival.locator)),
+  )
+  use room <- result.try(has_room(state, held.queue))
+
+  let timely = intro.is_timely(arrival.deadline, now:, floor:)
+
+  // A repeat is settled before anything else, so that a full list cannot
+  // keep one at the mailbox. A bad deadline is settled before room is
+  // looked at, for the same reason.
+  case known, timely, room {
+    Some(record), True, _ ->
+      keep_longer(state, record, arrival) |> result.replace(Settled)
+
+    Some(_), False, _ | None, False, _ -> Ok(Settled)
+    None, True, False -> Ok(NoRoom)
+
+    None, True, True ->
+      store_intro(state, now, held, arrival) |> result.replace(Settled)
+  }
+}
+
+/// Keeps a held request's locator for as long as this copy of it could
+/// still be accepted. The copy changes nothing else.
+fn keep_longer(
+  state: State,
+  record: store.IntroRecord,
+  arrival: intro.Arrival,
+) -> Result(Nil, Failure) {
+  case time.is_past(arrival.deadline, deadline: record.keep_until) {
+    False -> Ok(Nil)
+
+    True ->
+      fault(store.keep_intro_request(
+        state.store,
+        arrival.locator,
+        arrival.deadline,
+      ))
+  }
+}
+
+/// Step 5 of `receive_intro`. An automatic approval makes the same choices
+/// an operator's default does, except for a smaller budget. If the name's
+/// allowance is spent, or a contact already has the generated name, the
+/// request waits for the operator instead. Nothing of the requester's
+/// enters either choice.
+fn store_intro(
+  state: State,
+  now: Instant,
+  held: intro.Name,
+  arrival: intro.Arrival,
+) -> Result(Nil, Failure) {
+  use request <- result.try(
+    field.fresh_id(state.suite) |> result.replace_error(Unavailable),
+  )
+  use in_use <- result.try(fault(store.contact_names_in_use(state.store)))
+
+  let description = intro.generated_description(request)
+  let pending = intro_request.pending(arrival.deadline)
+
+  // The approval is the machine's own transition, so a request is never
+  // stored as approved past its deadline.
+  let approved = {
+    use spent <- result.try(intro.approve_automatically(held, now))
+    use _ <- result.try(
+      intro_request.transition(pending, intro_request.Approve(now))
+      |> result.replace_error(Nil),
+    )
+
+    // Two contacts with one name would make it refer to neither.
+    case intro.is_taken(description, in_use) {
+      True -> Error(Nil)
+      False -> Ok(spent)
+    }
+  }
+
+  // One insert either way, and only an approved request has work due.
+  case approved {
+    Error(Nil) ->
+      fault(store.insert_intro_request(
+        state.store,
+        now,
+        request,
+        held,
+        arrival,
+        None,
+      ))
+
+    Ok(spent) -> {
+      let choices =
+        store.IntroChoices(description:, budget: limits.auto_approval_budget)
+      use Nil <- result.map(
+        fault(store.insert_intro_request(
+          state.store,
+          now,
+          request,
+          spent,
+          arrival,
+          Some(choices),
+        )),
+      )
+
+      state.notify(IntroApproved)
+    }
+  }
+}
+
+/// Expires the pending requests whose deadline has passed, and deletes the
+/// finished ones no copy of which could still be accepted
+/// (`store.sweep_intro_requests`). Approved requests are never expired by
+/// the clock.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.sweep_intros(engine)
+/// // -> Ok(Nil)
+/// ```
+pub fn sweep_intros(name: Handle(Message)) -> Result(Nil, Failure) {
+  run(name, SweepIntros, fn(state) {
+    fault(store.sweep_intro_requests(state.store, state.clock()))
+  })
+}
+
+/// The stored request, or `NotFound`.
+fn intro_record(
+  state: State,
+  request: Id(intro.Request),
+) -> Result(store.IntroRecord, Failure) {
+  use found <- result.try(
+    fault(store.intro_request_by_id(state.store, request)),
+  )
+
+  option.to_result(found, NotFound)
+}
+
+/// A refused event in the contract's words.
+fn intro_refusal(refusal: intro_request.Refusal) -> Failure {
+  Refused(case refusal {
+    intro_request.DeadlinePassed -> "the request's deadline has passed"
+    intro_request.AlreadyExpired -> "the request has expired"
+    intro_request.AlreadyDeclined -> "the request was declined"
+    intro_request.NotApproved -> "the request was not approved"
+    intro_request.AlreadyApproved -> "the request was already approved"
+    intro_request.AlreadyFailed -> "the request was approved and failed"
+    intro_request.AlreadyRedeemed -> "the request was already redeemed"
+  })
+}
+
+/// The requests this daemon holds, the open ones first.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intros(engine, 0, 50)
+/// // -> Ok([record])
+/// ```
+pub fn intros(
+  name: Handle(Message),
+  skip: Int,
+  max: Int,
+) -> Result(List(store.IntroRecord), Failure) {
+  run(name, Intros, fn(state) {
+    fault(store.intro_requests(state.store, skip, max))
+  })
+}
+
+/// Approves a request for its operator, and commits what its contact will
+/// be called and its budget before anything is contacted. `None` is the
+/// generated name and this daemon's default budget. A name is checked as
+/// `rename` checks one, and refused if an open contact or another approved
+/// request already has it. Approving again changes nothing and answers with
+/// the first choices.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.approve_intro(engine, request, Some("bob"), None)
+/// // -> Ok(ApprovedNow(record))
+/// ```
+pub fn approve_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+  description: Option(String),
+  budget: Option(Int),
+) -> Result(Approved, Failure) {
+  run(name, ApproveIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+    use next <- result.try(
+      intro_request.transition(
+        record.model,
+        intro_request.Approve(state.clock()),
+      )
+      |> result.map_error(intro_refusal),
+    )
+
+    // An approval that holds already changes nothing, so its choices stand
+    // and the new ones are not even checked.
+    case next == record.model {
+      True -> Ok(ApprovedBefore(record))
+
+      False -> {
+        use choices <- result.try(intro_choices(
+          state,
+          request,
+          description,
+          budget,
+        ))
+        use Nil <- result.map(
+          fault(store.approve_intro_request(state.store, request, choices)),
+        )
+
+        state.notify(IntroApproved)
+        ApprovedNow(
+          store.IntroRecord(
+            ..record,
+            model: next,
+            contact_description: Some(choices.description),
+            budget: Some(choices.budget),
+          ),
+        )
+      }
+    }
+  })
+}
+
+/// The choices an approval commits, from what the operator gave.
+fn intro_choices(
+  state: State,
+  request: Id(intro.Request),
+  description: Option(String),
+  budget: Option(Int),
+) -> Result(store.IntroChoices, Failure) {
+  // Only the operator or the request's own identifier names a contact.
+  let description = case description {
+    Some(given) -> given
+    None -> intro.generated_description(request)
+  }
+
+  use Nil <- result.try(check_description(description))
+  use in_use <- result.try(fault(store.contact_names_in_use(state.store)))
+
+  // Two contacts with one name would make the name refer to neither.
+  use <- bool.guard(
+    intro.is_taken(description, in_use),
+    Error(Refused("another contact already has that name")),
+  )
+
+  Ok(store.IntroChoices(
+    description:,
+    budget: option.unwrap(budget, state.accept_budget),
+  ))
+}
+
+/// Declines a pending request. Declining a declined one succeeds, and
+/// declining an approved one is refused, because redeeming it may already
+/// have begun.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.decline_intro(engine, request)
+/// // -> Ok(Nil)
+/// ```
+pub fn decline_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+) -> Result(Nil, Failure) {
+  run(name, DeclineIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+    use next <- result.try(
+      intro_request.transition(record.model, intro_request.Decline)
+      |> result.map_error(intro_refusal),
+    )
+
+    // A decline that holds already writes nothing.
+    case next == record.model {
+      True -> Ok(Nil)
+
+      False ->
+        fault(store.end_intro_request(state.store, request, next.state, None))
+    }
+  })
+}
+
+/// The approved requests, for the redeemer.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.approved_intros(engine)
+/// // -> Ok([request])
+/// ```
+pub fn approved_intros(
+  name: Handle(Message),
+) -> Result(List(Id(intro.Request)), Failure) {
+  run(name, ApprovedIntros, fn(state) {
+    fault(store.approved_intro_requests(state.store))
+  })
+}
+
+/// The ticket of an approved request, and `None` for any other, so a
+/// redemption cannot start before the approval has committed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_ticket(engine, request)
+/// // -> Ok(Some(secret))
+/// ```
+pub fn intro_ticket(
+  name: Handle(Message),
+  request: Id(intro.Request),
+) -> Result(Option(Secret), Failure) {
+  run(name, IntroTicket, fn(state) {
+    fault(store.approved_intro_ticket(state.store, request))
+  })
+}
+
+/// Redeems an approved request with the invitation its ticket named.
+///
+/// The contact's name and budget are read from the request's own row, where
+/// the approval stored them. The caller passes neither, so a resumed
+/// redemption cannot use different ones, and the requester's text cannot
+/// reach either. The requester is told no description in the `Hello`,
+/// because the name an operator gives a stranger is for the operator.
+///
+/// An invitation with an open contact ends the request with that contact,
+/// before its deadline is looked at. That contact may have come from the
+/// same invitation accepted by hand. Otherwise the relationship and the end
+/// of the request are one commit. A request in any other state needs
+/// nothing, which is what a retry after a lost answer finds.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.redeem_intro(engine, request, file)
+/// // -> Ok(Ended)
+/// ```
+pub fn redeem_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+  file: Secret,
+) -> Result(Redemption, Failure) {
+  run(name, RedeemIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+
+    // The machine's own answer says whether a relationship may follow.
+    case
+      intro_request.transition(record.model, intro_request.Redeem),
+      record.contact_description,
+      record.budget
+    {
+      Ok(next), Some(description), Some(budget) if next != record.model ->
+        redeem_approved(
+          state,
+          record,
+          file,
+          store.IntroChoices(description:, budget:),
+        )
+
+      Ok(_), _, _ | Error(_), _, _ -> Ok(Ended)
+    }
+  })
+}
+
+/// Redeems a request already known to be approved.
+fn redeem_approved(
+  state: State,
+  record: store.IntroRecord,
+  file: Secret,
+  choices: store.IntroChoices,
+) -> Result(Redemption, Failure) {
+  // The file is exposed only to be decoded, as `accept` decodes one.
+  case invitation.decode(state.suite, secret.expose(file)) {
+    Error(_) -> settle_trouble(state, record, intro.Final)
+
+    Ok(invite) -> {
+      use earlier <- result.try(
+        fault(store.contact_by_invitation(state.store, invite.id)),
+      )
+
+      // Looking before joining is what keeps an invitation to one contact
+      // (ADR-011), and looking before its deadline is checked is what keeps
+      // a live contact from being called a failure.
+      case earlier {
+        Some(contact) ->
+          fault(store.end_intro_request(
+            state.store,
+            record.request,
+            intro_request.Redeemed,
+            Some(contact),
+          ))
+          |> result.replace(Ended)
+
+        None -> join_intro(state, record, invite, choices)
+      }
+    }
+  }
+}
+
+/// Starts the relationship and ends the request, in one commit.
+fn join_intro(
+  state: State,
+  record: store.IntroRecord,
+  invite: invitation.Invitation,
+  choices: store.IntroChoices,
+) -> Result(Redemption, Failure) {
+  use inbox <- result.try(new_inbox(state))
+
+  let terms =
+    relationship.Terms(inbox:, description: "", budget: choices.budget)
+  let joined =
+    relationship.join(state.suite, invite, state.policy, terms, state.clock())
+
+  // A refused join made nothing, so it can only be a trouble to judge.
+  case joined {
+    Error(refusal) -> settle_trouble(state, record, join_trouble(refusal))
+
+    Ok(made) ->
+      commit_change(
+        state,
+        store.IntroRedeemed(made, choices.description, record.request),
+        Some(made.state.contact),
+      )
+      |> result.replace(Ended)
+  }
+}
+
+/// What a refused join says about a later attempt. An expired invitation is
+/// in doubt and not final, because this daemon's clock may be ahead. A
+/// carrier the policy forbids is this daemon's own setting. A join refuses
+/// for nothing else but a failed draw or a failed step of the cryptography,
+/// which another attempt may not meet. The other refusals belong to
+/// transitions that a join never makes, so they prove nothing about the
+/// ticket and are retried.
+fn join_trouble(refusal: relationship.Refusal) -> intro.Trouble {
+  case refusal {
+    relationship.Carrier(_) -> intro.Final
+    relationship.InvitationExpired -> intro.Doubtful
+
+    relationship.CryptoFailed(_)
+    | relationship.NoRandomness
+    | relationship.DescriptionTooLong
+    | relationship.WrongPhase
+    | relationship.NotActive
+    | relationship.NoSession
+    | relationship.Undecryptable(_)
+    | relationship.MalformedMessage(_)
+    | relationship.TooLarge
+    | relationship.PayloadTooLarge
+    | relationship.ContentTypeTooLong
+    | relationship.NotPositive
+    | relationship.HeldFull
+    | relationship.DuplicateIgnored -> intro.Unreached
+  }
+}
+
+/// Reports a redemption attempt that failed. `intro.judge` says whether that
+/// ends the request, against its sealed deadline and this engine's clock.
+/// Only an approved request can end this way: a redeemed one has its
+/// relationship from the commit that ended it, and stays redeemed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.fail_intro(engine, request, intro.Doubtful)
+/// // -> Ok(StillApproved)
+/// ```
+pub fn fail_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+  trouble: intro.Trouble,
+) -> Result(Redemption, Failure) {
+  run(name, FailIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+
+    settle_trouble(state, record, trouble)
+  })
+}
+
+/// Ends a request as failed if this trouble ends it.
+fn settle_trouble(
+  state: State,
+  record: store.IntroRecord,
+  trouble: intro.Trouble,
+) -> Result(Redemption, Failure) {
+  let ruling =
+    intro.judge(trouble, deadline: record.model.deadline, now: state.clock())
+
+  // A request that is no longer approved refuses the event or is already
+  // failed, and has nothing left to fail.
+  case
+    intro_request.transition(record.model, intro_request.RedemptionFailed),
+    ruling
+  {
+    Error(_), _ -> Ok(Ended)
+    Ok(next), _ if next == record.model -> Ok(Ended)
+    Ok(_), intro.Retry -> Ok(StillApproved)
+
+    Ok(next), intro.End ->
+      fault(store.end_intro_request(
+        state.store,
+        record.request,
+        next.state,
+        None,
+      ))
+      |> result.replace(Ended)
+  }
+}
+
 // ------------------------------------------------------------- helpers
 
 /// Writes one commit and, only after it returned, tells the shell. The
@@ -1854,5 +2947,24 @@ pub fn kind_label(kind: JobKind) -> String {
     RendezvousFailures -> "rendezvous_failures"
     ReserveRendezvousGuess -> "reserve_rendezvous_guess"
     ReleaseRendezvousGuess -> "release_rendezvous_guess"
+    CreateName -> "create_name"
+    Names -> "names"
+    RotateName -> "rotate_name"
+    HandOutName -> "hand_out_name"
+    RemoveName -> "remove_name"
+    NameWork -> "name_work"
+    NameSettled -> "name_settled"
+    CountOverlaps -> "count_overlaps"
+    IntroQueues -> "intro_queues"
+    IntroIntake -> "intro_intake"
+    ReceiveIntro -> "receive_intro"
+    SweepIntros -> "sweep_intros"
+    Intros -> "intros"
+    ApproveIntro -> "approve_intro"
+    DeclineIntro -> "decline_intro"
+    ApprovedIntros -> "approved_intros"
+    IntroTicket -> "intro_ticket"
+    RedeemIntro -> "redeem_intro"
+    FailIntro -> "fail_intro"
   }
 }

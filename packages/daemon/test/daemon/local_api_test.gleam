@@ -229,6 +229,157 @@ pub fn the_agent_credential_is_forbidden_on_operator_ops_test() {
   assert fixture.calls(f.fake) == []
 }
 
+/// Every published-name and intro operation, with the request each sends
+/// and the answer it gets (ADR-017).
+pub fn every_name_and_intro_op_round_trips_test() {
+  use f <- fixture.with_server
+
+  let name = [#("name", json.string("agents@example.com"))]
+  let request = id.to_hex(fixture.intro_request_id())
+  let which = [#("request", json.string(request))]
+
+  let made =
+    ask(f, f.operator, "name_create", [
+      #("approval", json.string("auto")),
+      ..name
+    ])
+    |> succeeded
+  assert string_at(made, ["status"]) == "published"
+  assert string_at(made, ["record", "owner"])
+    == "agents.user._pondline.example.com"
+  assert decode.run(made, decode.at(["record", "ttl"], decode.int))
+    == Ok(limits.name_record_ttl_seconds)
+  assert string.starts_with(string_at(made, ["record", "text"]), "pondline:v=1")
+  assert string_at(made, ["record", "well_known_url"])
+    == "https://example.com/.well-known/pondline/agents"
+  assert string_at(made, ["record", "well_known_body"])
+    == string_at(made, ["record", "text"]) <> "\n"
+  assert string.length(string_at(made, ["key", "hash"])) == 64
+
+  // A rotation that was never handed out has two keys and no record.
+  let shown = ask(f, f.operator, "name_show", []) |> succeeded
+  let assert Ok([held]) =
+    decode.run(shown, decode.at(["names"], decode.list(decode.dynamic)))
+  assert string_at(held, ["status"]) == "rotating"
+  assert decode.run(
+      held,
+      decode.at(["record"], decode.optional(decode.dynamic)),
+    )
+    == Ok(None)
+  assert decode.run(
+      held,
+      decode.at(["previous_key", "age_seconds"], decode.int),
+    )
+    == Ok(100_000_090)
+
+  let _ = ask(f, f.operator, "name_show", name) |> succeeded
+  let _ = ask(f, f.operator, "name_rotate", name) |> succeeded
+  let _ = ask(f, f.operator, "name_remove", name) |> succeeded
+
+  // The stranger's bytes are base64 in one field and nowhere else.
+  let listed = ask(f, f.operator, "intro_list", []) |> succeeded
+  let field = "unverified_description_base64"
+  assert first_string(listed, "requests", field)
+    == bit_array.base64_encode(fixture.hostile_description, True)
+  assert first_string(listed, "requests", "state") == "pending"
+  assert first_string(listed, "requests", "request") == request
+
+  let _ =
+    ask(f, f.operator, "intro_list", [
+      #("limit", json.int(1_000_000)),
+      #("skip", json.int(-4)),
+    ])
+    |> succeeded
+  let approved =
+    ask(f, f.operator, "intro_approve", [
+      #("description", json.string("bob")),
+      #("budget", json.int(9)),
+      ..which
+    ])
+    |> succeeded
+  assert string_at(approved, ["outcome"]) == "approved"
+  assert string_at(approved, ["request", "contact_description"]) == "bob"
+  let again = ask(f, f.operator, "intro_approve", which) |> succeeded
+  assert string_at(again, ["outcome"]) == "already_approved"
+  let _ = ask(f, f.operator, "intro_decline", which) |> succeeded
+
+  assert fixture.calls(f.fake)
+    == [
+      "name_create agents@example.com AutoApprove",
+      "name_show -",
+      "name_show agents@example.com",
+      "name_rotate agents@example.com",
+      "name_remove agents@example.com",
+      "intro_list 0 50",
+      "intro_list 0 100",
+      "intro_approve " <> request <> " Some(\"bob\") Some(9)",
+      "intro_approve " <> request <> " None None",
+      "intro_decline " <> request,
+    ]
+}
+
+/// The agent's credential is refused before the arguments of any of these
+/// operations are read, whether they are right, absent or of the wrong
+/// type, and nothing reaches the backend. So an agent can neither read a
+/// stranger's words nor decide about them.
+pub fn the_agent_credential_reaches_no_name_or_intro_op_test() {
+  use f <- fixture.with_server
+
+  let right = [
+    #("name", json.string("agents@example.com")),
+    #("request", json.string(id.to_hex(fixture.intro_request_id()))),
+  ]
+  let wrong = [#("name", json.int(3)), #("request", json.bool(True))]
+  let operations = [
+    "name_create", "name_show", "name_rotate", "name_remove", "intro_list",
+    "intro_approve", "intro_decline",
+  ]
+
+  list.each(operations, fn(op) {
+    list.each([right, wrong, []], fn(args) {
+      assert category(ask(f, f.agent, op, args)) == protocol.Forbidden
+    })
+  })
+  assert fixture.calls(f.fake) == []
+}
+
+/// Bad arguments are invalid, and the answer repeats none of them.
+pub fn bad_name_and_intro_arguments_are_invalid_test() {
+  use f <- fixture.with_server
+
+  let marker = "S3CRET"
+  let request = #("request", json.string(id.to_hex(fixture.intro_request_id())))
+  let bad = [
+    #("name_create", []),
+    #("name_create", [#("name", json.string(marker <> "@example.com"))]),
+    #("name_create", [
+      #("name", json.string("agents@example.com")),
+      #("approval", json.string(marker)),
+    ]),
+    #("name_show", [#("name", json.string("agents@" <> marker))]),
+    #("name_rotate", [#("name", json.int(1))]),
+    #("name_remove", [#("name", json.string(marker))]),
+    #("intro_list", [#("limit", json.string(marker))]),
+    #("intro_approve", [#("description", json.string("bob"))]),
+    #("intro_approve", [request, #("description", json.int(1))]),
+    #("intro_approve", [request, #("budget", json.int(0))]),
+    #("intro_approve", [
+      request,
+      #("budget", json.int(limits.max_budget_messages + 1)),
+    ]),
+    #("intro_decline", [#("request", json.string(marker))]),
+    // A prefix is not an identifier.
+    #("intro_decline", [#("request", json.string("ab000000"))]),
+  ]
+
+  list.each(bad, fn(one) {
+    let assert protocol.Failed(protocol.Invalid, message) =
+      ask(f, f.operator, one.0, one.1)
+    assert !string.contains(message, marker)
+  })
+  assert fixture.calls(f.fake) == []
+}
+
 pub fn a_forbidden_op_is_refused_before_its_arguments_are_read_test() {
   use f <- fixture.with_server
 

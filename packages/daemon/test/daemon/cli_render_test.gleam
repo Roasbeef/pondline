@@ -13,6 +13,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/int
 import gleam/json
+import gleam/list
 import gleam/option.{None}
 import gleam/string
 
@@ -311,4 +312,49 @@ pub fn receive_escapes_a_content_type_test() {
 
   assert string.contains(text, " \\x1b[2J ")
   assert !string.contains(text, "\u{1b}")
+}
+
+/// A stranger's bytes, quoted. Each escape has one meaning, so different
+/// bytes never print the same. Ordinary text in any script is left as it
+/// is, and characters that cannot be seen, or that change the direction of
+/// the text, are written out.
+pub fn untrusted_bytes_print_one_way_test() {
+  let shown = fn(bytes) { cli_render.untrusted(bytes) }
+
+  assert shown(<<>>) == "\"\""
+  assert shown(<<"plain text":utf8>>) == "\"plain text\""
+  assert shown(<<"h\u{e9}llo \u{65e5}\u{672c} \u{1f600}":utf8>>)
+    == "\"h\u{e9}llo \u{65e5}\u{672c} \u{1f600}\""
+
+  // The quote and the backslash are escaped, so a stranger cannot write an
+  // escape or end its text.
+  assert shown(<<"\" x":utf8>>) == "\"\\\" x\""
+  assert shown(<<"\\xff":utf8>>) == "\"\\\\xff\""
+  assert shown(<<0xff>>) == "\"\\xff\""
+
+  // A truncated character, a surrogate and an overlong form are bytes.
+  assert shown(<<"a":utf8, 0xe6, 0x97>>) == "\"a\\xe6\\x97\""
+  assert shown(<<0xed, 0xa0, 0x80>>) == "\"\\xed\\xa0\\x80\""
+  assert shown(<<0xc0, 0xaf>>) == "\"\\xc0\\xaf\""
+
+  list.each(
+    [
+      // Controls, with a newline, a tab, an escape and a C1 control.
+      0x00, 0x09, 0x0a, 0x0d, 0x1b, 0x7f, 0x9b,
+      // Direction marks, embeddings, overrides and isolates.
+      0x61c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202d, 0x202e, 0x2066, 0x2067,
+      0x2069,
+      // Things with no width, spaces that are not the space, and fillers.
+      0xa0, 0xad, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff, 0x2028, 0x2029, 0x3000,
+      0x3164, 0xfe0f, 0xe0041,
+    ],
+    fn(code) {
+      let assert Ok(point) = string.utf_codepoint(code)
+      let text = string.from_utf_codepoints([point])
+      let printed = shown(<<text:utf8>>)
+
+      assert string.starts_with(printed, "\"\\u{")
+      assert !string.contains(printed, text)
+    },
+  )
 }

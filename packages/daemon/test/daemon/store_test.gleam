@@ -95,6 +95,9 @@ pub fn a_populated_first_schema_migrates_test() {
        ALTER TABLE relationships DROP COLUMN invitation;
        DROP TABLE send_keys;
        DROP TABLE rendezvous_failures;
+       DROP TABLE intro_names;
+       DROP TABLE intro_requests;
+       DROP TABLE intro_floor;
        PRAGMA user_version=1;",
       connection,
     )
@@ -111,6 +114,84 @@ pub fn a_populated_first_schema_migrates_test() {
 
   let assert Ok(connection) = sqlight.open(path)
   assert outbox_rows(connection) == Ok(rows_before)
+  let assert Ok(Nil) = sqlight.close(connection)
+}
+
+/// A populated database at schema 6, which is the last before published
+/// names, migrates in place (ADR-017). Every row it held survives, the new
+/// tables are there and empty, and the floor starts at nothing.
+pub fn a_populated_sixth_schema_migrates_test() {
+  let #(opened, path) = open()
+  let #(contact, _) = joined(opened)
+  let here = "127.0.0.1:4000"
+  let assert Ok(store.Reserved(_)) =
+    store.reserve_rendezvous_guess(opened, here, at)
+  let assert Ok(Nil) = store.close(opened)
+
+  // Take the file back to what a schema 6 build left on disk.
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "DROP TABLE intro_names;
+       DROP TABLE intro_requests;
+       DROP TABLE intro_floor;
+       PRAGMA user_version=6;",
+      connection,
+    )
+  let assert Ok(rows_before) = outbox_rows(connection)
+  let assert Ok(Nil) = sqlight.close(connection)
+
+  let assert Ok(migrated) = store.open(path, suite.suite())
+  let assert Ok(settings) = store.settings(migrated)
+  assert settings.user_version == 7
+  let assert Ok(Some(found)) = store.relationship_by_contact(migrated, contact)
+  assert found.relationship.contact == contact
+  assert store.rendezvous_failures(migrated, here, at) == Ok(1)
+
+  assert store.intro_names(migrated) == Ok([])
+  assert store.intro_requests(migrated, 0, 10) == Ok([])
+  assert store.intro_floor(migrated) == Ok(Instant(0))
+  assert store.sweep_intro_requests(migrated, at) == Ok(Nil)
+  let assert Ok(Nil) = store.close(migrated)
+
+  let assert Ok(connection) = sqlight.open(path)
+  assert outbox_rows(connection) == Ok(rows_before)
+  let assert Ok(Nil) = sqlight.close(connection)
+}
+
+/// The schema itself refuses a finished request that keeps its ticket or
+/// its description, an open one without them, a redeemed one without its
+/// contact, and an approved one without its choices. So no statement can
+/// leave one behind.
+pub fn the_schema_holds_what_each_intro_state_may_keep_test() {
+  let #(opened, path) = open()
+  let assert Ok(Nil) = store.close(opened)
+  let assert Ok(connection) = sqlight.open(path)
+  let insert = fn(state, ticket, description, name, budget, contact) {
+    sqlight.exec("DELETE FROM intro_requests;
+       INSERT INTO intro_requests
+         (locator, request, queue, name, state, deadline, keep_until,
+          received_at, ticket, description, contact_description, budget,
+          contact)
+       VALUES (x'01', x'02', x'03', 'a@b.c', '" <> state <> "', 1, 1, 1, " <> ticket <> ", " <> description <> ", " <> name <> ", " <> budget <> ", " <> contact <> ");", connection)
+    |> result.is_ok
+  }
+
+  assert insert("pending", "x'04'", "x''", "NULL", "NULL", "NULL")
+  assert !insert("pending", "NULL", "x''", "NULL", "NULL", "NULL")
+  assert !insert("pending", "x'04'", "NULL", "NULL", "NULL", "NULL")
+  assert insert("approved", "x'04'", "x''", "'n'", "1", "NULL")
+  assert !insert("approved", "x'04'", "x''", "NULL", "1", "NULL")
+  assert !insert("approved", "x'04'", "x''", "'n'", "NULL", "NULL")
+  assert insert("redeemed", "NULL", "NULL", "'n'", "1", "x'05'")
+  assert !insert("redeemed", "NULL", "NULL", "'n'", "1", "NULL")
+
+  list.each(["declined", "failed", "expired"], fn(state) {
+    assert insert(state, "NULL", "NULL", "NULL", "NULL", "NULL")
+    assert !insert(state, "x'04'", "NULL", "NULL", "NULL", "NULL")
+    assert !insert(state, "NULL", "x''", "NULL", "NULL", "NULL")
+    assert !insert(state, "NULL", "NULL", "NULL", "NULL", "x'05'")
+  })
   let assert Ok(Nil) = sqlight.close(connection)
 }
 

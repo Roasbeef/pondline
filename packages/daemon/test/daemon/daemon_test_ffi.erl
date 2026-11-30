@@ -1,6 +1,6 @@
 -module(daemon_test_ffi).
 -export([env/1, capture_start/0, capture_stop/0, capture_peek/0, set_clock_shift/2, clock_shift/1,
-         seal_or_crash/5, sealing_key/0, arm_crash/2, crash_if_armed/1]).
+         seal_or_crash/5, sealing_key/0, arm_crash/2, crash_if_armed/1, is_armed/1]).
 
 %% An environment variable as a Gleam `Result(String, Nil)`.
 env(Name) ->
@@ -102,3 +102,7 @@ crash_if_armed(Role) ->
             _ = binary:part(Secret, 1000000, 1),
             nil
     end.
+
+%% Whether a crash armed for `Role` has not happened yet.
+is_armed(Role) ->
+    persistent_term:get({?MODULE, armed, Role}, none) =/= none.

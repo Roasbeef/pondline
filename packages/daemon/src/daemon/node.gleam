@@ -11,7 +11,10 @@
 //// ├── scheduler     sends committed outbox rows (actor, runs of sends)
 //// ├── provisioner   creates committed queues at the mailbox (state machine)
 //// ├── fetch_manager one fetcher per live inbound queue (actor; each fetcher
-//// │                 is a state machine linked to it)
+//// │                 is a state machine linked to it), and one intro fetcher
+//// │                 per published name (ADR-017)
+//// ├── name_keeper   tells the mailbox what each published name should hold
+//// ├── redeemer      redeems approved intro requests (actor, runs)
 //// └── pairing       owns each inviter's spoken-code run (actor, ADR-016)
 //// ```
 ////
@@ -78,8 +81,10 @@ import daemon/events
 import daemon/fetch_manager
 import daemon/lock
 import daemon/mail
+import daemon/name_keeper
 import daemon/pairing
 import daemon/provisioner
+import daemon/redeemer
 import daemon/scheduler
 import daemon/status
 import daemon/store
@@ -139,6 +144,8 @@ type Names {
     scheduler: process.Name(scheduler.Message),
     provisioner: process.Name(provisioner.Message),
     fetch_manager: process.Name(fetch_manager.Message),
+    name_keeper: process.Name(name_keeper.Message),
+    redeemer: process.Name(redeemer.Message),
     pairing: process.Name(pairing.Message),
   )
 }
@@ -296,6 +303,8 @@ fn launch(
       scheduler: process.new_name("daemon_scheduler"),
       provisioner: process.new_name("daemon_provisioner"),
       fetch_manager: process.new_name("daemon_fetch_manager"),
+      name_keeper: process.new_name("daemon_name_keeper"),
+      redeemer: process.new_name("daemon_redeemer"),
       pairing: process.new_name("daemon_pairing"),
     )
   let directory = config.state_dir
@@ -312,10 +321,14 @@ fn launch(
       let sched = address(config, names.scheduler, "carrier", "scheduler")
       let fetch =
         address(config, names.fetch_manager, "carrier", "fetch_manager")
+      let keeper = address(config, names.name_keeper, "carrier", "name_keeper")
+      let redeem = address(config, names.redeemer, "carrier", "redeemer")
       fn() {
         provisioner.nudge(prov)
         scheduler.nudge(sched)
         fetch_manager.nudge(fetch)
+        name_keeper.nudge(keeper)
+        redeemer.reconnected(redeem)
       }
     }
   }
@@ -382,6 +395,28 @@ fn launch(
           dialer:,
           engine: address(config, names.engine, "fetch_manager", "engine"),
           status: address(config, names.status, "fetch_manager", "status"),
+          suite: config.suite,
+          timer: config.timer,
+        ),
+      ))
+      |> static_supervisor.add(name_keeper.supervised(
+        names.name_keeper,
+        name_keeper.Config(
+          dialer:,
+          engine: address(config, names.engine, "name_keeper", "engine"),
+          status: address(config, names.status, "name_keeper", "status"),
+          provision:,
+          now: config.poll_clock.now,
+          timer: config.timer,
+        ),
+      ))
+      |> static_supervisor.add(redeemer.supervised(
+        names.redeemer,
+        redeemer.Config(
+          dialer:,
+          engine: address(config, names.engine, "redeemer", "engine"),
+          suite: config.suite,
+          now: config.poll_clock.now,
           timer: config.timer,
         ),
       ))
@@ -446,6 +481,8 @@ type Routes {
     provisioner: mail.Handle(provisioner.Message),
     events: mail.Handle(events.Message(api.Event)),
     fetch_manager: mail.Handle(fetch_manager.Message),
+    name_keeper: mail.Handle(name_keeper.Message),
+    redeemer: mail.Handle(redeemer.Message),
   )
 }
 
@@ -461,6 +498,8 @@ fn notice_routes(config: Config, names: Names) -> Routes {
       "engine",
       "fetch_manager",
     ),
+    name_keeper: address(config, names.name_keeper, "engine", "name_keeper"),
+    redeemer: address(config, names.redeemer, "engine", "redeemer"),
   )
 }
 
@@ -513,6 +552,8 @@ fn route_notice(routes: Routes, notice: engine.Notice) -> Nil {
       events.publish(routes.events, api.ContactChanged(contact))
 
     engine.Topology -> fetch_manager.nudge(routes.fetch_manager)
+    engine.NamesChanged -> name_keeper.nudge(routes.name_keeper)
+    engine.IntroApproved -> redeemer.nudge(routes.redeemer)
   }
 }
 

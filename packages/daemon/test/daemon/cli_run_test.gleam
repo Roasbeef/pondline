@@ -8,6 +8,7 @@ import gleam/bit_array
 import gleam/erlang/process.{type Subject}
 import gleam/list
 import gleam/option.{None}
+import gleam/result
 import gleam/string
 import simplifile
 
@@ -72,6 +73,123 @@ pub fn contacts_list_prints_one_line_per_contact_test() {
 
   assert outcome.status == 0
   assert stdout(outcome) == contact_hex() <> " active budget=3/10 held=1 bob\n"
+}
+
+/// `name create` prints what to publish as one `field value` line each, and
+/// `name show` prints no record for a name that has none.
+pub fn name_commands_print_the_record_to_publish_test() {
+  use f <- fixture.with_server
+  let named = ["--name", "agents@example.com"]
+
+  let made = run(f, ["name", "create", ..named])
+  assert made.status == 0
+  let lines = string.split(stdout(made), "\n")
+  let assert Ok(value) =
+    list.find_map(lines, fn(line) {
+      string.split_once(line, "txt-value ") |> result.map(fn(cut) { cut.1 })
+    })
+  assert string.starts_with(value, "pondline:v=1;mb=")
+  assert lines
+    == [
+      "name agents@example.com",
+      "status published",
+      "approval operator",
+      "key " <> string.repeat("0", 63) <> "7 age=90s",
+      "txt-owner agents.user._pondline.example.com",
+      "txt-ttl 3600",
+      "txt-value " <> value,
+      "well-known-url https://example.com/.well-known/pondline/agents",
+      "well-known-body " <> value,
+      "",
+    ]
+
+  let shown = run(f, ["name", "show"])
+  assert shown.status == 0
+  assert string.contains(stdout(shown), "status rotating\n")
+  assert string.contains(stdout(shown), "previous-key ")
+  assert !string.contains(stdout(shown), "txt-")
+
+  assert stdout(run(f, ["name", "remove", ..named])) == "ok\n"
+  let json = run(f, ["name", "rotate", "--json", ..named])
+  assert string.starts_with(stdout(json), "{\"ok\":true,\"result\":{")
+}
+
+/// `intro list` prints a request on one line. The stranger's text comes
+/// last and fully escaped, so it can neither move the cursor, change the
+/// text's direction, start another line nor end its own quotes. JSON output
+/// is the daemon's line, with the bytes as base64.
+pub fn intro_commands_escape_the_strangers_text_test() {
+  use f <- fixture.with_server
+  let request = id.to_hex(fixture.intro_request_id())
+
+  let listed = run(f, ["intro", "list"])
+  assert listed.status == 0
+  assert stdout(listed)
+    == request
+    <> " pending agents@example.com deadline=2023-11-14T22:13:20Z"
+    <> " contact=- budget=- called=-"
+    <> " unverified=\"hi \\\"bob\\\"\\u{001b}[2J\\u{202e}\\xff\"\n"
+
+  let json = run(f, ["intro", "list", "--json"])
+  assert string.contains(
+    stdout(json),
+    "\"unverified_description_base64\":\""
+      <> bit_array.base64_encode(fixture.hostile_description, True)
+      <> "\"",
+  )
+  assert !string.contains(stdout(json), "bob")
+
+  let which = ["--request", request]
+  let approved =
+    run(f, [
+      "intro",
+      "approve",
+      "--description",
+      "bob",
+      "--budget",
+      "4",
+      ..which
+    ])
+  assert approved.status == 0
+  assert stdout(approved) == "approved called=\"bob\" budget=4\n"
+
+  // A repeat says that the first choices stand, and what they were.
+  let again = run(f, ["intro", "approve", "--budget", "4", ..which])
+  assert again.status == 0
+  assert string.starts_with(
+    stdout(again),
+    "already approved, and the first choices stand: called=\"first\"",
+  )
+  assert stdout(run(f, ["intro", "decline", ..which])) == "ok\n"
+}
+
+/// The agent's credential exits as forbidden on each of these commands, and
+/// a daemon that cannot serve exits as unavailable.
+pub fn name_and_intro_commands_use_the_exit_codes_test() {
+  use f <- fixture.with_server
+  let request = id.to_hex(fixture.intro_request_id())
+  let commands = [
+    ["name", "create", "--name", "agents@example.com"],
+    ["name", "show"],
+    ["name", "rotate", "--name", "agents@example.com"],
+    ["name", "remove", "--name", "agents@example.com"],
+    ["intro", "list"],
+    ["intro", "approve", "--request", request],
+    ["intro", "decline", "--request", request],
+  ]
+
+  list.each(commands, fn(command) {
+    let outcome = run_as_agent(f, command)
+    assert outcome.status == cli.exit_unauthorized
+    assert outcome.stdout == <<>>
+  })
+  assert fixture.calls(f.fake) == []
+
+  // Nothing is listening at this socket.
+  list.each(commands, fn(command) {
+    let outcome = run(f, list.append(command, ["--socket", f.dir <> "/none"]))
+    assert outcome.status == cli.exit_unavailable
+  })
 }
 
 pub fn send_reads_its_payload_from_a_file_test() {

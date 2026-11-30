@@ -13,6 +13,7 @@ import daemon/cli.{
   SpokenCode, Target, TicketAndFile, TicketOnly,
 }
 import daemon/fetcher
+import daemon/local_api_fixture as fixture
 import daemon/local_api_protocol as protocol
 import daemon/mailbox_client
 import daemon/pairing
@@ -413,6 +414,85 @@ pub fn contact_alias_parses_and_resolves_a_petname_test() {
   )
 }
 
+/// The published-name and intro commands, what each sends, and how long
+/// each waits (ADR-017).
+pub fn name_and_intro_commands_test() {
+  let name = fixture.published_name()
+  let action = fn(arguments) {
+    let assert Ok(Client(action:, ..)) = parse(list.append(arguments, common))
+    action
+  }
+  let named = ["--name", "agents@example.com"]
+
+  let create = action(["name", "create", ..named])
+  assert create == cli.CreateName(name, OperatorApproves)
+  assert action(["name", "create", "--auto-approve", ..named])
+    == cli.CreateName(name, AutoApprove)
+  assert action(["name", "show"]) == cli.ShowNames(None)
+  assert action(["name", "show", ..named]) == cli.ShowNames(Some(name))
+  let rotate = action(["name", "rotate", ..named])
+  assert rotate == cli.RotateName(name)
+  assert action(["name", "remove", ..named]) == cli.RemoveName(name)
+
+  assert action(["intro", "list"]) == cli.ListIntros(limit: 50, skip: 0)
+  assert action(["intro", "list", "--limit", "100", "--skip", "200"])
+    == cli.ListIntros(limit: 100, skip: 200)
+  let approve = ["intro", "approve", "--request", hex]
+  assert action(approve) == cli.ApproveIntro(identifier(hex), None, None)
+  assert action(list.append(approve, ["--description", "bob", "--budget", "5"]))
+    == cli.ApproveIntro(identifier(hex), Some("bob"), Some(5))
+  assert action(["intro", "decline", "--request", hex])
+    == cli.DeclineIntro(identifier(hex))
+
+  // Only the two that wait for the mailbox wait long, and for at least as
+  // long as the daemon may.
+  assert cli.timeout_ms(create) == cli.invitation_timeout_ms
+  assert cli.timeout_ms(rotate) == cli.invitation_timeout_ms
+  assert cli.invitation_timeout_ms > api.bootstrap_wait_ms + api.invite_wait_ms
+  assert cli.timeout_ms(cli.ShowNames(None)) == 10_000
+  assert cli.input_of(create) == NoInput
+}
+
+/// Bad name and intro command lines are usage errors that repeat nothing
+/// but the name of an option. `intro request` is not built yet, and is an
+/// unknown command.
+pub fn bad_name_and_intro_command_lines_are_usage_errors_test() {
+  let marker = "S3cret"
+  let bad = [
+    ["name"],
+    ["name", "create"],
+    ["name", "create", "--name", marker <> "@example.com"],
+    ["name", "create", "--name", "agents@example.com", marker],
+    ["name", "create", "--name", "agents@example.com", "--" <> marker],
+    ["name", "show", "--name", marker],
+    ["name", "rotate"],
+    ["name", "remove", "--name", "agents@example.com", "--name", marker],
+    ["intro"],
+    ["intro", "request", "agents@example.com"],
+    ["intro", "list", "--limit", "101"],
+    ["intro", "list", "--skip", "-1"],
+    ["intro", "approve"],
+    ["intro", "approve", "--request", marker],
+    ["intro", "approve", "--request", "ab000000"],
+    ["intro", "approve", "--request", hex, "--budget", "0"],
+    ["intro", "decline", "--request", hex, "--description", marker],
+  ]
+
+  list.each(bad, fn(arguments) {
+    let assert Error(message) = parse(list.append(arguments, common))
+    assert !string.contains(message, marker)
+      || message == "unknown option --" <> marker
+  })
+  assert parse(["intro", "request", "agents@example.com"])
+    == Error("unknown command")
+
+  // The help says what automatic approval does.
+  assert string.contains(
+    cli.usage,
+    "--auto-approve pairs with anyone who pays the postage",
+  )
+}
+
 pub fn daemon_test() {
   let assert Ok(RunDaemon(options)) =
     parse([
@@ -575,6 +655,13 @@ fn every_command() -> List(List(String)) {
     ["audit"],
     ["messages"],
     ["incidents"],
+    ["name", "create", "--name", "agents@example.com"],
+    ["name", "show"],
+    ["name", "rotate", "--name", "agents@example.com"],
+    ["name", "remove", "--name", "agents@example.com"],
+    ["intro", "list"],
+    ["intro", "approve", "--request", hex],
+    ["intro", "decline", "--request", hex],
     ["health"],
     ["init", "--stdin"],
     ["daemon", "--mailbox", "h:80", "--provision-file", "p"],

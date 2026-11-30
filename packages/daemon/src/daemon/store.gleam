@@ -98,17 +98,26 @@
 ////    rendezvous endpoint (schema 6, ADR-016): reserved before a guess can
 ////    be spent, released only on a verified success. It is the one piece
 ////    of rendezvous state a daemon stores.
+//// 6. `intro_names`, `insert_intro_name` and `update_intro_names` keep the
+////    published names, and `insert_intro_request`, `approve_intro_request`
+////    and `end_intro_request` the requests sent to them (schema 7,
+////    ADR-017). `approved_intro_ticket` is the only read of a ticket.
 
+import core/capability
 import core/crypto/suite.{type Suite}
+import core/endpoint
 import core/envelope.{type Padded}
 import core/id.{
-  type Contact, type Envelope, type Id, type Invitation as InvitationKind,
-  type Message as MessageKind, type Queue,
+  type Blob, type Contact, type Envelope, type Id,
+  type Invitation as InvitationKind, type Message as MessageKind, type Queue,
 }
+import core/intro_key
+import core/intro_request
 import core/invitation
 import core/limits
 import core/mailbox/codec
 import core/mailbox/protocol
+import core/name_record
 import core/offer.{type Offer}
 import core/plan.{type Effect, type EnvelopeRef, type Plan, type Record}
 import core/relationship.{type Relationship}
@@ -118,6 +127,7 @@ import core/secret
 import core/snapshot
 import core/time.{type Instant, Instant}
 import daemon/internal/sql_param.{type Param}
+import daemon/intro
 import daemon/schema
 import daemon/sql
 import gleam/bool
@@ -237,6 +247,17 @@ pub type Commit {
   /// key remembered with the message it produced in the same transaction,
   /// so a retry that finds the key finds a message that is committed.
   KeyedSend(plan: Plan(Relationship), version: Int, key: SendKey)
+
+  /// An approved intro request redeemed (ADR-017): `Started` under the name
+  /// the approval stored, and the request ended as redeemed with that
+  /// contact, in one transaction. A relationship that a request produced
+  /// therefore never exists beside a request that says otherwise, whenever
+  /// the daemon stops.
+  IntroRedeemed(
+    plan: Plan(Relationship),
+    description: String,
+    request: Id(intro.Request),
+  )
 
   /// An invitation consumed: the offer is replaced and the relationship it
   /// produced is inserted, atomically, under the offer's label.
@@ -417,6 +438,45 @@ pub type InvitationFile {
 /// never another run's.
 pub opaque type Reservation {
   Reservation(seq: Int)
+}
+
+/// One intro request as stored (ADR-017), without its ticket. Only
+/// `approved_intro_ticket` reads that.
+pub type IntroRecord {
+  IntroRecord(
+    /// The identifier this daemon drew for it.
+    request: Id(intro.Request),
+    /// The name it was sent to.
+    name: name_record.Name,
+    /// Where it stands, with the requester's deadline.
+    model: intro_request.Model,
+    /// The latest deadline any copy of it carried. Its locator is kept
+    /// until then, so every copy that could still be accepted is
+    /// recognised.
+    keep_until: Instant,
+    /// When this daemon stored it.
+    received_at: Instant,
+    /// The requester's own words, until the request ends. Any bytes, and a
+    /// `Secret` so that they print nowhere but the operator's list.
+    description: Option(secret.Secret),
+    /// What the contact is called, once approved. Never the requester's
+    /// text.
+    contact_description: Option(String),
+    /// The contact's inbound budget, once approved.
+    budget: Option(Int),
+    /// The relationship, once redeemed.
+    contact: Option(Id(Contact)),
+  )
+}
+
+/// The local choices an approval stores before anything is contacted.
+pub type IntroChoices {
+  IntroChoices(
+    /// What the contact will be called.
+    description: String,
+    /// The inbound messages it may deliver.
+    budget: Int,
+  )
 }
 
 /// What `reserve_rendezvous_guess` decided.
@@ -707,6 +767,18 @@ fn apply(
       use _ <- result.try(put_send_key(store, now, plan.state.contact, key))
 
       Ok(committed)
+    }
+
+    IntroRedeemed(plan:, description:, request:) -> {
+      use _ <- result.try(insert_relationship(store, plan.state, description))
+      use _ <- result.try(write_intro_end(
+        store,
+        request,
+        intro_request.Redeemed,
+        Some(plan.state.contact),
+      ))
+
+      settle(store, now, plan)
     }
 
     Redeemed(offer:, offer_version:, description:, plan:) -> {
@@ -2067,6 +2139,643 @@ pub fn release_rendezvous_guess(
   use <- transaction(store)
 
   write(store, sql.release_rendezvous_guess(seq: reservation.seq))
+}
+
+// ----------------------------------------------------------- intro names
+
+/// Every published name, oldest first, those being removed included
+/// (ADR-017). The private halves and capabilities come back inside the
+/// typed keys and capabilities of `core`, which print as closures.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_names(store)
+/// // -> Ok([name])
+/// ```
+pub fn intro_names(store: Store) -> Result(List(intro.Name), Error) {
+  use rows <- result.try(query(store, sql.intro_names()))
+
+  list.try_map(rows, fn(row) {
+    intro_name(row) |> result.map_error(fn(_) { corrupt("intro_names") })
+  })
+}
+
+/// Stores a new name with everything the mailbox will be told, before it is
+/// told anything. A second live name with the same text fails on the
+/// schema's unique index.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.insert_intro_name(store, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn insert_intro_name(store: Store, name: intro.Name) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  // The key pair and the capabilities are exposed here to be written, and
+  // like the rest of the file they are protected by its mode alone.
+  write(
+    store,
+    sql.insert_intro_name(
+      queue: id.to_bytes(name.queue),
+      name: name_record.name_to_string(name.name),
+      approval: approval_name(name.approval),
+      mailbox: endpoint.to_string(name.mailbox),
+      read_capability: capability.expose(name.read),
+      admin_capability: capability.expose(name.admin),
+      current_pair: secret.expose(intro_key.to_secret(name.current.pair)),
+      current_since: name.current.since.unix_seconds,
+    ),
+  )
+}
+
+/// Replaces names as one change. A removed name also declines its pending
+/// requests in that transaction, so no request is left for an operator to
+/// approve under a name it no longer has. Approved requests are untouched.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.update_intro_names(store, [name])
+/// // -> Ok(Nil)
+/// ```
+pub fn update_intro_names(
+  store: Store,
+  names: List(intro.Name),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  list.try_each(names, fn(name) {
+    use _ <- result.try(write_intro_name(store, name))
+
+    // Only a name in use can hold pending requests.
+    case name.state {
+      intro.Live -> Ok(Nil)
+
+      intro.Removing ->
+        write(
+          store,
+          sql.decline_pending_intro_requests(queue: id.to_bytes(name.queue)),
+        )
+    }
+  })
+}
+
+/// Deletes a removed name with its keys. Its requests stay until their own
+/// deadlines.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.forget_intro_name(store, queue)
+/// // -> Ok(Nil)
+/// ```
+pub fn forget_intro_name(store: Store, queue: Id(Queue)) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write(store, sql.delete_intro_name(queue: id.to_bytes(queue)))
+}
+
+/// Writes every column of a name that can change, in the caller's
+/// transaction.
+fn write_intro_name(store: Store, name: intro.Name) -> Result(Nil, Error) {
+  let exposed = fn(key: intro.Key) {
+    secret.expose(intro_key.to_secret(key.pair))
+  }
+
+  write(
+    store,
+    sql.update_intro_name(
+      state: case name.state {
+        intro.Live -> "live"
+        intro.Removing -> "removing"
+      },
+      current_pair: exposed(name.current),
+      current_since: name.current.since.unix_seconds,
+      previous_pair: option.map(name.previous, exposed),
+      previous_since: option.map(name.previous, fn(key) {
+        key.since.unix_seconds
+      }),
+      revision: name.revision,
+      settled: name.settled,
+      overlap_left: name.overlap_left,
+      auto_since: name.auto_since.unix_seconds,
+      auto_used: name.auto_used,
+      queue: id.to_bytes(name.queue),
+    ),
+  )
+}
+
+/// Builds a name from its row, or nothing when any column does not decode.
+fn intro_name(row: sql.IntroNames) -> Result(intro.Name, Nil) {
+  use queue <- result.try(id.from_bytes(row.queue))
+  use name <- result.try(
+    name_record.parse_name(row.name) |> result.replace_error(Nil),
+  )
+  use approval <- result.try(parse_approval(row.approval))
+  use state <- result.try(parse_name_state(row.state))
+  use mailbox <- result.try(
+    endpoint.parse(row.mailbox) |> result.replace_error(Nil),
+  )
+  use read <- result.try(capability.from_bytes(row.read_capability))
+  use admin <- result.try(capability.from_bytes(row.admin_capability))
+  use current <- result.try(intro_stored_key(
+    row.current_pair,
+    row.current_since,
+  ))
+
+  // The schema keeps the previous pair and its time together, so one
+  // without the other is a damaged row.
+  use previous <- result.map(case row.previous_pair, row.previous_since {
+    None, None -> Ok(None)
+    Some(pair), Some(since) -> intro_stored_key(pair, since) |> result.map(Some)
+    Some(_), None | None, Some(_) -> Error(Nil)
+  })
+
+  intro.Name(
+    queue:,
+    name:,
+    approval:,
+    state:,
+    mailbox:,
+    read:,
+    admin:,
+    current:,
+    previous:,
+    revision: row.revision,
+    settled: row.settled,
+    overlap_left: row.overlap_left,
+    auto_since: Instant(row.auto_since),
+    auto_used: row.auto_used,
+  )
+}
+
+/// A stored key pair with the time it was made.
+fn intro_stored_key(pair: BitArray, since: Int) -> Result(intro.Key, Nil) {
+  intro_key.from_secret(secret.new(pair))
+  |> result.map(intro.Key(_, Instant(since)))
+}
+
+/// The `approval` column of a name.
+fn approval_name(approval: offer.Approval) -> String {
+  case approval {
+    offer.OperatorApproves -> "operator"
+    offer.AutoApprove -> "auto"
+  }
+}
+
+/// The approval an `approval` column names.
+fn parse_approval(name: String) -> Result(offer.Approval, Nil) {
+  // Any other text is a damaged row.
+  case name {
+    "operator" -> Ok(offer.OperatorApproves)
+    "auto" -> Ok(offer.AutoApprove)
+    _ -> Error(Nil)
+  }
+}
+
+/// The state a name's `state` column names.
+fn parse_name_state(name: String) -> Result(intro.NameState, Nil) {
+  // Any other text is a damaged row.
+  case name {
+    "live" -> Ok(intro.Live)
+    "removing" -> Ok(intro.Removing)
+    _ -> Error(Nil)
+  }
+}
+
+// -------------------------------------------------------- intro requests
+
+/// Stores a request this daemon has not seen, in one transaction: as
+/// pending for the operator (`None`), or already approved with the choices
+/// given, together with the name whose automatic approval it spent. An
+/// automatic approval so takes the same committed step an operator's does,
+/// before anything is contacted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.insert_intro_request(store, now, request, name, arrival, None)
+/// // -> Ok(Nil)
+/// ```
+pub fn insert_intro_request(
+  store: Store,
+  now: Instant,
+  request: Id(intro.Request),
+  name: intro.Name,
+  arrival: intro.Arrival,
+  choices: Option(IntroChoices),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  // The name changes only when one of its automatic approvals was spent.
+  use _ <- result.try(case choices {
+    None -> Ok(Nil)
+    Some(_) -> write_intro_name(store, name)
+  })
+
+  // Choices are what makes the row approved instead of pending.
+  let state = case choices {
+    None -> intro_request.Pending
+    Some(_) -> intro_request.Approved
+  }
+
+  // The ticket and the description are exposed here to be written, and the
+  // schema clears both when the request ends.
+  write(
+    store,
+    sql.insert_intro_request(
+      locator: id.to_bytes(arrival.locator),
+      request: id.to_bytes(request),
+      queue: id.to_bytes(name.queue),
+      name: name_record.name_to_string(name.name),
+      state: intro_state_name(state),
+      deadline: arrival.deadline.unix_seconds,
+      keep_until: arrival.deadline.unix_seconds,
+      received_at: now.unix_seconds,
+      ticket: Some(secret.expose(arrival.ticket)),
+      description: Some(secret.expose(arrival.description)),
+      contact_description: option.map(choices, fn(made) { made.description }),
+      budget: option.map(choices, fn(made) { made.budget }),
+    ),
+  )
+}
+
+/// The request whose ticket names this blob, in any state.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_request_by_locator(store, locator)
+/// // -> Ok(None)
+/// ```
+pub fn intro_request_by_locator(
+  store: Store,
+  locator: Id(Blob),
+) -> Result(Option(IntroRecord), Error) {
+  find_intro_request(store, None, Some(id.to_bytes(locator)))
+}
+
+/// The request with this identifier.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_request_by_id(store, request)
+/// // -> Ok(Some(record))
+/// ```
+pub fn intro_request_by_id(
+  store: Store,
+  request: Id(intro.Request),
+) -> Result(Option(IntroRecord), Error) {
+  find_intro_request(store, Some(id.to_bytes(request)), None)
+}
+
+/// The one request either key finds. Both columns are unique.
+fn find_intro_request(
+  store: Store,
+  request: Option(BitArray),
+  locator: Option(BitArray),
+) -> Result(Option(IntroRecord), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.find_intro_request(request:, locator:),
+  ))
+
+  // The columns are the list query's, so one function decodes both.
+  list.try_map(rows, fn(row) {
+    intro_record(sql.IntroRequests(
+      request: row.request,
+      name: row.name,
+      state: row.state,
+      deadline: row.deadline,
+      keep_until: row.keep_until,
+      received_at: row.received_at,
+      description: row.description,
+      contact_description: row.contact_description,
+      budget: row.budget,
+      contact: row.contact,
+    ))
+  })
+  |> result.map(first)
+}
+
+/// The requests still held, oldest first, with the open ones before the
+/// finished, after the first `skip` and at most `max`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_requests(store, 0, 50)
+/// // -> Ok([record])
+/// ```
+pub fn intro_requests(
+  store: Store,
+  skip: Int,
+  max: Int,
+) -> Result(List(IntroRecord), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_requests(limit: max, offset: skip),
+  ))
+
+  list.try_map(rows, intro_record)
+}
+
+/// How many requests of one name wait for the operator.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.pending_intro_count(store, queue)
+/// // -> Ok(0)
+/// ```
+pub fn pending_intro_count(
+  store: Store,
+  queue: Id(Queue),
+) -> Result(Int, Error) {
+  use rows <- result.try(query(
+    store,
+    sql.pending_intro_count(queue: id.to_bytes(queue)),
+  ))
+
+  Ok(first_or(list.map(rows, fn(row) { row.total }), 0))
+}
+
+/// Approves a pending request and stores the local choices with it, which
+/// is the commit that precedes every contact with the ticket's mailbox.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.approve_intro_request(store, request, choices)
+/// // -> Ok(Nil)
+/// ```
+pub fn approve_intro_request(
+  store: Store,
+  request: Id(intro.Request),
+  choices: IntroChoices,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+  use rows <- result.try(query(
+    store,
+    sql.approve_intro_request(
+      contact_description: Some(choices.description),
+      budget: Some(choices.budget),
+      request: id.to_bytes(request),
+    ),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// Ends an open request in a final state, erasing its ticket and
+/// description in the same transaction. `contact` is present exactly when
+/// the state is redeemed, which the schema checks.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.end_intro_request(store, request, intro_request.Declined, None)
+/// // -> Ok(Nil)
+/// ```
+pub fn end_intro_request(
+  store: Store,
+  request: Id(intro.Request),
+  state: intro_request.State,
+  contact: Option(Id(Contact)),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write_intro_end(store, request, state, contact)
+}
+
+/// `end_intro_request` in the caller's transaction. A request that is not
+/// open is a `Conflict`, which rolls back whatever was to commit with it: a
+/// relationship is never stored for a request that cannot say so.
+fn write_intro_end(
+  store: Store,
+  request: Id(intro.Request),
+  state: intro_request.State,
+  contact: Option(Id(Contact)),
+) -> Result(Nil, Error) {
+  use rows <- result.try(query(
+    store,
+    sql.end_intro_request(
+      state: intro_state_name(state),
+      contact: option.map(contact, id.to_bytes),
+      request: id.to_bytes(request),
+    ),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// Keeps a request's locator until `keep_until`, after a copy of it that
+/// carried a later deadline.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.keep_intro_request(store, locator, deadline)
+/// // -> Ok(Nil)
+/// ```
+pub fn keep_intro_request(
+  store: Store,
+  locator: Id(Blob),
+  keep_until: Instant,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write(
+    store,
+    sql.keep_intro_request(
+      keep_until: keep_until.unix_seconds,
+      locator: id.to_bytes(locator),
+    ),
+  )
+}
+
+/// The approved requests, whose redemption has begun or will resume.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.approved_intro_requests(store)
+/// // -> Ok([request])
+/// ```
+pub fn approved_intro_requests(
+  store: Store,
+) -> Result(List(Id(intro.Request)), Error) {
+  use rows <- result.try(query(store, sql.approved_intro_requests()))
+
+  intro_request_ids(list.map(rows, fn(row) { row.request }))
+}
+
+/// The ticket of an approved request, and `None` for a request in any other
+/// state. This is the one read of a stored ticket, which is what keeps
+/// every mailbox uncontacted until the approval has committed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.approved_intro_ticket(store, request)
+/// // -> Ok(Some(secret))
+/// ```
+pub fn approved_intro_ticket(
+  store: Store,
+  request: Id(intro.Request),
+) -> Result(Option(secret.Secret), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.approved_intro_ticket(request: id.to_bytes(request)),
+  ))
+
+  Ok(
+    first(rows)
+    |> option.then(fn(row) { row.ticket })
+    |> option.map(secret.new),
+  )
+}
+
+/// Expires the pending requests whose deadline has passed at `now`, then
+/// deletes the finished ones no copy of which could still be accepted. The
+/// floor is raised to the latest deadline among the deleted, in the same
+/// transaction. A copy of a deleted request is at or under the floor, so it
+/// is refused even if the clock is later set back (`intro.is_timely`).
+///
+/// Each step is one statement and the whole sweep one commit. Strangers
+/// choose the deadlines, and could give a thousand requests the same one.
+/// A sweep that finds nothing to do takes no write lock.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.sweep_intro_requests(store, now)
+/// // -> Ok(Nil)
+/// ```
+pub fn sweep_intro_requests(store: Store, now: Instant) -> Result(Nil, Error) {
+  let now = now.unix_seconds
+
+  use due <- result.try(query(store, sql.intro_sweep_due(now:)))
+  use <- bool.guard(due == [], Ok(Nil))
+  use <- transaction(store)
+  use _ <- result.try(write(store, sql.expire_intro_requests(now:)))
+  use latest <- result.try(query(store, sql.latest_finished_intro_request(now:)))
+
+  // The expiry above may have left requests that a later copy still keeps,
+  // and then there is nothing to delete yet.
+  case latest {
+    [] -> Ok(Nil)
+
+    [row, ..] -> {
+      use floor <- result.try(intro_floor(store))
+      use _ <- result.try(write(
+        store,
+        sql.set_intro_floor(floor: int.max(floor.unix_seconds, row.keep_until)),
+      ))
+
+      write(store, sql.prune_intro_requests(now:))
+    }
+  }
+}
+
+/// The latest deadline of any request already deleted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_floor(store)
+/// // -> Ok(Instant(0))
+/// ```
+pub fn intro_floor(store: Store) -> Result(Instant, Error) {
+  use rows <- result.try(query(store, sql.intro_floor()))
+
+  // The migration wrote the one row, so its absence is a damaged file and
+  // never a floor of zero.
+  case rows {
+    [row, ..] -> Ok(Instant(row.floor))
+    [] -> Error(corrupt("intro_floor"))
+  }
+}
+
+/// What every open contact is called, and what every approved request's
+/// contact will be.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.contact_names_in_use(store)
+/// // -> Ok(["alice"])
+/// ```
+pub fn contact_names_in_use(store: Store) -> Result(List(String), Error) {
+  use rows <- result.try(query(store, sql.contact_names_in_use()))
+
+  Ok(list.map(rows, fn(row) { row.description }))
+}
+
+/// Decodes the request identifiers a query selected.
+fn intro_request_ids(
+  rows: List(BitArray),
+) -> Result(List(Id(intro.Request)), Error) {
+  list.try_map(rows, fn(bytes) {
+    id.from_bytes(bytes)
+    |> result.map_error(fn(_) { corrupt("intro_requests") })
+  })
+}
+
+/// Builds a request record from its row.
+fn intro_record(row: sql.IntroRequests) -> Result(IntroRecord, Error) {
+  let broken = corrupt("intro_requests")
+
+  use request <- result.try(
+    id.from_bytes(row.request) |> result.replace_error(broken),
+  )
+  use name <- result.try(
+    name_record.parse_name(row.name) |> result.replace_error(broken),
+  )
+  use state <- result.try(parse_intro_state(row.state))
+  use contact <- result.map(optional_id(row.contact, "intro_requests"))
+
+  IntroRecord(
+    request:,
+    name:,
+    model: intro_request.Model(state:, deadline: Instant(row.deadline)),
+    keep_until: Instant(row.keep_until),
+    received_at: Instant(row.received_at),
+    description: option.map(row.description, secret.new),
+    contact_description: row.contact_description,
+    budget: row.budget,
+    contact:,
+  )
+}
+
+/// The `state` column of a request.
+fn intro_state_name(state: intro_request.State) -> String {
+  case state {
+    intro_request.Pending -> "pending"
+    intro_request.Approved -> "approved"
+    intro_request.Redeemed -> "redeemed"
+    intro_request.Declined -> "declined"
+    intro_request.Failed -> "failed"
+    intro_request.Expired -> "expired"
+  }
+}
+
+/// The request state a `state` column names.
+fn parse_intro_state(name: String) -> Result(intro_request.State, Error) {
+  // Any other text is a damaged row.
+  case name {
+    "pending" -> Ok(intro_request.Pending)
+    "approved" -> Ok(intro_request.Approved)
+    "redeemed" -> Ok(intro_request.Redeemed)
+    "declined" -> Ok(intro_request.Declined)
+    "failed" -> Ok(intro_request.Failed)
+    "expired" -> Ok(intro_request.Expired)
+    _ -> Error(corrupt("intro_requests"))
+  }
 }
 
 // ------------------------------------------------------------------ meta
