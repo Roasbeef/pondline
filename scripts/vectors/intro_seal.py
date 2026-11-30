@@ -9,7 +9,7 @@ output:
 
     OPENSSL=/opt/homebrew/opt/openssl@3/bin/openssl \
       python3 -I scripts/vectors/intro_seal.py \
-      > packages/core/test/core/intro_seal_vectors.txt
+      > packages/primitives/test/primitives/intro_seal_vectors.txt
 
 Every value is lowercase hex. A vector named `open_ok_*` must seal to
 `request` from its inputs and open to its fields; one named `open_bad_*`
