@@ -357,7 +357,9 @@ pub fn classify(
     | Ok(protocol.RendezvousClaimed(..))
     | Ok(protocol.RendezvousSent)
     | Ok(protocol.RendezvousMessages(_))
-    | Ok(protocol.RendezvousClosed) -> Transient
+    | Ok(protocol.RendezvousClosed)
+    | Ok(protocol.IntroKeyStored)
+    | Ok(protocol.IntroKeyServed(..)) -> Transient
 
     Error(_) -> Transient
   }
@@ -394,6 +396,10 @@ fn classify_refusal(reason: protocol.Refusal) -> Verdict {
     // later attempt may meet a corrected clock. The row's own deadline ends
     // the retries.
     protocol.BadDeadline -> Transient
+
+    // Only an `IntroAppend` can be refused this way, so on an ordinary
+    // append it is an unexpected answer, retried like the others.
+    protocol.BadAdmission -> Transient
   }
 }
 

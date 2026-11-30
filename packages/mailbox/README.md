@@ -1,6 +1,6 @@
 # mailbox
 
-The `mailbox` package stores padded ciphertext for recipients who are offline and returns it when they ask (`docs/spec.md` §2.2, §6). It keeps queues, envelopes, sealed ticket blobs, short-lived rendezvous slots for pairing by spoken code, the SHA-256 hashes of the capabilities that authorize each operation, and tombstones for acknowledged envelopes. It never sees plaintext. This README is the short map of the package at commit `49a51b3`, with the rendezvous slot as of `a2aadc2`; the full walk-through of the append and long-poll paths, the state machines and the schema is [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md). The per-package contract (key types, traffic, invariants) is in [CLAUDE.md](CLAUDE.md).
+The `mailbox` package stores padded ciphertext for recipients who are offline and returns it when they ask (`docs/spec.md` §2.2, §6). It keeps queues, envelopes, sealed ticket blobs, short-lived rendezvous slots for pairing by spoken code, intro queues where strangers ask a published name for pairing, the SHA-256 hashes of the capabilities that authorize each operation, and tombstones for acknowledged envelopes. It never sees plaintext. This README is the short map of the package at commit `49a51b3`, with the rendezvous slot as of `a2aadc2`; the full walk-through of the append and long-poll paths, the state machines and the schema is [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md). The per-package contract (key types, traffic, invariants) is in [CLAUDE.md](CLAUDE.md).
 
 The wire format is `core/mailbox/codec` and the request and response types are `core/mailbox/protocol`, both in `packages/core`. The Tor sidecar that forwards an onion service to the mailbox's loopback port is described in [ADR-001](../../docs/adr/001-tor-sidecar.md). Actor mechanics come from [weft](../../docs/weft.md).
 
@@ -58,7 +58,7 @@ The connection process does all waiting, so a parked long poll blocks only its o
 | `mailbox/http` | Framing: the `413`, `404`, `405` and `400` decisions, the per-request log line | Protocol semantics; durable state |
 | `mailbox/node` | The `rest_for_one` supervisor, `Names`, and the long-poll sequence run in the caller's process | The waiter table; the database |
 | `mailbox/coordinator` | The one `Store`, and the order commands run in | What a request means |
-| `mailbox/service` | Authorization, idempotency, quota, deadlines, tombstones, blobs, rendezvous slots and their caps, the nameplate draw | The connection and the SQL text; time (passed in as `now`) |
+| `mailbox/service` | Authorization, idempotency, quota, deadlines, tombstones, blobs, rendezvous slots and their caps, the nameplate draw, intro queues and the order of an `IntroAppend`'s checks | The connection and the SQL text; time (passed in as `now`) |
 | `mailbox/store` | Pragmas, migrations, `transaction`, every SQL statement | Protocol rules; which process calls it |
 | `mailbox/notifier` | The table from wake key (a queue identifier, or a rendezvous reader's capability hash) to waiting wake subjects | Envelopes; timers |
 | `mailbox/sweeper` | Its periodic tick | The sweep itself, which runs in the coordinator |
@@ -96,7 +96,7 @@ flowchart TB
 2. **Decode.** `http.answer` runs `codec.decode_request`; a failure becomes `Refused(codec.refusal(error))` so the client reads one kind of answer (`http.gleam:259`).
 3. **Dispatch.** `node.handle` reads the clock and calls `coordinator.handle` with a 30_000 ms call timeout (`node.gleam:138`). A timeout or a missing coordinator is `Refused(Unavailable)`, and the command may still commit afterwards, so a client treats `Unavailable` as outcome unknown.
 4. **Apply.** `coordinator.handle_message` runs `service.handle` to completion before reading the next message (`coordinator.gleam:197`). Each write is one `store.transaction`, which issues `BEGIN IMMEDIATE` (`store.gleam:347`). A storage error becomes `Refused(Unavailable)` without the error text.
-5. **Wake.** After the commit, `announce` sends a `Notify` for each wake key the command named (`service.Served.wakes`): the queue after an `Appended`, the other side's reader after a `RendezvousSent`, both sides' readers after a `RendezvousClosed`. Then the reply goes to the caller.
+5. **Wake.** After the commit, `announce` sends a `Notify` for each wake key the command named (`service.Served.wakes`): the queue after an `Appended` (for an `IntroAppend`, only one that stored a request), the other side's reader after a `RendezvousSent`, both sides' readers after a `RendezvousClosed`. Then the reply goes to the caller.
 6. **Long poll.** `wait_for_append` registers a wake subject with the notifier before its last look at the database, then waits `min(wait_seconds, limits.long_poll_seconds)` (25) seconds, fetches once more, and calls `notifier.forget` (`node.gleam:284`). The step-by-step sequence is in [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md#pipeline-a-long-poll-fetch).
 
 The sweeper sends `Sweep(now)` to the coordinator on a fixed-delay `actor.periodic` tick every `sweep_period_ms` (60_000, set at `mailbox.gleam:71`), with a 30_000 ms reply timeout (`sweeper.gleam:55`). It drops the result; the next tick retries.
@@ -136,13 +136,34 @@ sequenceDiagram
 
 The guess cap ADR-016 rests on is not here. The mailbox cannot see a failed confirmation; the daemon counts those per endpoint and refuses a code once the count is reached.
 
+## The intro queue
+
+A published name ([ADR-017](../../docs/adr/017-named-intro-endpoints.md)) points at an intro queue, where a stranger leaves a sealed request. The name is public, so the queue has no append capability. A proof of work admits each request instead, and an hourly rate limits how many are admitted. The owner reads the queue with the ordinary `Fetch` and `Ack`.
+
+**Tables.** Migration `sql/004_intro.sql` adds `queues.intro_difficulty`, set only on an intro queue, with a check that such a queue has no append hash. It also adds `intro_keys` (one row per queue, with the current key document and the previous one), `intro_admissions` (one row per admitted request) and `intro_state` (one row with the secret behind the proof-of-work challenges and a time floor).
+
+**Operations.** `CreateIntroQueue` needs a provisioning grant. The mailbox sets the difficulty (`service.intro_difficulty`, 22 bits), and the first intro queue also creates the secret. `PutIntroKey`, under the admin capability, replaces the queue's one or two key documents. Until the first one, the queue answers strangers as if it did not exist. `GetIntroKey` answers the documents, the current challenge and the difficulty to anyone. `IntroAppend` carries the request, a deadline and a proof. The mailbox stores the request under the first 16 bytes of its SHA-256 (`intro_pow.envelope_id`), so the same bytes are always the same envelope. `Append` and `PutBlob` on an intro queue are `Unauthorized`.
+
+**Order of checks.** An `IntroAppend` is checked in this order, and the first failure is the answer. The length check needs only the request's bytes. The others run in one write transaction with the insert.
+
+| Check | Answer |
+| --- | --- |
+| The request is exactly 2169 bytes | `Malformed` |
+| The queue is an intro queue with a key | `Unauthorized` |
+| The request is new: no envelope, tombstone or admission row holds it | The first receipt again, or `Conflict` if the full digest differs |
+| Under 60 admissions in the last hour, under 256 pending, and bytes to spare | `QuotaExceeded` |
+| The deadline is after now and at most 24 hours away | `BadDeadline` |
+| The proof is valid for the current or the previous epoch's challenge | `BadAdmission` |
+
+**One proof, one append.** An admission row stays for an hour even if its envelope is acknowledged or expires first. A proof can be spent for at most 20 minutes, so it has always expired before its row is deleted. Deleting a row also moves the time floor to when that row left the window. Challenges and the hourly count never read an earlier time than the floor, so a clock that jumps ahead and is set back cannot make a spent proof valid again. A retry wakes no one, because otherwise anyone could end the owner's long polls for free.
+
 ## Startup
 
 `pondline-mailbox serve --db <path> [--port <n>] [--tor-state <dir> [--tor-bin <path>]]` resolves any requested Tor sidecar before starting the node, and starts the node before the listener, so no request arrives before the database is open and migrated (`mailbox.gleam:562`). `--port` defaults to `0` (ephemeral loopback port). The coordinator opens the store in its initialiser with a 5000 ms start timeout, so a bad file fails the start (`coordinator.gleam:109`). The server binds `127.0.0.1` only. With `--tor-state`, `host_onion` starts the resolved `pondline-tor` sidecar, hosts an onion service named `mailbox` that forwards to the bound port, writes `<tor-state>/onion` (`0600`), and prints `onion <host>.onion:80` after the `listening` line ([ADR-015](../../docs/adr/015-grant-tokens-and-daemon-config.md)). `pondline-mailbox status --db <path>` queries `store.status` (`store.gleam:899`) directly in one read transaction without booting the supervisor.
 
 ## Storage
 
-One SQLite file, opened by `store.open_with` with WAL, `synchronous=FULL`, `fullfsync` and `foreign_keys` on, and a 5000 ms busy timeout (`store.gleam:227`). The schema is at version 3 (`schema.gleam:6`): `sql/001_initial.sql` creates `grants`, `queues`, `envelopes` and `tombstones`, `sql/002_blobs.sql` adds `blobs`, and `sql/003_rendezvous.sql` adds `rendezvous` and `rendezvous_messages`. `store.migrate` applies the list through `PRAGMA user_version` and refuses a file written by a newer build (`store.gleam:298`). Table detail and the missing foreign keys are explained in [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md#storage).
+One SQLite file, opened by `store.open_with` with WAL, `synchronous=FULL`, `fullfsync` and `foreign_keys` on, and a 5000 ms busy timeout (`store.gleam:227`). The schema is at version 4 (`schema.gleam:6`): `sql/001_initial.sql` creates `grants`, `queues`, `envelopes` and `tombstones`, `sql/002_blobs.sql` adds `blobs`, `sql/003_rendezvous.sql` adds `rendezvous` and `rendezvous_messages`, and `sql/004_intro.sql` adds the intro queue's column and tables. `store.migrate` applies the list through `PRAGMA user_version` and refuses a file written by a newer build (`store.gleam:298`). Table detail and the missing foreign keys are explained in [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md#storage).
 
 ## Where to go next
 
@@ -151,6 +172,7 @@ One SQLite file, opened by `store.open_with` with WAL, `synchronous=FULL`, `full
 | How an `Append` is authorized and de-duplicated | [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md), "Pipeline: an Append"; `docs/spec.md` §6.4 |
 | How the long poll avoids a missed append | [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md), "Pipeline: a long-poll Fetch" |
 | The rendezvous slot for spoken codes | [docs/architecture/mailbox.md](../../docs/architecture/mailbox.md), "Pipeline: a rendezvous slot"; [ADR-016](../../docs/adr/016-spoken-pairing-codes.md); `service.serve` |
+| Intro queues, challenges and proofs | [ADR-017](../../docs/adr/017-named-intro-endpoints.md), "Addendum"; [crypto profile §13](../../docs/crypto-profile-v1.md); `service.intro_append` |
 | Sealed ticket blobs | [ADR-009](../../docs/adr/009-invitation-tickets.md); `service.store_blob`, `service.fetch_blob` |
 | Why SQL is generated | [ADR-007](../../docs/adr/007-parrot-sql-codegen.md) |
 | Log fields and crash reports | [ADR-012](../../docs/adr/012-logging-and-crash-reports.md) |

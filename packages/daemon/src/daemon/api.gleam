@@ -1048,7 +1048,9 @@ fn open_slot(
       | protocol.RendezvousClaimed(..)
       | protocol.RendezvousSent
       | protocol.RendezvousMessages(_)
-      | protocol.RendezvousClosed ->
+      | protocol.RendezvousClosed
+      | protocol.IntroKeyStored
+      | protocol.IntroKeyServed(..) ->
         poll.Fail(Refused("the mailbox did not open a rendezvous"))
     }
   })
@@ -1091,7 +1093,9 @@ fn claim_slot(
       | protocol.RendezvousOpened(..)
       | protocol.RendezvousSent
       | protocol.RendezvousMessages(_)
-      | protocol.RendezvousClosed ->
+      | protocol.RendezvousClosed
+      | protocol.IntroKeyStored
+      | protocol.IntroKeyServed(..) ->
         poll.Fail(Refused("the rendezvous did not accept the claim"))
     }
   })
@@ -1268,7 +1272,9 @@ fn store_blob(
         | protocol.RendezvousClaimed(..)
         | protocol.RendezvousSent
         | protocol.RendezvousMessages(_)
-        | protocol.RendezvousClosed ->
+        | protocol.RendezvousClosed
+        | protocol.IntroKeyStored
+        | protocol.IntroKeyServed(..) ->
           poll.Fail(Refused("the mailbox did not store the invitation"))
       }
     },
@@ -1312,7 +1318,9 @@ fn fetch_blob(
         | protocol.RendezvousClaimed(..)
         | protocol.RendezvousSent
         | protocol.RendezvousMessages(_)
-        | protocol.RendezvousClosed ->
+        | protocol.RendezvousClosed
+        | protocol.IntroKeyStored
+        | protocol.IntroKeyServed(..) ->
           poll.Fail(Refused("the mailbox did not return the invitation"))
       }
     },

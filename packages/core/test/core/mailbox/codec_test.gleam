@@ -3,6 +3,7 @@ import core/capability.{
 }
 import core/envelope.{type Padded}
 import core/id.{type Id, type Queue}
+import core/intro_key.{type IntroKey}
 import core/limits
 import core/mailbox/codec
 import core/mailbox/protocol.{type Request, type Response}
@@ -12,6 +13,7 @@ import core/tlv
 import gleam/bit_array
 import gleam/int
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/string
 import qcheck
 
@@ -162,7 +164,7 @@ fn requests() -> qcheck.Generator(Request) {
     delete,
     put_blob,
     get_blob,
-    ..rendezvous_requests()
+    ..list.append(rendezvous_requests(), intro_requests())
   ])
 }
 
@@ -217,6 +219,64 @@ fn rendezvous_requests() -> List(qcheck.Generator(Request)) {
   }
 
   [open, claim, send, fetch, close]
+}
+
+/// The four intro queue requests (ADR-017). A request body is never filled
+/// with the marker byte: a damaged length can make the parser read the
+/// body's bytes as type numbers, and an error does carry those.
+fn intro_requests() -> List(qcheck.Generator(Request)) {
+  let create = {
+    use provision, queue, read, admin <- qcheck.map4(
+      capabilities(),
+      ids(),
+      capabilities(),
+      capabilities(),
+    )
+    protocol.CreateIntroQueue(provision:, queue:, read:, admin:)
+  }
+  let put = {
+    use queue, admin, keys <- qcheck.map3(ids(), capabilities(), key_sets())
+    protocol.PutIntroKey(queue:, admin:, keys:)
+  }
+  let get = qcheck.map(ids(), fn(queue) { protocol.GetIntroKey(queue:) })
+  let append = {
+    use queue, first, retention_deadline, nonce <- qcheck.map4(
+      ids(),
+      qcheck.bounded_int(0, 255),
+      instants(),
+      qcheck.fixed_size_byte_aligned_bit_array(8),
+    )
+    protocol.IntroAppend(
+      queue:,
+      request: <<first, sealed(limits.intro_request_bytes - 1):bits>>,
+      retention_deadline:,
+      admission: protocol.ProofOfWork(nonce:),
+    )
+  }
+
+  [create, put, get, append]
+}
+
+/// A key document that differs for each `n`; the ML-KEM half is opaque to
+/// the codec.
+fn key_document(n: Int) -> IntroKey {
+  let rest = { limits.intro_key_bytes - 1 } * 8
+  let assert Ok(key) = intro_key.decode(<<1, n:size(rest)>>)
+  key
+}
+
+/// One document, or a current one and its predecessor.
+fn key_sets() -> qcheck.Generator(protocol.IntroKeys) {
+  use n, rotating <- qcheck.map2(qcheck.bounded_int(0, 1000), qcheck.bool())
+
+  case rotating {
+    False -> protocol.IntroKeys(current: key_document(n), previous: None)
+    True ->
+      protocol.IntroKeys(
+        current: key_document(n),
+        previous: Some(key_document(n + 1)),
+      )
+  }
 }
 
 /// Nameplates over the whole six-digit range, with the edges drawn often.
@@ -278,6 +338,7 @@ const refusals = [
   protocol.Malformed,
   protocol.UnsupportedVersion,
   protocol.Unavailable,
+  protocol.BadAdmission,
 ]
 
 fn responses() -> qcheck.Generator(Response) {
@@ -303,7 +364,7 @@ fn responses() -> qcheck.Generator(Response) {
     )
     |> qcheck.map(fn(envelopes) { protocol.Batch(envelopes:) })
   let refused =
-    qcheck.bounded_int(0, 7)
+    qcheck.bounded_int(0, 8)
     |> qcheck.map(fn(index) {
       let assert Ok(reason) = list.first(list.drop(refusals, index))
       protocol.Refused(reason:)
@@ -325,6 +386,15 @@ fn responses() -> qcheck.Generator(Response) {
       protocol.RendezvousMessages(messages:)
     })
 
+  let served = {
+    use keys, challenge, difficulty <- qcheck.map3(
+      key_sets(),
+      qcheck.fixed_size_byte_aligned_bit_array(32),
+      qcheck.bounded_int(0, 255),
+    )
+    protocol.IntroKeyServed(keys:, challenge:, difficulty:)
+  }
+
   qcheck.from_generators(created, [
     appended,
     batch,
@@ -338,6 +408,8 @@ fn responses() -> qcheck.Generator(Response) {
     qcheck.constant(protocol.RendezvousSent),
     messages,
     qcheck.constant(protocol.RendezvousClosed),
+    qcheck.constant(protocol.IntroKeyStored),
+    served,
   ])
 }
 
@@ -813,7 +885,11 @@ fn request_kind(request: Request) -> Int {
     | protocol.Ack(..)
     | protocol.DeleteQueue(..)
     | protocol.PutBlob(..)
-    | protocol.GetBlob(..) -> 0
+    | protocol.GetBlob(..)
+    | protocol.CreateIntroQueue(..)
+    | protocol.PutIntroKey(..)
+    | protocol.GetIntroKey(..)
+    | protocol.IntroAppend(..) -> 0
   }
 }
 
@@ -832,6 +908,8 @@ fn response_kind(response: Response) -> Int {
     | protocol.QueueDeleted
     | protocol.BlobStored(..)
     | protocol.SealedBlob(..)
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(..) -> 0
   }
 }
@@ -962,4 +1040,386 @@ pub fn a_rendezvous_request_checks_the_version_first_test() {
 
   assert codec.decode_request(with_version(bytes, 2))
     == Error(codec.UnsupportedVersion)
+}
+
+// ----------------------------------------------------- unchanged encodings
+
+@external(erlang, "erlang", "md5")
+fn md5(data: BitArray) -> BitArray
+
+/// Every message that existed before ADR-017 encodes to the bytes it did
+/// then. The digest was computed by this test against the codec as it was
+/// before that change, over each request, response and refusal in order.
+pub fn earlier_messages_keep_their_bytes_test() {
+  let assert Ok(padded) = envelope.pad(<<1, 2, 3>>)
+  let assert Ok(plate) = nameplate.from_int(123_456)
+  let at = time.Instant(1_800_000_000)
+  let read = distinct_capability(1)
+  let append = distinct_capability(2)
+
+  let requests = [
+    protocol.CreateQueue(
+      provision: distinct_capability(3),
+      queue: ident(),
+      read:,
+      append:,
+      admin: distinct_capability(4),
+    ),
+    protocol.Append(
+      queue: ident(),
+      append:,
+      envelope: ident(),
+      retention_deadline: at,
+      ciphertext: padded,
+    ),
+    protocol.Fetch(queue: ident(), read:, wait_seconds: 25, max_envelopes: 16),
+    protocol.Ack(queue: ident(), read:, envelopes: [ident(), ident()]),
+    protocol.DeleteQueue(queue: ident(), admin: distinct_capability(4)),
+    protocol.PutBlob(
+      queue: ident(),
+      admin: distinct_capability(4),
+      blob: ident(),
+      retrieve: distinct_capability(5),
+      retention_deadline: at,
+      sealed: <<9, 9>>,
+    ),
+    protocol.GetBlob(blob: ident(), retrieve: distinct_capability(5)),
+    protocol.OpenRendezvous(
+      provision: distinct_capability(3),
+      rendezvous: ident(),
+      read:,
+      append:,
+      lifetime_seconds: 600,
+    ),
+    protocol.ClaimRendezvous(nameplate: plate, read:, append:),
+    a_send(<<1, 2, 3>>),
+    protocol.RendezvousFetch(
+      rendezvous: ident(),
+      read:,
+      after: -1,
+      wait_seconds: 5,
+    ),
+    protocol.CloseRendezvous(rendezvous: ident(), read:),
+  ]
+
+  let answers = [
+    protocol.QueueCreated(ident()),
+    protocol.Appended(protocol.AppendReceipt(
+      queue: ident(),
+      envelope: ident(),
+      digest: <<7:256>>,
+      retention_deadline: at,
+    )),
+    protocol.Batch([
+      envelope.StoredEnvelope(
+        queue: ident(),
+        envelope: ident(),
+        retention_deadline: at,
+        ciphertext: padded,
+      ),
+    ]),
+    protocol.Acked,
+    protocol.QueueDeleted,
+    protocol.BlobStored(ident()),
+    protocol.SealedBlob(<<9, 9>>),
+    protocol.RendezvousOpened(nameplate: plate, expires_at: at),
+    protocol.RendezvousClaimed(rendezvous: ident(), expires_at: at),
+    protocol.RendezvousSent,
+    protocol.RendezvousMessages([
+      protocol.RendezvousMessage(index: 1, body: <<5>>),
+    ]),
+    protocol.RendezvousClosed,
+    protocol.Refused(protocol.Unauthorized),
+    protocol.Refused(protocol.Conflict),
+    protocol.Refused(protocol.QuotaExceeded),
+    protocol.Refused(protocol.TooLarge),
+    protocol.Refused(protocol.BadDeadline),
+    protocol.Refused(protocol.Malformed),
+    protocol.Refused(protocol.UnsupportedVersion),
+    protocol.Refused(protocol.Unavailable),
+  ]
+
+  let bytes =
+    bit_array.concat(list.append(
+      list.map(requests, codec.encode_request),
+      list.map(answers, codec.encode_response),
+    ))
+
+  assert bit_array.base16_encode(md5(bytes))
+    == "5F672D17731681B3B4EF65A4A9B7CA2F"
+}
+
+// ------------------------------------------------------------ intro queues
+
+/// An intro append every test below starts from.
+fn an_intro_append() -> Request {
+  protocol.IntroAppend(
+    queue: ident(),
+    request: fill(limits.intro_request_bytes),
+    retention_deadline: time.Instant(unix_seconds: 5),
+    admission: protocol.ProofOfWork(nonce: <<1, 2, 3, 4, 5, 6, 7, 8>>),
+  )
+}
+
+fn served(keys: protocol.IntroKeys) -> Response {
+  protocol.IntroKeyServed(keys:, challenge: fill(32), difficulty: 22)
+}
+
+/// The generators reach every intro queue kind, with one document and with
+/// two, so the properties above are about them too.
+pub fn the_generators_reach_every_intro_kind_test() {
+  let #(drawn, _) =
+    qcheck.generate(
+      qcheck.tuple2(requests(), responses()),
+      2000,
+      qcheck.seed(property_seed),
+    )
+  let reached =
+    list.fold(drawn, 0, fn(seen, pair) {
+      let request = case pair.0 {
+        protocol.CreateIntroQueue(..) -> 1
+        protocol.PutIntroKey(keys: protocol.IntroKeys(previous: None, ..), ..) ->
+          2
+        protocol.PutIntroKey(..) -> 4
+        protocol.GetIntroKey(..) -> 8
+        protocol.IntroAppend(..) -> 16
+        _ -> 0
+      }
+      let response = case pair.1 {
+        protocol.IntroKeyStored -> 32
+        protocol.IntroKeyServed(
+          keys: protocol.IntroKeys(previous: None, ..),
+          ..,
+        ) -> 64
+        protocol.IntroKeyServed(..) -> 128
+        protocol.Refused(protocol.BadAdmission) -> 256
+        _ -> 0
+      }
+      int.bitwise_or(seen, int.bitwise_or(request, response))
+    })
+
+  assert reached == 511
+}
+
+/// The exact bytes of the messages short enough to write out, and of the
+/// fixed fields of the two long ones.
+pub fn intro_messages_have_the_documented_bytes_test() {
+  let queue = fill(id.id_bytes)
+
+  assert codec.encode_request(protocol.GetIntroKey(queue: ident()))
+    == <<0, 2, 0, 1, 2, 1, 15, 4, 16, queue:bits>>
+  assert codec.encode_response(protocol.IntroKeyStored)
+    == <<0, 2, 0, 1, 2, 1, 14>>
+  assert codec.encode_response(protocol.Refused(protocol.BadAdmission))
+    == <<0, 2, 0, 1, 2, 1, 6, 32, 1, 9>>
+
+  // 2169 is a three-byte BigSize, 0xfd and then the length.
+  assert codec.encode_request(an_intro_append())
+    == <<
+      0,
+      2,
+      0,
+      1,
+      2,
+      1,
+      16,
+      4,
+      16,
+      queue:bits,
+      16,
+      8,
+      5:64,
+      58,
+      0xfd,
+      2169:16,
+      fill(2169):bits,
+      60,
+      9,
+      1,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+    >>
+
+  assert codec.encode_response(
+      served(protocol.IntroKeys(current: key_document(7), previous: None)),
+    )
+    == <<
+      0,
+      2,
+      0,
+      1,
+      2,
+      1,
+      15,
+      56,
+      0xfd,
+      3202:16,
+      intro_key.encode(key_document(7)):bits,
+      0:size(12_808),
+      62,
+      32,
+      fill(32):bits,
+      64,
+      1,
+      22,
+    >>
+}
+
+/// An answer with one document and an answer with two are the same size, so
+/// `GetIntroKey` answers a fixed size; so is a `PutIntroKey` of either.
+pub fn one_document_and_two_are_the_same_size_test() {
+  let one = protocol.IntroKeys(current: key_document(1), previous: None)
+  let two =
+    protocol.IntroKeys(
+      current: key_document(1),
+      previous: Some(key_document(2)),
+    )
+  let put = fn(keys) {
+    codec.encode_request(protocol.PutIntroKey(
+      queue: ident(),
+      admin: marked_capability(),
+      keys:,
+    ))
+  }
+
+  assert bit_array.byte_size(codec.encode_response(served(one)))
+    == bit_array.byte_size(codec.encode_response(served(two)))
+  assert bit_array.byte_size(put(one)) == bit_array.byte_size(put(two))
+
+  // The slots are as many as a queue may hold documents.
+  let assert Ok(stream) = tlv.parse(put(one), max_bytes: 10_000)
+  let assert Ok(slots) = tlv.peek(stream, 56, tlv.bytes)
+  assert bit_array.byte_size(slots)
+    == limits.max_intro_keys * limits.intro_key_bytes
+}
+
+/// The key slots have one encoding: a first slot that is not a document, a
+/// second that is neither a document nor zeros, and any other length are
+/// refused, in the request and the answer alike.
+pub fn intro_key_slots_are_strict_test() {
+  let document = intro_key.encode(key_document(3))
+  let empty = <<0:size({ limits.intro_key_bytes * 8 })>>
+  let not_empty = <<0:size({ limits.intro_key_bytes * 8 - 8 }), 1>>
+  let request =
+    codec.encode_request(protocol.PutIntroKey(
+      queue: ident(),
+      admin: marked_capability(),
+      keys: protocol.IntroKeys(current: key_document(3), previous: None),
+    ))
+  let answer =
+    codec.encode_response(
+      served(protocol.IntroKeys(current: key_document(3), previous: None)),
+    )
+
+  list.each(
+    [
+      <<>>,
+      document,
+      <<empty:bits, empty:bits>>,
+      <<empty:bits, document:bits>>,
+      <<document:bits, not_empty:bits>>,
+      <<document:bits, 2, document:bits>>,
+      <<document:bits, document:bits, document:bits>>,
+      <<document:bits, empty:bits, 0>>,
+    ],
+    fn(slots) {
+      assert codec.decode_request(with_record(request, 56, slots))
+        == Error(codec.Malformed(tlv.InvalidField(56)))
+      assert codec.decode_response(with_record(answer, 56, slots))
+        == Error(codec.Malformed(tlv.InvalidField(56)))
+    },
+  )
+}
+
+/// A request is its one length: a byte fewer, a byte more, its padded size
+/// and nothing at all are refused before the mailbox sees them.
+pub fn an_intro_request_has_one_length_test() {
+  let bytes = codec.encode_request(an_intro_append())
+
+  assert codec.decode_request(bytes) == Ok(an_intro_append())
+  list.each(
+    [
+      0,
+      limits.intro_request_bytes - 1,
+      limits.intro_request_bytes + 1,
+      limits.max_intro_request_bytes,
+    ],
+    fn(size) {
+      assert codec.decode_request(with_record(bytes, 58, fill(size)))
+        == Error(codec.Malformed(tlv.InvalidField(58)))
+    },
+  )
+}
+
+/// An admission is a known kind with that kind's exact body. An unknown
+/// kind, no body, a short nonce and a long one are refused, and so is an
+/// append with no admission.
+pub fn an_admission_is_a_known_kind_and_its_body_test() {
+  let bytes = codec.encode_request(an_intro_append())
+
+  list.each(
+    [
+      <<>>,
+      <<1>>,
+      <<0, 0:64>>,
+      <<2, 0:64>>,
+      <<1, 0:56>>,
+      <<1, 0:72>>,
+      <<0:64>>,
+    ],
+    fn(admission) {
+      assert codec.decode_request(with_record(bytes, 60, admission))
+        == Error(codec.Malformed(tlv.InvalidField(60)))
+    },
+  )
+
+  let assert Ok(without) =
+    bit_array.slice(bytes, 0, bit_array.byte_size(bytes) - 11)
+  assert codec.decode_request(without)
+    == Error(codec.Malformed(tlv.MissingRequired(60)))
+}
+
+/// No encoding of an intro queue carries an append capability, and no
+/// intro append carries a capability or names its own envelope.
+pub fn intro_requests_with_a_stray_field_are_refused_test() {
+  let capability = fill(capability.capability_bytes)
+  let create =
+    codec.encode_request(protocol.CreateIntroQueue(
+      provision: marked_capability(),
+      queue: ident(),
+      read: marked_capability(),
+      admin: marked_capability(),
+    ))
+  let append = codec.encode_request(an_intro_append())
+  let get = codec.encode_request(protocol.GetIntroKey(queue: ident()))
+
+  assert codec.decode_request(with_record(create, 10, capability))
+    == Error(codec.Malformed(tlv.UnknownRequired(10)))
+  assert codec.decode_request(with_record(append, 10, capability))
+    == Error(codec.Malformed(tlv.UnknownRequired(10)))
+  assert codec.decode_request(with_record(append, 14, fill(id.id_bytes)))
+    == Error(codec.Malformed(tlv.UnknownRequired(14)))
+  assert codec.decode_request(with_record(get, 8, capability))
+    == Error(codec.Malformed(tlv.UnknownRequired(8)))
+}
+
+/// A challenge is exactly 32 bytes. A difficulty out of range still
+/// decodes, so `intro_pow.solve` can refuse it with its own error.
+pub fn a_challenge_has_one_length_and_a_difficulty_any_value_test() {
+  let keys = protocol.IntroKeys(current: key_document(3), previous: None)
+  let bytes = codec.encode_response(served(keys))
+
+  list.each([0, 31, 33], fn(size) {
+    assert codec.decode_response(with_record(bytes, 62, fill(size)))
+      == Error(codec.Malformed(tlv.InvalidField(62)))
+  })
+
+  assert codec.decode_response(with_record(bytes, 64, <<255>>))
+    == Ok(protocol.IntroKeyServed(keys:, challenge: fill(32), difficulty: 255))
 }

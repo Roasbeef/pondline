@@ -18,6 +18,10 @@
 //// - Capabilities are stored only as SHA-256 hashes. A copy of this file
 ////   therefore grants no authority; the hash of a 256-bit random value
 ////   cannot be inverted into the value.
+////   The one secret here that is not a hash is the key of the intro
+////   queues' proof-of-work challenges (ADR-017). It grants nothing. Whoever
+////   reads it can compute later challenges and do their work early, and the
+////   hourly rate still applies to them.
 //// - A multi-statement change is one `transaction`, begun `IMMEDIATE` so the
 ////   write lock is taken up front and a later statement can never fail for
 ////   want of it. The body is an ordinary function that runs to the end in
@@ -60,12 +64,36 @@
 ////    `put_rendezvous_message` are the rendezvous slot's row-level steps
 ////    (ADR-016), and `live_rendezvous` and `live_rendezvous_at` are the
 ////    only ways a request reads a slot, both blind to an expired one.
-//// 4. `sweep` is the one maintenance change, a transaction of its own.
+//// 4. `put_intro_keys`, `put_intro_state` and `put_intro_admission` are an
+////    intro queue's row-level steps (ADR-017). `intro_time` is the time its
+////    rules read, and `purge_intro_admissions` is the only way an admission
+////    row goes while its queue exists.
+//// 5. `sweep` is the one maintenance change, a transaction of its own.
+////
+//// ## Why intro admission has its own time
+////
+//// An admission row records that a proof was spent, so deleting one is
+//// safe only if that proof can never be valid again. By a clock that only
+//// moves forward, a row past `intro_window_seconds` is safe to delete,
+//// because the window is longer than the two epochs a challenge lives. But
+//// suppose the clock jumps ahead, rows are deleted, and the clock is then
+//// set back. The old challenge is accepted again and nothing remembers that
+//// the proof was spent. So the deletion records, in the same transaction,
+//// the instant the newest deleted row left the window, as `time_floor`.
+//// `intro_time` never reads earlier than that. The floor is that instant
+//// and not the clock's reading, so a clock that was briefly far ahead
+//// holds intro time back for at most one window after it is corrected.
+//// Rows that were not deleted need no help: a clock set back makes their
+//// age smaller or negative, and they still count.
 
 import core/envelope.{type StoredEnvelope, StoredEnvelope}
 import core/id.{type Blob, type Envelope, type Id, type Queue, type Rendezvous}
-import core/mailbox/protocol.{type RendezvousMessage, RendezvousMessage}
+import core/intro_key
+import core/mailbox/protocol.{
+  type IntroKeys, type RendezvousMessage, IntroKeys, RendezvousMessage,
+}
 import core/nameplate.{type Nameplate}
+import core/secret.{type Secret}
 import core/time.{type Instant, Instant}
 import gleam/bit_array
 import gleam/dynamic/decode
@@ -87,6 +115,14 @@ pub const schema_version = schema.version
 /// outside process (a backup tool, a stray `sqlite3` shell) can contend with
 /// the coordinator, so this is a courtesy, not a queue.
 pub const busy_timeout_ms = 5000
+
+/// How long an admitted intro append counts towards its queue's hourly rate
+/// and its admission row is kept: one hour, the period
+/// `limits.max_intro_appends_per_hour` names. A row is in the window while
+/// its age is less than this and out of it at exactly this age. It must be
+/// longer than the two challenge epochs a proof can be spent in
+/// (`intro_test` checks it), or a deleted row's proof could be spent again.
+pub const intro_window_seconds = 3600
 
 /// An open mailbox database.
 pub opaque type Store {
@@ -143,18 +179,50 @@ pub type Grant {
   Grant(allowance: Int, queues_used: Int)
 }
 
-/// A queue's row. The three hashes are SHA-256 of the capabilities, never
-/// the capabilities themselves.
+/// How a queue is written to. Only an ordinary queue has an append hash,
+/// so no code can compare a capability with an intro queue's.
+pub type QueueKind {
+  /// Written with `Append` under the capability whose SHA-256 this is.
+  Ordinary(append_hash: BitArray)
+
+  /// An intro queue (ADR-017), written only with `IntroAppend`. Its
+  /// difficulty is the number of leading zero bits a proof of work needs,
+  /// set by the mailbox when the queue was created.
+  Intro(difficulty: Int)
+}
+
+/// A queue's row. Every hash, the kind's included, is the SHA-256 of a
+/// capability, never the capability itself.
 pub type QueueRecord {
   QueueRecord(
     queue: Id(Queue),
+    kind: QueueKind,
     read_hash: BitArray,
-    append_hash: BitArray,
     admin_hash: BitArray,
     created_at: Instant,
     bytes_used: Int,
     capacity: Int,
   )
+}
+
+/// What intro queues share across the mailbox (ADR-017). It is written once,
+/// with the first intro queue.
+pub type IntroState {
+  IntroState(
+    /// The key of every proof-of-work challenge, wrapped so that a rendering
+    /// of this record does not show it.
+    mailbox_secret: Secret,
+    /// The earliest time intro admission may read, whatever the clock says
+    /// (see the module doc).
+    time_floor: Instant,
+  )
+}
+
+/// What an intro queue remembers of a request it admitted: the request's
+/// SHA-256 and the deadline its first append was accepted with. It outlives
+/// the envelope, so a retry gets the first receipt again.
+pub type IntroAdmission {
+  IntroAdmission(digest: BitArray, deadline: Instant)
 }
 
 /// What the mailbox remembers of a stored envelope when it needs only to
@@ -538,10 +606,17 @@ pub fn queue_by_id(
 
   rows
   |> list.map(fn(row) {
+    // The difficulty alone decides the kind. The schema's check keeps an
+    // intro queue's append hash empty.
+    let kind = case row.intro_difficulty {
+      None -> Ordinary(append_hash: row.append_hash)
+      Some(difficulty) -> Intro(difficulty:)
+    }
+
     QueueRecord(
       queue:,
+      kind:,
       read_hash: row.read_hash,
-      append_hash: row.append_hash,
       admin_hash: row.admin_hash,
       created_at: Instant(row.created_at),
       bytes_used: row.bytes_used,
@@ -561,22 +636,31 @@ pub fn queue_by_id(
 /// // -> Ok(Nil)
 /// ```
 pub fn put_queue(store: Store, record: QueueRecord) -> Result(Nil, Error) {
+  // An intro queue's append hash is empty, which the schema requires and no
+  // SHA-256 equals.
+  let #(append_hash, intro_difficulty) = case record.kind {
+    Ordinary(append_hash:) -> #(append_hash, None)
+    Intro(difficulty:) -> #(<<>>, Some(difficulty))
+  }
+
   write(
     store,
     sql.insert_queue(
       queue_id: id.to_bytes(record.queue),
       read_hash: record.read_hash,
-      append_hash: record.append_hash,
+      append_hash:,
       admin_hash: record.admin_hash,
       created_at: record.created_at.unix_seconds,
       bytes_used: record.bytes_used,
       capacity: record.capacity,
+      intro_difficulty:,
     ),
   )
 }
 
-/// Deletes a queue; its envelopes and tombstones go with it through the
-/// foreign keys' cascade.
+/// Deletes a queue. Everything filed under it, its envelopes, tombstones,
+/// blobs, intro keys and intro admissions, goes with it through the foreign
+/// keys' cascade.
 ///
 /// ## Examples
 ///
@@ -1257,11 +1341,316 @@ fn side_code(side: Side) -> Int {
   }
 }
 
+// ----------------------------------------------------------- intro queues
+
+/// The key documents an intro queue serves, if it has been given any. They
+/// are decoded as strictly as from the wire; a stored document that does
+/// not decode is damage.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_keys(store, queue)
+/// // -> Ok(None)
+/// ```
+pub fn intro_keys(
+  store: Store,
+  queue: Id(Queue),
+) -> Result(Option(IntroKeys), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_keys(queue_id: id.to_bytes(queue)),
+  ))
+
+  // The queue identifier is the table's key, so there is at most one row.
+  case rows {
+    [] -> Ok(None)
+
+    [row, ..] -> {
+      use current <- result.try(stored_key(row.current_key))
+
+      // No previous key is the ordinary state, outside a rotation.
+      use previous <- result.try(case row.previous_key {
+        None -> Ok(None)
+        Some(bytes) -> result.map(stored_key(bytes), Some)
+      })
+
+      Ok(Some(IntroKeys(current:, previous:)))
+    }
+  }
+}
+
+fn stored_key(bytes: BitArray) -> Result(intro_key.IntroKey, Error) {
+  intro_key.decode(bytes)
+  |> result.replace_error(Corrupt("an intro key does not decode"))
+}
+
+/// Replaces an intro queue's key documents. They are one row, so one
+/// statement replaces the whole set.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.put_intro_keys(store, queue, IntroKeys(current:, previous: None))
+/// // -> Ok(Nil)
+/// ```
+pub fn put_intro_keys(
+  store: Store,
+  queue: Id(Queue),
+  keys: IntroKeys,
+) -> Result(Nil, Error) {
+  write(
+    store,
+    sql.put_intro_keys(
+      queue_id: id.to_bytes(queue),
+      current_key: intro_key.encode(keys.current),
+      previous_key: option.map(keys.previous, intro_key.encode),
+    ),
+  )
+}
+
+/// The mailbox's intro state, or `None` if it has never held an intro
+/// queue.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_state(store)
+/// // -> Ok(None)
+/// ```
+pub fn intro_state(store: Store) -> Result(Option(IntroState), Error) {
+  use rows <- result.try(query(store, sql.intro_state()))
+
+  rows
+  |> list.map(fn(row) {
+    IntroState(
+      mailbox_secret: secret.new(row.mailbox_secret),
+      time_floor: Instant(row.time_floor),
+    )
+  })
+  |> first
+  |> Ok
+}
+
+/// Stores the mailbox's challenge secret, with no time floor. It only
+/// inserts: the schema has room for one row, so a second secret is an error
+/// and never a replacement, as is one that is not 32 bytes.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.put_intro_state(store, secret.new(random(32)))
+/// // -> Ok(Nil)
+/// ```
+pub fn put_intro_state(
+  store: Store,
+  mailbox_secret: Secret,
+) -> Result(Nil, Error) {
+  // The secret is exposed only to be bound as a parameter, which no error
+  // message includes.
+  write(
+    store,
+    sql.insert_intro_state(mailbox_secret: secret.expose(mailbox_secret)),
+  )
+}
+
+/// The time intro admission reads: the clock, or the floor when the clock
+/// is behind it. The challenge epochs and the hourly window must both use
+/// it, because the rule that a window is longer than two epochs is about
+/// one clock. Deadlines use the real clock, as everywhere else.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let state = IntroState(mailbox_secret:, time_floor: Instant(50))
+/// assert store.intro_time(state, Instant(40)) == Instant(50)
+/// ```
+pub fn intro_time(state: IntroState, now: Instant) -> Instant {
+  Instant(int.max(now.unix_seconds, state.time_floor.unix_seconds))
+}
+
+/// The admission row filed under `envelope`, if it is still in the window at
+/// `at`, a reading of `intro_time`. A row outside the window is not
+/// returned, whether or not it has been deleted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_admission(store, queue, envelope, at)
+/// // -> Ok(None)
+/// ```
+pub fn intro_admission(
+  store: Store,
+  queue: Id(Queue),
+  envelope: Id(Envelope),
+  at: Instant,
+) -> Result(Option(IntroAdmission), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_admission(
+      queue_id: id.to_bytes(queue),
+      envelope_id: id.to_bytes(envelope),
+      cutoff: window_cutoff(at),
+    ),
+  ))
+
+  rows
+  |> list.map(fn(row) {
+    IntroAdmission(digest: row.digest, deadline: Instant(row.deadline))
+  })
+  |> first
+  |> Ok
+}
+
+/// How many appends the queue admitted inside the window at `at`, a reading
+/// of `intro_time`. An admission in the future, left by a clock that has
+/// since been set back, counts too.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_admissions(store, queue, at)
+/// // -> Ok(0)
+/// ```
+pub fn intro_admissions(
+  store: Store,
+  queue: Id(Queue),
+  at: Instant,
+) -> Result(Int, Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_admissions_after(
+      queue_id: id.to_bytes(queue),
+      cutoff: window_cutoff(at),
+    ),
+  ))
+
+  // A count always returns one row.
+  case rows {
+    [row] -> Ok(row.admitted)
+    _ -> Error(Corrupt("an admission count returned no row"))
+  }
+}
+
+/// How many unexpired envelopes the queue holds at `now`, by the clock. An
+/// expired one does not count, swept or not.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.pending_intro_requests(store, queue, now)
+/// // -> Ok(0)
+/// ```
+pub fn pending_intro_requests(
+  store: Store,
+  queue: Id(Queue),
+  now: Instant,
+) -> Result(Int, Error) {
+  use rows <- result.try(query(
+    store,
+    sql.pending_intro_requests(
+      queue_id: id.to_bytes(queue),
+      now: now.unix_seconds,
+    ),
+  ))
+
+  // A count always returns one row.
+  case rows {
+    [row] -> Ok(row.pending)
+    _ -> Error(Corrupt("a pending count returned no row"))
+  }
+}
+
+/// Records that a request was admitted at `at`, a reading of `intro_time`.
+/// The caller has purged first, because a row outside the window would
+/// still hold the identifier.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.put_intro_admission(store, queue, envelope, admission, at)
+/// // -> Ok(Nil)
+/// ```
+pub fn put_intro_admission(
+  store: Store,
+  queue: Id(Queue),
+  envelope: Id(Envelope),
+  admission: IntroAdmission,
+  at: Instant,
+) -> Result(Nil, Error) {
+  write(
+    store,
+    sql.insert_intro_admission(
+      queue_id: id.to_bytes(queue),
+      envelope_id: id.to_bytes(envelope),
+      digest: admission.digest,
+      deadline: admission.deadline.unix_seconds,
+      admitted_at: at.unix_seconds,
+    ),
+  )
+}
+
+/// Deletes every admission row outside the window, in every queue, after
+/// raising the time floor to the instant the newest of them left it. Each
+/// admitted append runs this, so neither correctness nor the table's size
+/// waits for the sweep, and the sweep runs it for queues nobody appends to.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.purge_intro_admissions(store, now)
+/// // -> Ok(Nil)
+/// ```
+pub fn purge_intro_admissions(
+  store: Store,
+  now: Instant,
+) -> Result(Nil, Error) {
+  use state <- result.try(intro_state(store))
+
+  // A mailbox that never had an intro queue has no state and no rows.
+  case state {
+    None -> Ok(Nil)
+    Some(state) -> purge_before(store, window_cutoff(intro_time(state, now)))
+  }
+}
+
+/// Raises the floor over the rows at or before `cutoff` and deletes them.
+/// Both are in the caller's transaction, so no crash can delete a row and
+/// keep the old floor.
+fn purge_before(store: Store, cutoff: Int) -> Result(Nil, Error) {
+  use stale <- result.try(query(
+    store,
+    sql.newest_stale_intro_admission(cutoff:),
+  ))
+
+  // Nothing to delete means no floor to raise.
+  case stale {
+    [] -> Ok(Nil)
+
+    [newest, ..] -> {
+      use _ <- result.try(write(
+        store,
+        sql.raise_intro_floor(
+          time_floor: newest.admitted_at + intro_window_seconds,
+        ),
+      ))
+
+      write(store, sql.delete_stale_intro_admissions(cutoff:))
+    }
+  }
+}
+
+/// The newest admission time that is outside the window at `at`.
+fn window_cutoff(at: Instant) -> Int {
+  at.unix_seconds - intro_window_seconds
+}
+
 // ------------------------------------------------------------ maintenance
 
 /// Deletes every envelope and every sealed blob whose deadline is before
 /// `now`, releasing each queue's bytes, every tombstone past its deadline,
-/// and every rendezvous slot past its expiry with its messages. Expired
+/// every rendezvous slot past its expiry with its messages, and every intro
+/// admission outside its window, which the report does not count. Expired
 /// envelopes leave no tombstone: the tombstone would carry the same
 /// deadline, so it would already be worthless.
 ///
@@ -1311,6 +1700,10 @@ pub fn sweep(store: Store, now: Instant) -> Result(SweepReport, Error) {
     // Rendezvous slots charge no queue, so they go without any accounting;
     // their messages follow through the cascade (ADR-016).
     use rendezvous <- result.try(purge_expired_rendezvous(store, now))
+
+    // Admission rows go by their own window, never with their envelope: the
+    // row is what keeps the envelope's proof from being spent again.
+    use _ <- result.try(purge_intro_admissions(store, now))
 
     Ok(SweepReport(
       envelopes: list.fold(expired, 0, fn(sum, entry) { sum + entry.envelopes }),

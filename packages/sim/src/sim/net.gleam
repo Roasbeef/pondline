@@ -103,6 +103,10 @@ pub fn describe(request: Request) -> String {
       <> int.to_string(wait_seconds)
     protocol.CloseRendezvous(rendezvous:, ..) ->
       "close_rendezvous/" <> hex(rendezvous)
+    protocol.CreateIntroQueue(queue:, ..) -> "create_intro/" <> hex(queue)
+    protocol.PutIntroKey(queue:, ..) -> "put_intro_key/" <> hex(queue)
+    protocol.GetIntroKey(queue:) -> "get_intro_key/" <> hex(queue)
+    protocol.IntroAppend(queue:, ..) -> "intro_append/" <> hex(queue)
   }
 }
 
@@ -213,6 +217,8 @@ fn wrong_kind(response: Response) -> Response {
     | protocol.RendezvousSent
     | protocol.RendezvousMessages(..)
     | protocol.RendezvousClosed
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(..) -> protocol.Acked
   }
 }

@@ -369,6 +369,181 @@ pub fn grant_summary_decoder() -> decode.Decoder(GrantSummary) {
   decode.success(GrantSummary(grants:, allowance_total:, queues_used_total:))
 }
 
+pub type IntroKeys {
+  IntroKeys(current_key: BitArray, previous_key: Option(BitArray))
+}
+
+pub fn intro_keys(queue_id queue_id: BitArray) {
+  let sql =
+    "
+SELECT current_key, previous_key FROM intro_keys WHERE queue_id = ?"
+  #(sql, [dev.ParamBitArray(queue_id)], intro_keys_decoder())
+}
+
+pub fn intro_keys_decoder() -> decode.Decoder(IntroKeys) {
+  use current_key <- decode.field(0, decode.bit_array)
+  use previous_key <- decode.field(1, decode.optional(decode.bit_array))
+  decode.success(IntroKeys(current_key:, previous_key:))
+}
+
+pub fn put_intro_keys(
+  queue_id queue_id: BitArray,
+  current_key current_key: BitArray,
+  previous_key previous_key: Option(BitArray),
+) {
+  let sql =
+    "INSERT OR REPLACE INTO intro_keys (queue_id, current_key, previous_key)
+VALUES (?, ?, ?)"
+  #(sql, [
+    dev.ParamBitArray(queue_id),
+    dev.ParamBitArray(current_key),
+    dev.ParamNullable(option.map(previous_key, fn(v) { dev.ParamBitArray(v) })),
+  ])
+}
+
+pub type IntroState {
+  IntroState(mailbox_secret: BitArray, time_floor: Int)
+}
+
+pub fn intro_state() {
+  let sql = "SELECT mailbox_secret, time_floor FROM intro_state WHERE id = 1"
+  #(sql, [], intro_state_decoder())
+}
+
+pub fn intro_state_decoder() -> decode.Decoder(IntroState) {
+  use mailbox_secret <- decode.field(0, decode.bit_array)
+  use time_floor <- decode.field(1, decode.int)
+  decode.success(IntroState(mailbox_secret:, time_floor:))
+}
+
+pub fn insert_intro_state(mailbox_secret mailbox_secret: BitArray) {
+  let sql =
+    "INSERT INTO intro_state (id, mailbox_secret, time_floor)
+VALUES (1, ?, 0)"
+  #(sql, [dev.ParamBitArray(mailbox_secret)])
+}
+
+pub fn raise_intro_floor(time_floor time_floor: Int) {
+  let sql =
+    "UPDATE intro_state SET time_floor = ?1
+WHERE id = 1 AND time_floor < ?1"
+  #(sql, [dev.ParamInt(time_floor)])
+}
+
+pub type IntroAdmission {
+  IntroAdmission(digest: BitArray, deadline: Int)
+}
+
+pub fn intro_admission(
+  queue_id queue_id: BitArray,
+  envelope_id envelope_id: BitArray,
+  cutoff cutoff: Int,
+) {
+  let sql =
+    "SELECT digest, deadline FROM intro_admissions
+WHERE queue_id = ?1 AND envelope_id = ?2
+  AND admitted_at > ?3"
+  #(
+    sql,
+    [
+      dev.ParamBitArray(queue_id),
+      dev.ParamBitArray(envelope_id),
+      dev.ParamInt(cutoff),
+    ],
+    intro_admission_decoder(),
+  )
+}
+
+pub fn intro_admission_decoder() -> decode.Decoder(IntroAdmission) {
+  use digest <- decode.field(0, decode.bit_array)
+  use deadline <- decode.field(1, decode.int)
+  decode.success(IntroAdmission(digest:, deadline:))
+}
+
+pub type IntroAdmissionsAfter {
+  IntroAdmissionsAfter(admitted: Int)
+}
+
+pub fn intro_admissions_after(queue_id queue_id: BitArray, cutoff cutoff: Int) {
+  let sql =
+    "SELECT COUNT(*) AS admitted FROM intro_admissions
+WHERE queue_id = ?1 AND admitted_at > ?2"
+  #(
+    sql,
+    [dev.ParamBitArray(queue_id), dev.ParamInt(cutoff)],
+    intro_admissions_after_decoder(),
+  )
+}
+
+pub fn intro_admissions_after_decoder() -> decode.Decoder(IntroAdmissionsAfter) {
+  use admitted <- decode.field(0, decode.int)
+  decode.success(IntroAdmissionsAfter(admitted:))
+}
+
+pub type PendingIntroRequests {
+  PendingIntroRequests(pending: Int)
+}
+
+pub fn pending_intro_requests(queue_id queue_id: BitArray, now now: Int) {
+  let sql =
+    "SELECT COUNT(*) AS pending FROM envelopes
+WHERE queue_id = ?1 AND deadline >= ?2"
+  #(
+    sql,
+    [dev.ParamBitArray(queue_id), dev.ParamInt(now)],
+    pending_intro_requests_decoder(),
+  )
+}
+
+pub fn pending_intro_requests_decoder() -> decode.Decoder(PendingIntroRequests) {
+  use pending <- decode.field(0, decode.int)
+  decode.success(PendingIntroRequests(pending:))
+}
+
+pub fn insert_intro_admission(
+  queue_id queue_id: BitArray,
+  envelope_id envelope_id: BitArray,
+  digest digest: BitArray,
+  deadline deadline: Int,
+  admitted_at admitted_at: Int,
+) {
+  let sql =
+    "INSERT INTO intro_admissions (queue_id, envelope_id, digest, deadline,
+                              admitted_at)
+VALUES (?, ?, ?, ?, ?)"
+  #(sql, [
+    dev.ParamBitArray(queue_id),
+    dev.ParamBitArray(envelope_id),
+    dev.ParamBitArray(digest),
+    dev.ParamInt(deadline),
+    dev.ParamInt(admitted_at),
+  ])
+}
+
+pub type NewestStaleIntroAdmission {
+  NewestStaleIntroAdmission(admitted_at: Int)
+}
+
+pub fn newest_stale_intro_admission(cutoff cutoff: Int) {
+  let sql =
+    "SELECT admitted_at FROM intro_admissions
+WHERE admitted_at <= ?1
+ORDER BY admitted_at DESC LIMIT 1"
+  #(sql, [dev.ParamInt(cutoff)], newest_stale_intro_admission_decoder())
+}
+
+pub fn newest_stale_intro_admission_decoder() -> decode.Decoder(
+  NewestStaleIntroAdmission,
+) {
+  use admitted_at <- decode.field(0, decode.int)
+  decode.success(NewestStaleIntroAdmission(admitted_at:))
+}
+
+pub fn delete_stale_intro_admissions(cutoff cutoff: Int) {
+  let sql = "DELETE FROM intro_admissions WHERE admitted_at <= ?1"
+  #(sql, [dev.ParamInt(cutoff)])
+}
+
 pub type QueueById {
   QueueById(
     read_hash: BitArray,
@@ -377,6 +552,7 @@ pub type QueueById {
     created_at: Int,
     bytes_used: Int,
     capacity: Int,
+    intro_difficulty: Option(Int),
   )
 }
 
@@ -384,7 +560,7 @@ pub fn queue_by_id(queue_id queue_id: BitArray) {
   let sql =
     "
 SELECT read_hash, append_hash, admin_hash, created_at, bytes_used,
-       capacity
+       capacity, intro_difficulty
 FROM queues WHERE queue_id = ?"
   #(sql, [dev.ParamBitArray(queue_id)], queue_by_id_decoder())
 }
@@ -396,6 +572,7 @@ pub fn queue_by_id_decoder() -> decode.Decoder(QueueById) {
   use created_at <- decode.field(3, decode.int)
   use bytes_used <- decode.field(4, decode.int)
   use capacity <- decode.field(5, decode.int)
+  use intro_difficulty <- decode.field(6, decode.optional(decode.int))
   decode.success(QueueById(
     read_hash:,
     append_hash:,
@@ -403,6 +580,7 @@ pub fn queue_by_id_decoder() -> decode.Decoder(QueueById) {
     created_at:,
     bytes_used:,
     capacity:,
+    intro_difficulty:,
   ))
 }
 
@@ -414,11 +592,12 @@ pub fn insert_queue(
   created_at created_at: Int,
   bytes_used bytes_used: Int,
   capacity capacity: Int,
+  intro_difficulty intro_difficulty: Option(Int),
 ) {
   let sql =
     "INSERT INTO queues (queue_id, read_hash, append_hash, admin_hash,
-                    created_at, bytes_used, capacity)
-VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    created_at, bytes_used, capacity, intro_difficulty)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
   #(sql, [
     dev.ParamBitArray(queue_id),
     dev.ParamBitArray(read_hash),
@@ -427,6 +606,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)"
     dev.ParamInt(created_at),
     dev.ParamInt(bytes_used),
     dev.ParamInt(capacity),
+    dev.ParamNullable(option.map(intro_difficulty, fn(v) { dev.ParamInt(v) })),
   ])
 }
 

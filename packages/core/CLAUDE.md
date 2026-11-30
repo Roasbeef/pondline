@@ -69,7 +69,21 @@ cryptographer has reviewed this code.
   with field types 40 to 54 and `RendezvousMessage(index, body)`. The wire
   carries `RendezvousFetch.after + 1` (type 52), because `after` starts at
   `-1`; an index past the per-side bound is left to the mailbox's
-  `QuotaExceeded` rather than refused as malformed.
+  `QuotaExceeded` rather than refused as malformed. ADR-017 added intro
+  queues: `CreateIntroQueue`, `PutIntroKey`, `GetIntroKey` and `IntroAppend`
+  (request kinds 13 to 16), `IntroKeyStored` and `IntroKeyServed` (response
+  kinds 14 and 15), field types 56 to 64, and the refusal `BadAdmission`
+  (code 9). `CreateIntroQueue` is its own request and reads no append
+  capability, so no request can ask for an intro queue with one. It is
+  answered with `QueueCreated`, and `IntroAppend` with `Appended`, whose
+  digest is of the unpadded request. `IntroAppend` names no envelope, its
+  request is exactly `intro_request_bytes`, and its `Admission` is a kind
+  byte and a body (v1: `ProofOfWork(nonce)`). `IntroKeys` is one or two
+  documents, sent as two fixed slots with zeros for an absent second, so
+  `GetIntroKey` answers one size. The difficulty is not bounded in the
+  codec, because `intro_pow.solve` refuses one out of range with an error
+  of its own. A digest pins the bytes of every earlier message
+  (`earlier_messages_keep_their_bytes_test`).
 - `core/nameplate` (ADR-016): `Nameplate`, an integer below
   10^`nameplate_digits` with exactly one spelling, its six zero-padded
   digits; `parse` reads ASCII digits itself because `int.parse` accepts a
@@ -137,6 +151,9 @@ cryptographer has reviewed this code.
   ...)` for the hashcash over SHA-256 that admits an intro append. They
   take the hash and HMAC as functions, not a `Suite`, so a mailbox needs no
   suite. Difficulty must lie in `min_intro_pow_bits` to `max_intro_pow_bits`.
+  `envelope_id(request_digest)` is the identifier a request is stored under,
+  the first 16 bytes of its SHA-256. The mailbox and the daemon both use it,
+  and it refuses anything but a whole 32-byte digest.
 - `core/intro_request` (ADR-017): the named party's state for one pending
   request, `transition(model, event)` over `Pending`, `Approved`,
   `Redeemed`, `Declined`, `Failed`, `Expired` and the events

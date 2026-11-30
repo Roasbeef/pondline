@@ -38,6 +38,14 @@
 ////   missing slot, an expired one, a claimed one and a wrong capability
 ////   all answer `Unauthorized`; an expired slot is invisible from the
 ////   instant of its expiry, because every read of a slot filters on it.
+//// - An intro queue (ADR-017) is the one thing a stranger may write to, and
+////   it has no append capability. A missing queue, an ordinary one and an
+////   intro queue with no key yet all answer `Unauthorized` to both public
+////   operations (`open_queue`). An append passes its checks in one fixed
+////   order, the cheapest first, in the transaction that stores it: what is
+////   already known, the hourly rate and the pending bound, the deadline,
+////   and last the proof of work, which costs at most two HMACs and two
+////   hashes. A retry answers the first receipt and costs nothing.
 //// - A refusal is an ordinary answer, not a failure: every check precedes
 ////   the first write, so a refused request commits an empty transaction.
 ////   Only a storage fault rolls back, and it surfaces as `Unavailable`.
@@ -49,11 +57,14 @@
 ////
 //// ## Randomness
 ////
-//// `OpenRendezvous` is the one request whose answer the mailbox draws: the
-//// nameplate. `serve` takes the randomness source as an argument so a test
-//// can force a collision, and `handle` passes the system CSPRNG
-//// (`primitives.random_bytes`), the same source `mailbox grant` uses for a
-//// provisioning capability.
+//// Two requests draw. `OpenRendezvous` draws its nameplate, and the first
+//// `CreateIntroQueue` a mailbox admits draws the secret behind every
+//// proof-of-work challenge, in the transaction that creates the queue. A
+//// mailbox that never holds an intro queue therefore never draws one, and
+//// no start of the mailbox can replace it. `serve` takes the randomness
+//// source as an argument so a test can force a collision, and `handle`
+//// passes the system CSPRNG (`primitives.random_bytes`), the same source
+//// `mailbox grant` uses for a provisioning capability.
 ////
 //// ## Flow
 ////
@@ -69,15 +80,25 @@
 ////    second side; `send_rendezvous`, `fetch_rendezvous` and
 ////    `close_rendezvous` find the live slot and the presenter's side with
 ////    `find_side`, which compares hashes in `side_of`.
+//// 5. `create_queue` creates both kinds of queue, and `prepare_kind` gives
+////    the first intro queue its secret. `put_intro_key` stores the
+////    documents, `serve_intro_key` answers them with the challenge, and
+////    `intro_append` reads its request with `read_arrival` and runs its
+////    checks through `known_request`, `admit_request` and `admits`, then
+////    writes in `store_request`. Both public operations find their queue
+////    with `open_queue`.
 
 import core/capability.{type Capability, type Read}
 import core/envelope.{type Padded}
 import core/id.{type Blob, type Envelope, type Id, type Queue, type Rendezvous}
+import core/intro_pow
 import core/limits
 import core/mailbox/protocol.{
-  type AppendReceipt, type Request, type Response, AppendReceipt,
+  type Admission, type AppendReceipt, type IntroKeys, type Request,
+  type Response, AppendReceipt,
 }
 import core/nameplate.{type Nameplate}
+import core/secret.{type Secret}
 import core/time.{type Instant}
 import gleam/bit_array
 import gleam/bool
@@ -87,7 +108,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import mailbox/store.{
   type QueueRecord, type RendezvousRecord, type Side, type Store, Claimant,
-  Opener,
+  Intro, Opener, Ordinary,
 }
 import primitives
 
@@ -156,6 +177,23 @@ pub type Served {
 /// is broken, not unlucky.
 pub const nameplate_draws = 32
 
+/// The difficulty, in leading zero bits, of every intro queue this build
+/// creates (ADR-017). The mailbox sets it and stores it with the queue, so a
+/// later build with another default changes only the queues it creates.
+///
+/// A proof takes about four million hashes on average. On one core of the
+/// laptop this was measured on, the BEAM does three million a second, so
+/// that is 1.3 seconds, and one proof in ten thousand takes over 12. A
+/// machine ten times slower still finds all but that one in ten thousand
+/// within about two minutes, well inside the ten that a challenge is always
+/// good for. Two more bits would take that to eight minutes. Fewer bits
+/// would lower the price of a slot, and little else, because the hourly
+/// rate is what stops a flood.
+pub const intro_difficulty = 22
+
+/// The length of the secret that keys the proof-of-work challenges.
+pub const mailbox_secret_bytes = 32
+
 /// Answers one request against the store with the system CSPRNG as the
 /// randomness source: `serve` without the wake-ups. Never waits and never
 /// raises: a storage fault is `Refused(Unavailable)`, and no answer carries
@@ -207,7 +245,12 @@ pub fn serve(
   // function never blocks.
   let outcome = case request {
     protocol.CreateQueue(provision:, queue:, read:, append:, admin:) ->
-      create_queue(store, now, provision, queue, read, append, admin)
+      create_queue(
+        store,
+        random,
+        provision,
+        new_queue(now, queue, Ordinary(hash(append)), read, admin),
+      )
       |> result.map(unwoken)
 
     protocol.Append(
@@ -300,6 +343,26 @@ pub fn serve(
 
     protocol.CloseRendezvous(rendezvous:, read:) ->
       close_rendezvous(store, now, rendezvous, hash(read))
+
+    protocol.CreateIntroQueue(provision:, queue:, read:, admin:) ->
+      create_queue(
+        store,
+        random,
+        provision,
+        new_queue(now, queue, Intro(intro_difficulty), read, admin),
+      )
+      |> result.map(unwoken)
+
+    protocol.PutIntroKey(queue:, admin:, keys:) ->
+      put_intro_key(store, queue, admin, keys)
+      |> result.map(unwoken)
+
+    protocol.GetIntroKey(queue:) ->
+      serve_intro_key(store, now, queue)
+      |> result.map(unwoken)
+
+    protocol.IntroAppend(queue:, request:, retention_deadline:, admission:) ->
+      intro_append(store, now, queue, request, retention_deadline, admission)
   }
 
   // A storage fault is reported as a refusal the client can retry, without
@@ -311,15 +374,17 @@ pub fn serve(
   }
 }
 
-/// An answer whose commit wakes nobody: everything but an append, a
-/// rendezvous send and a rendezvous close.
+/// An answer whose commit wakes nobody: everything but an append of either
+/// kind, a rendezvous send and a rendezvous close.
 fn unwoken(response: Response) -> Served {
   Served(response:, wakes: [])
 }
 
 /// An append's answer, waking the queue's long-polling fetches when an
 /// envelope was stored. A repeated append that answers the original receipt
-/// wakes them again, which is harmless: they fetch and find what is there.
+/// wakes them again. That is harmless here, where every append presents a
+/// capability, and it is why a repeated `IntroAppend`, which presents
+/// nothing, does not come this way (`file_request`).
 fn appended(response: Response) -> Served {
   // Only `Appended` can add a row a fetch would return.
   case response {
@@ -337,13 +402,15 @@ fn appended(response: Response) -> Served {
     | protocol.RendezvousSent
     | protocol.RendezvousMessages(..)
     | protocol.RendezvousClosed
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(..) -> unwoken(response)
   }
 }
 
 /// Removes expired envelopes and blobs (releasing their quota), tombstones
-/// past their deadline and expired rendezvous slots. Called periodically by
-/// `mailbox/sweeper`.
+/// past their deadline, expired rendezvous slots, and intro admissions
+/// outside their window. Called periodically by `mailbox/sweeper`.
 ///
 /// ## Examples
 ///
@@ -360,30 +427,16 @@ pub fn sweep(
 
 // ------------------------------------------------------------ CreateQueue
 
-/// Registers a queue for the holder of a provisioning grant. The grant is
-/// checked first, then the queue's existence, then the allowance, and the
-/// whole sequence is one transaction so two racing creations of one
-/// identifier cannot both spend allowance.
+/// Registers a queue, ordinary or intro, for the holder of a provisioning
+/// grant. The grant is checked first, then the queue's existence, then the
+/// allowance, and the whole sequence is one transaction so two racing
+/// creations of one identifier cannot both spend allowance.
 fn create_queue(
   store: Store,
-  now: Instant,
+  random: Random,
   provision: Capability(a),
-  queue: Id(Queue),
-  read: Capability(b),
-  append: Capability(c),
-  admin: Capability(d),
+  wanted: QueueRecord,
 ) -> Result(Response, store.Error) {
-  let wanted =
-    store.QueueRecord(
-      queue:,
-      read_hash: hash(read),
-      append_hash: hash(append),
-      admin_hash: hash(admin),
-      created_at: now,
-      bytes_used: 0,
-      capacity: limits.queue_capacity_bytes,
-    )
-
   use <- store.transaction(store)
 
   use grant <- result.try(store.grant_by_hash(store, hash(provision)))
@@ -393,16 +446,36 @@ fn create_queue(
   // stranger which queue identifiers are taken.
   case grant {
     Some(#(stored, grant)) ->
-      place_if_matching(store, wanted, hash(provision), stored, grant)
+      place_if_matching(store, random, wanted, hash(provision), stored, grant)
 
     None -> Ok(protocol.Refused(protocol.Unauthorized))
   }
+}
+
+/// The row a creation asks for, with its capabilities already hashed.
+fn new_queue(
+  now: Instant,
+  queue: Id(Queue),
+  kind: store.QueueKind,
+  read: Capability(a),
+  admin: Capability(b),
+) -> QueueRecord {
+  store.QueueRecord(
+    queue:,
+    kind:,
+    read_hash: hash(read),
+    admin_hash: hash(admin),
+    created_at: now,
+    bytes_used: 0,
+    capacity: limits.queue_capacity_bytes,
+  )
 }
 
 /// Continues a creation once a grant row was found, after comparing the
 /// stored hash with the presented one in constant time.
 fn place_if_matching(
   store: Store,
+  random: Random,
   wanted: QueueRecord,
   presented_hash: BitArray,
   stored_hash: BitArray,
@@ -411,7 +484,7 @@ fn place_if_matching(
   // The comparison is redundant with the lookup by hash, and kept anyway so
   // that every credential check in the mailbox is the same call.
   case primitives.constant_time_equal(stored_hash, presented_hash) {
-    True -> place_queue(store, wanted, presented_hash, grant)
+    True -> place_queue(store, random, wanted, presented_hash, grant)
     False -> Ok(protocol.Refused(protocol.Unauthorized))
   }
 }
@@ -420,6 +493,7 @@ fn place_if_matching(
 /// queue that is already there.
 fn place_queue(
   store: Store,
+  random: Random,
   wanted: QueueRecord,
   grant_hash: BitArray,
   grant: store.Grant,
@@ -433,7 +507,7 @@ fn place_queue(
     // success without spending allowance a second time.
     Some(record) -> Ok(same_queue_or_conflict(record, wanted))
 
-    None -> spend_allowance(store, wanted, grant_hash, grant)
+    None -> spend_allowance(store, random, wanted, grant_hash, grant)
   }
 }
 
@@ -442,6 +516,7 @@ fn place_queue(
 /// one grant into unbounded queue churn.
 fn spend_allowance(
   store: Store,
+  random: Random,
   wanted: QueueRecord,
   grant_hash: BitArray,
   grant: store.Grant,
@@ -450,6 +525,7 @@ fn spend_allowance(
   // until the allowance is known to cover this queue.
   case grant.queues_used < grant.allowance {
     True -> {
+      use _ <- result.try(prepare_kind(store, random, wanted.kind))
       use _ <- result.try(store.put_queue(store, wanted))
       use _ <- result.try(store.use_grant(store, grant_hash))
       Ok(protocol.QueueCreated(queue: wanted.queue))
@@ -459,15 +535,16 @@ fn spend_allowance(
   }
 }
 
-/// Whether a repeated `CreateQueue` is the same request: all three stored
-/// hashes must match. Anything else under the same identifier is a conflict.
+/// Whether a repeated creation is the same request: the same kind of queue,
+/// and every stored hash the same. Anything else under the same identifier
+/// is a conflict.
 fn same_queue_or_conflict(
   record: QueueRecord,
   wanted: QueueRecord,
 ) -> Response {
   let same =
     primitives.constant_time_equal(record.read_hash, wanted.read_hash)
-    && primitives.constant_time_equal(record.append_hash, wanted.append_hash)
+    && same_kind(record.kind, wanted.kind)
     && primitives.constant_time_equal(record.admin_hash, wanted.admin_hash)
 
   // Identical content is success; differing content under one identifier
@@ -475,6 +552,20 @@ fn same_queue_or_conflict(
   case same {
     True -> protocol.QueueCreated(queue: wanted.queue)
     False -> protocol.Refused(protocol.Conflict)
+  }
+}
+
+/// Whether a stored queue is of the kind a creation asks for. The client
+/// does not send a difficulty, so a queue created under an older default is
+/// still the same queue.
+fn same_kind(stored: store.QueueKind, wanted: store.QueueKind) -> Bool {
+  case stored, wanted {
+    Ordinary(append_hash: stored), Ordinary(append_hash: wanted) ->
+      primitives.constant_time_equal(stored, wanted)
+
+    Intro(..), Intro(..) -> True
+
+    Ordinary(..), Intro(..) | Intro(..), Ordinary(..) -> False
   }
 }
 
@@ -494,19 +585,26 @@ fn store_envelope(
 ) -> Result(Response, store.Error) {
   use <- store.transaction(store)
 
-  use found <- result.try(authorize(
-    store,
-    queue,
-    fn(record) { record.append_hash },
-    presented,
-  ))
+  use queue <- result.try(store.queue_by_id(store, queue))
 
-  // No existence oracle: a missing queue and a wrong capability answer
-  // alike.
-  case found {
+  // No existence oracle: a missing queue, an intro queue, which no
+  // capability appends to, and a wrong capability answer alike.
+  case option.then(queue, appendable(_, presented)) {
     None -> Ok(protocol.Refused(protocol.Unauthorized))
     Some(record) ->
       append_to(store, now, record, envelope, deadline, ciphertext)
+  }
+}
+
+/// The queue if it is an ordinary one and `presented` is its append
+/// capability. An intro queue has no append hash to compare with.
+fn appendable(
+  record: QueueRecord,
+  presented: Capability(a),
+) -> Option(QueueRecord) {
+  case record.kind {
+    Ordinary(append_hash:) -> matching(record, append_hash, presented)
+    Intro(..) -> None
   }
 }
 
@@ -540,8 +638,9 @@ fn append_to(
   }
 }
 
-/// The answer to an append for an identifier the mailbox already knows: the
-/// original receipt if the digest matches, a conflict if it does not.
+/// The answer to an append of either kind for an identifier the mailbox
+/// already knows: the original receipt if the digest matches, a conflict if
+/// it does not.
 fn replay(
   record: QueueRecord,
   envelope: Id(Envelope),
@@ -740,9 +839,9 @@ fn ack_envelopes(
 
 // ------------------------------------------------------------ DeleteQueue
 
-/// Authorizes the queue's administrator and deletes the queue with its
-/// envelopes and tombstones. A repeated delete finds no queue and so reads
-/// as `Unauthorized`, the same answer a stranger gets.
+/// Authorizes the queue's administrator and deletes the queue, ordinary or
+/// intro, with everything filed under it. A repeated delete finds no queue
+/// and so reads as `Unauthorized`, the same answer a stranger gets.
 fn remove_queue(
   store: Store,
   queue: Id(Queue),
@@ -803,7 +902,13 @@ fn store_blob(
   // missing queue answers like a wrong capability.
   case found {
     None -> Ok(protocol.Refused(protocol.Unauthorized))
-    Some(record) -> place_blob(store, now, record, put)
+
+    // An intro queue takes requests and nothing else (ADR-017).
+    Some(record) ->
+      case record.kind {
+        Ordinary(..) -> place_blob(store, now, record, put)
+        Intro(..) -> Ok(protocol.Refused(protocol.Unauthorized))
+      }
   }
 }
 
@@ -1475,6 +1580,408 @@ fn other(side: Side) -> Side {
     Opener -> Claimant
     Claimant -> Opener
   }
+}
+
+// ----------------------------------------------------------- intro queues
+
+/// An intro queue that strangers may use, with the rest of what both public
+/// operations need.
+type OpenQueue {
+  OpenQueue(
+    record: QueueRecord,
+    difficulty: Int,
+    keys: IntroKeys,
+    /// The key of the queue's challenges.
+    mailbox_secret: Secret,
+    /// The time its challenges and its hourly window read
+    /// (`store.intro_time`).
+    at: Instant,
+  )
+}
+
+/// An intro append whose request has passed the length check, with all that
+/// can be worked out from its bytes alone.
+type Arrival {
+  Arrival(
+    /// The identifier derived from `digest`.
+    envelope: Id(Envelope),
+    /// The SHA-256 of the request before padding.
+    digest: BitArray,
+    /// The request as it is stored.
+    padded: Padded,
+    deadline: Instant,
+    admission: Admission,
+  )
+}
+
+/// Makes sure of what a new queue of this kind depends on: for an intro
+/// queue, the secret behind its challenges. It runs in the transaction that
+/// inserts the queue, so an intro queue never exists without one.
+fn prepare_kind(
+  store: Store,
+  random: Random,
+  kind: store.QueueKind,
+) -> Result(Nil, store.Error) {
+  case kind {
+    Ordinary(..) -> Ok(Nil)
+    Intro(..) -> ensure_intro_state(store, random)
+  }
+}
+
+/// Draws the mailbox's challenge secret if it has none. The look and the
+/// insert share the caller's write lock, so two creations cannot both draw
+/// one, whatever process or connection each runs in. A draw of the wrong
+/// length fails the schema's check, which rolls the creation back.
+fn ensure_intro_state(
+  store: Store,
+  random: Random,
+) -> Result(Nil, store.Error) {
+  use existing <- result.try(store.intro_state(store))
+
+  // Every challenge handed out depends on the secret, so one that exists is
+  // never replaced.
+  case existing {
+    Some(_) -> Ok(Nil)
+    None ->
+      store.put_intro_state(store, secret.new(random(mailbox_secret_bytes)))
+  }
+}
+
+/// Replaces an intro queue's key documents for its administrator. On an
+/// ordinary queue this is `Unauthorized`, the same as a wrong capability.
+fn put_intro_key(
+  store: Store,
+  queue: Id(Queue),
+  presented: Capability(a),
+  keys: IntroKeys,
+) -> Result(Response, store.Error) {
+  use <- store.transaction(store)
+
+  use found <- result.try(authorize(
+    store,
+    queue,
+    fn(record) { record.admin_hash },
+    presented,
+  ))
+
+  // Only an intro queue has keys to serve. The stored set is always the last
+  // one sent, so a repeat needs no comparison.
+  case option.map(found, fn(record) { record.kind }) {
+    Some(Intro(..)) ->
+      store.put_intro_keys(store, queue, keys)
+      |> result.replace(protocol.IntroKeyStored)
+
+    Some(Ordinary(..)) | None -> Ok(protocol.Refused(protocol.Unauthorized))
+  }
+}
+
+/// Answers an open intro queue's key documents, the current challenge and
+/// the difficulty to anyone. It only reads, so it takes no write lock, and
+/// it computes one HMAC.
+fn serve_intro_key(
+  store: Store,
+  now: Instant,
+  queue: Id(Queue),
+) -> Result(Response, store.Error) {
+  use found <- result.map(open_queue(store, now, queue))
+
+  // Every way a queue can be closed is one answer, given before anything is
+  // computed.
+  case found {
+    None -> protocol.Refused(protocol.Unauthorized)
+
+    Some(open) ->
+      protocol.IntroKeyServed(
+        keys: open.keys,
+        challenge: challenge(open, intro_pow.epoch(open.at)),
+        difficulty: open.difficulty,
+      )
+  }
+}
+
+/// The queue if it is an intro queue that has a key. A missing queue, an
+/// ordinary one and an intro queue with no key are all `None`. Both public
+/// operations find their queue here, so neither can tell a stranger what
+/// the other hides.
+fn open_queue(
+  store: Store,
+  now: Instant,
+  queue: Id(Queue),
+) -> Result(Option(OpenQueue), store.Error) {
+  use record <- result.try(store.queue_by_id(store, queue))
+
+  // The kind decides whether there are keys to read at all.
+  case record {
+    None | Some(store.QueueRecord(kind: Ordinary(..), ..)) -> Ok(None)
+
+    Some(store.QueueRecord(kind: Intro(difficulty:), ..) as record) -> {
+      use keys <- result.try(store.intro_keys(store, queue))
+      use state <- result.try(store.intro_state(store))
+
+      // The first intro queue's transaction wrote the state, so only a
+      // damaged file has keys and no state.
+      case keys, state {
+        None, _ -> Ok(None)
+        Some(keys), Some(state) ->
+          Ok(
+            Some(OpenQueue(
+              record:,
+              difficulty:,
+              keys:,
+              mailbox_secret: state.mailbox_secret,
+              at: store.intro_time(state, now),
+            )),
+          )
+        Some(_), None ->
+          Error(store.Corrupt("an intro queue has no mailbox secret"))
+      }
+    }
+  }
+}
+
+/// Appends one request to an intro queue. The length is checked first, and
+/// before the transaction: it depends only on the request, so every queue,
+/// real or not, gives a wrong length the same answer, and it needs no lock.
+/// Everything that reads the store, from the lookup of the queue to the
+/// insert, is one transaction.
+fn intro_append(
+  store: Store,
+  now: Instant,
+  queue: Id(Queue),
+  request: BitArray,
+  deadline: Instant,
+  admission: Admission,
+) -> Result(Served, store.Error) {
+  // The codec already refuses a wrong length as malformed, and this function
+  // has other callers, so it gives them the same answer.
+  case read_arrival(request, deadline, admission) {
+    Error(Nil) -> Ok(unwoken(protocol.Refused(protocol.Malformed)))
+
+    Ok(arrival) -> {
+      use <- store.transaction(store)
+
+      use found <- result.try(open_queue(store, now, queue))
+
+      // Every way a queue can be closed is one answer, as for `GetIntroKey`.
+      case found {
+        None -> Ok(unwoken(protocol.Refused(protocol.Unauthorized)))
+        Some(open) -> file_request(store, now, open, arrival)
+      }
+    }
+  }
+}
+
+/// Reads a request of the one length allowed: its digest, the identifier
+/// the digest gives it, and its padded form. A digest always gives an
+/// identifier, and that length always fits a bucket, so only the length can
+/// fail.
+fn read_arrival(
+  request: BitArray,
+  deadline: Instant,
+  admission: Admission,
+) -> Result(Arrival, Nil) {
+  let length = bit_array.byte_size(request)
+  use <- bool.guard(length != limits.intro_request_bytes, Error(Nil))
+
+  let digest = primitives.sha256(request)
+
+  use envelope <- result.try(intro_pow.envelope_id(digest))
+  use padded <- result.map(envelope.pad(request))
+
+  Arrival(envelope:, digest:, padded:, deadline:, admission:)
+}
+
+/// Answers a request the queue already knows, and passes a new one on to
+/// the checks. What is known comes first, so a retry whose first answer was
+/// lost is answered even once its challenge has expired, the queue is full
+/// or its new deadline is bad.
+fn file_request(
+  store: Store,
+  now: Instant,
+  open: OpenQueue,
+  arrival: Arrival,
+) -> Result(Served, store.Error) {
+  use known <- result.try(known_request(store, open, arrival))
+
+  // A retry stores nothing and takes none of the limits. It also wakes
+  // nobody. Repeating a stored request costs a stranger nothing, and if it
+  // woke the owner's long poll, anyone could keep that poll returning early
+  // for free. A wake-up lost with the first answer costs only the rest of
+  // one long poll.
+  case known {
+    Some(answer) -> Ok(unwoken(answer))
+    None -> admit_request(store, now, open, arrival)
+  }
+}
+
+/// The answer for a request the queue already knows, from whichever of
+/// three records still has it: the stored envelope, the tombstone its
+/// acknowledgment left, or the admission row, which outlives both while it
+/// is in the window. Each holds the digest and the first deadline, so a
+/// retry gets the same receipt whatever became of the envelope.
+fn known_request(
+  store: Store,
+  open: OpenQueue,
+  arrival: Arrival,
+) -> Result(Option(Response), store.Error) {
+  let Arrival(envelope:, digest:, ..) = arrival
+  let queue = open.record.queue
+
+  use stored <- result.try(store.envelope_record(store, queue, envelope))
+  use buried <- result.try(store.tombstone(store, queue, envelope))
+  use admitted <- result.map(store.intro_admission(
+    store,
+    queue,
+    envelope,
+    open.at,
+  ))
+
+  // Any one of the records settles it. The identifier is half the digest,
+  // so `replay` compares the whole of it.
+  case stored, buried, admitted {
+    Some(known), _, _ ->
+      Some(replay(open.record, envelope, digest, known.digest, known.deadline))
+
+    None, Some(known), _ ->
+      Some(replay(open.record, envelope, digest, known.digest, known.deadline))
+
+    None, None, Some(known) ->
+      Some(replay(open.record, envelope, digest, known.digest, known.deadline))
+
+    None, None, None -> None
+  }
+}
+
+/// Checks a new request in the order spec §6.2 gives: the limits, then the
+/// deadline, then the admission. The limits come first so that no amount of
+/// postage buys past them, and the proof comes last because it is the
+/// costliest check. Nothing is written until all have passed, so a refused
+/// append never counts against the rate.
+fn admit_request(
+  store: Store,
+  now: Instant,
+  open: OpenQueue,
+  arrival: Arrival,
+) -> Result(Served, store.Error) {
+  use room <- result.try(has_room(store, now, open))
+
+  let latest = time.add(now, limits.invitation_window_seconds)
+
+  // Deadlines are judged by the clock itself, like every other stored
+  // deadline, and not by intro time.
+  let deadline_ok =
+    arrival.deadline.unix_seconds > now.unix_seconds
+    && arrival.deadline.unix_seconds <= latest.unix_seconds
+
+  // The proof is checked only in the last arm, so nothing a full queue or a
+  // bad deadline refuses costs a hash.
+  case room, deadline_ok {
+    False, _ -> Ok(unwoken(protocol.Refused(protocol.QuotaExceeded)))
+
+    True, False -> Ok(unwoken(protocol.Refused(protocol.BadDeadline)))
+
+    True, True ->
+      case admits(open, arrival) {
+        False -> Ok(unwoken(protocol.Refused(protocol.BadAdmission)))
+        True -> store_request(store, now, open, arrival)
+      }
+  }
+}
+
+/// Whether the queue has room for one more request: under its hourly rate,
+/// under its pending bound, and with bytes to spare. The bytes run out only
+/// when the sweeper has been stopped for days, because an expired request
+/// that has not been swept is not pending but still takes up space.
+fn has_room(
+  store: Store,
+  now: Instant,
+  open: OpenQueue,
+) -> Result(Bool, store.Error) {
+  let store.QueueRecord(queue:, bytes_used:, capacity:, ..) = open.record
+
+  use admitted <- result.try(store.intro_admissions(store, queue, open.at))
+  use pending <- result.map(store.pending_intro_requests(store, queue, now))
+
+  admitted < limits.max_intro_appends_per_hour
+  && pending < limits.max_pending_intro_requests
+  && bytes_used + limits.max_intro_request_bytes <= capacity
+}
+
+/// Whether the admission admits this request to this queue: in v1, a proof
+/// of work over a challenge from the current epoch or the one before it.
+/// Why a proof failed is dropped: whatever the reason, its sender's next
+/// step is to fetch the challenge and solve it again.
+fn admits(open: OpenQueue, arrival: Arrival) -> Bool {
+  let protocol.ProofOfWork(nonce:) = arrival.admission
+
+  // The nonce names no epoch, so this tries each in turn and stops at the
+  // first that the proof passes.
+  list.any(accepted_epochs(open.at), fn(epoch) {
+    intro_pow.verify(
+      primitives.sha256,
+      open.record.queue,
+      challenge(open, epoch),
+      arrival.digest,
+      nonce,
+      open.difficulty,
+    )
+    |> result.is_ok
+  })
+}
+
+/// The epochs whose challenges are accepted, the current one first. Epoch 0
+/// has none before it.
+fn accepted_epochs(at: Instant) -> List(Int) {
+  case intro_pow.epoch(at) {
+    0 -> [0]
+    epoch -> [epoch, epoch - 1]
+  }
+}
+
+/// The queue's challenge for an epoch, under this mailbox's secret.
+fn challenge(open: OpenQueue, epoch: Int) -> BitArray {
+  intro_pow.challenge(
+    primitives.hmac_sha256,
+    open.mailbox_secret,
+    open.record.queue,
+    epoch,
+  )
+}
+
+/// Writes an admitted request: its admission row, its bytes against the
+/// queue's quota, and its envelope. The stale rows go first, because one
+/// may still hold this identifier.
+fn store_request(
+  store: Store,
+  now: Instant,
+  open: OpenQueue,
+  arrival: Arrival,
+) -> Result(Served, store.Error) {
+  let Arrival(envelope:, digest:, padded:, deadline:, ..) = arrival
+  let queue = open.record.queue
+
+  use _ <- result.try(store.purge_intro_admissions(store, now))
+  use _ <- result.try(store.put_intro_admission(
+    store,
+    queue,
+    envelope,
+    store.IntroAdmission(digest:, deadline:),
+    open.at,
+  ))
+  use _ <- result.map(store.put_envelope(
+    store,
+    queue,
+    envelope,
+    digest,
+    deadline,
+    envelope.to_wire(padded),
+  ))
+
+  // This is the only answer to an intro append that added something a fetch
+  // would return, so it is the only one that wakes one.
+  appended(
+    protocol.Appended(receipt: receipt(open.record, envelope, digest, deadline)),
+  )
 }
 
 // ---------------------------------------------------------------- helpers

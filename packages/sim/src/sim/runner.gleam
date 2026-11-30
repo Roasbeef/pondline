@@ -1775,6 +1775,10 @@ fn appended(read: net.Read) -> Result(BitArray, Nil) {
     | net.Decoded(protocol.RendezvousSend(..))
     | net.Decoded(protocol.RendezvousFetch(..))
     | net.Decoded(protocol.CloseRendezvous(..))
+    | net.Decoded(protocol.CreateIntroQueue(..))
+    | net.Decoded(protocol.PutIntroKey(..))
+    | net.Decoded(protocol.GetIntroKey(..))
+    | net.Decoded(protocol.IntroAppend(..))
     | net.Undecodable(_) -> Error(Nil)
   }
 }
@@ -1796,6 +1800,8 @@ fn batch_envelopes(response: Response) -> List(BitArray) {
     | protocol.RendezvousSent
     | protocol.RendezvousMessages(..)
     | protocol.RendezvousClosed
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(..) -> []
   }
 }
@@ -1829,6 +1835,8 @@ fn response_name(response: Response) -> String {
     protocol.RendezvousMessages(messages:) ->
       "rendezvous_messages " <> int.to_string(list.length(messages))
     protocol.RendezvousClosed -> "rendezvous_closed"
+    protocol.IntroKeyStored -> "intro_key_stored"
+    protocol.IntroKeyServed(..) -> "intro_key_served"
     protocol.Refused(reason:) -> "refused " <> string.inspect(reason)
   }
 }

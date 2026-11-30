@@ -485,7 +485,11 @@ pub fn written(
     | protocol.DeleteQueue(..)
     | protocol.PutBlob(..)
     | protocol.GetBlob(..)
-    | protocol.RendezvousFetch(..) -> #(ledger, [])
+    | protocol.RendezvousFetch(..)
+    | protocol.CreateIntroQueue(..)
+    | protocol.PutIntroKey(..)
+    | protocol.GetIntroKey(..)
+    | protocol.IntroAppend(..) -> #(ledger, [])
 
     protocol.CloseRendezvous(rendezvous:, read:) -> #(
       closed(ledger, id.to_bytes(rendezvous), capability.expose(read)),

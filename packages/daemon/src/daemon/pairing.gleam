@@ -593,6 +593,7 @@ fn fetch_once(
     | Ok(protocol.Refused(protocol.BadDeadline))
     | Ok(protocol.Refused(protocol.Malformed))
     | Ok(protocol.Refused(protocol.UnsupportedVersion))
+    | Ok(protocol.Refused(protocol.BadAdmission))
     | Ok(protocol.QueueCreated(_))
     | Ok(protocol.Appended(_))
     | Ok(protocol.Batch(_))
@@ -603,7 +604,9 @@ fn fetch_once(
     | Ok(protocol.RendezvousOpened(..))
     | Ok(protocol.RendezvousClaimed(..))
     | Ok(protocol.RendezvousSent)
-    | Ok(protocol.RendezvousClosed) -> poll.Fail(Interfered)
+    | Ok(protocol.RendezvousClosed)
+    | Ok(protocol.IntroKeyStored)
+    | Ok(protocol.IntroKeyServed(..)) -> poll.Fail(Interfered)
   }
 }
 
@@ -675,6 +678,7 @@ fn judge_send(answer: Result(Response, Nil)) -> poll.Attempt(Nil, Lost) {
     | Ok(protocol.Refused(protocol.BadDeadline))
     | Ok(protocol.Refused(protocol.Malformed))
     | Ok(protocol.Refused(protocol.UnsupportedVersion))
+    | Ok(protocol.Refused(protocol.BadAdmission))
     | Ok(protocol.QueueCreated(_))
     | Ok(protocol.Appended(_))
     | Ok(protocol.Batch(_))
@@ -685,7 +689,9 @@ fn judge_send(answer: Result(Response, Nil)) -> poll.Attempt(Nil, Lost) {
     | Ok(protocol.RendezvousOpened(..))
     | Ok(protocol.RendezvousClaimed(..))
     | Ok(protocol.RendezvousMessages(_))
-    | Ok(protocol.RendezvousClosed) -> poll.Fail(Interfered)
+    | Ok(protocol.RendezvousClosed)
+    | Ok(protocol.IntroKeyStored)
+    | Ok(protocol.IntroKeyServed(..)) -> poll.Fail(Interfered)
   }
 }
 

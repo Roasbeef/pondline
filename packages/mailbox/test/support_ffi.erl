@@ -1,6 +1,7 @@
 -module(support_ffi).
 -export([millisecond/0, http_exchange/3, file_mode/1, getenv/1,
-         make_scratch_dir/0, remove_dir/1]).
+         make_scratch_dir/0, remove_dir/1, capture_start/0,
+         capture_stop/0]).
 
 %% The atom `millisecond`, which Gleam cannot build without making an atom.
 millisecond() -> millisecond.
@@ -75,3 +76,43 @@ make_scratch_dir() ->
 remove_dir(Dir) ->
     _ = file:del_dir_r(binary_to_list(Dir)),
     nil.
+
+%% Collects everything written to standard error, so a test can read what
+%% the mailbox logged. `capture_stop` puts the original back. The same as
+%% the daemon's `daemon_test_ffi`, which a package cannot share.
+capture_start() ->
+    Original = whereis(standard_error),
+    Collector = spawn(fun() -> collect(<<>>) end),
+    unregister(standard_error),
+    register(standard_error, Collector),
+    persistent_term:put({?MODULE, original}, Original),
+    nil.
+
+capture_stop() ->
+    Original = persistent_term:get({?MODULE, original}),
+    Collector = whereis(standard_error),
+    unregister(standard_error),
+    register(standard_error, Original),
+    Collector ! {done, self()},
+    receive {captured, Bytes} -> Bytes after 5000 -> <<>> end.
+
+collect(Acc) ->
+    receive
+        {io_request, From, ReplyAs, Request} ->
+            Text = request_text(Request),
+            From ! {io_reply, ReplyAs, ok},
+            collect(<<Acc/binary, Text/binary>>);
+        {done, Caller} ->
+            Caller ! {captured, Acc}
+    end.
+
+request_text({put_chars, _Encoding, Chars}) -> to_text(Chars);
+request_text({put_chars, _Encoding, Module, Function, Args}) ->
+    to_text(apply(Module, Function, Args));
+request_text(_) -> <<>>.
+
+to_text(Chars) ->
+    case unicode:characters_to_binary(Chars) of
+        Text when is_binary(Text) -> Text;
+        _ -> <<>>
+    end.
