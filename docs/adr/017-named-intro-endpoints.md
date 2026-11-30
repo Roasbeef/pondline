@@ -620,7 +620,7 @@ Fetching and acknowledging an intro queue are the ordinary `Fetch` and
 | `pondline name remove --name N` | `name_remove` | Stop fetching; delete the keys after the overlap. |
 | `pondline intro request USER@DOMAIN --description T --budget N [--chain-file F] [--accept-key-change]` | `intro_request` | Resolve, pin, mint the ticket, seal, solve the proof and append. |
 | `pondline intro list` | `intro_list` | Pending requests: an identifier, the description, the deadline and the name it came to. |
-| `pondline intro approve --request ID` / `intro decline --request ID` | `intro_approve` / `intro_decline` | Redeem the ticket as joiner, or drop and acknowledge. |
+| `pondline intro approve --request ID [--description TEXT] [--budget N]` / `intro decline --request ID` | `intro_approve` / `intro_decline` | Redeem the ticket as joiner, or drop the request. |
 
 `--accept-key-change` is a flag, accepted only when the resolved hash
 differs from the pin, and names nothing; the operator is shown both hashes
@@ -700,3 +700,31 @@ answers and the time floor are in spec §6.2.
   clock is ahead and that asks for the full 24 hours gets `BadDeadline`,
   so it needs the slack or the shorter offers of ADR-008. A known request
   keeps its first deadline, so a shorter first offer cannot be extended.
+
+**Rulings for the named daemon.** These settle what the decision left
+open, and the first replaces part of it.
+
+- **A request is acknowledged once it is stored, not once it is
+  decided.** The decision above acknowledges a rejected or expired
+  request when it is dropped, which would let undecided requests fill the
+  mailbox's 256 pending places. The daemon commits each opened request as
+  pending and then acknowledges it, as for any message (§8.3). It holds at
+  most `max_pending_intro_requests` pending requests for each name. Once
+  it is full, it leaves new requests at the mailbox until there is room.
+  It acknowledges and drops a request it cannot open or whose ticket does
+  not decode, and records nothing from it.
+- **The requester's description never becomes the contact's name.**
+  Petnames choose whom the operator sends to, and a stranger chooses its
+  description, so using it as the petname would let a stranger be
+  messaged as someone else. The contact's description is what the
+  operator gives when approving, or `intro-` and the first eight hex
+  digits of the request's identifier. An automatically approved request
+  always gets the second. The requester's text appears only in the
+  pending list, escaped and marked unverified.
+- **The ticket is erased when the request ends.** The daemon keeps a
+  redeemed, failed, declined or expired request's locator until its
+  deadline, so that a repeat is recognised, and erases its ticket and
+  description in the transaction that ends it.
+- **Approval commits the local choices too.** The contact's description
+  and budget are stored with `Approved`, so a redemption resumed after a
+  crash uses what the operator chose.
