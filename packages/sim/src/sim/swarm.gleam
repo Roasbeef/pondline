@@ -6,6 +6,7 @@
 //// gleam run -m sim/swarm -- --seed 1 --runs 1000 --keep-going
 //// gleam run -m sim/swarm -- --seed 1 --runs 200 --double
 //// gleam run -m sim/swarm -- --seed 1 --runs 1000 --without skew,peer
+//// gleam run -m sim/swarm -- --seed 1 --runs 1000 --focus intro
 //// ```
 ////
 //// Each seed is `3 + 2n` random bytes with `n` between 8 and `max_ops`, so
@@ -15,6 +16,16 @@
 //// check and its detail with hex and numbers masked) and prints the first
 //// seed of each, the census triage starts from. `--double` runs every seed
 //// twice and counts snapshot divergences instead.
+////
+//// `--focus intro` changes the odds and nothing else. Seeds are as long,
+//// the masks and the arguments are drawn as before, and any op can still
+//// come anywhere. But two op bytes in three are drawn from the
+//// published-name ops (ADR-017), which are three in ten of them otherwise.
+////
+//// After the excuses, `covered` lines count what the campaign reached: ops
+//// and their answers, changes of state, faults that fired and the kinds of
+//// request written. The last of them is how many of the seeds were
+//// different.
 ////
 //// ## Flow
 ////
@@ -29,6 +40,7 @@ import gleam/io
 import gleam/list
 import gleam/option
 import gleam/result
+import gleam/set.{type Set}
 import gleam/string
 import sim
 import sim/internal/ffi_vm
@@ -45,7 +57,17 @@ type Plan {
     runs_per_seed: Runs,
     first: Int,
     without: List(seed.FaultClass),
+    focus: Focus,
   )
+}
+
+/// How op bytes are drawn.
+pub type Focus {
+  /// Every byte is as likely as any other.
+  Everything
+
+  /// Two in three are a published-name op.
+  IntroOps
 }
 
 /// Whether a failure ends the campaign.
@@ -86,6 +108,10 @@ pub fn main() -> Nil {
       },
       first: flag(flags, "--from", 0),
       without: without(flags),
+      focus: case list.contains(flags, "intro") {
+        True -> IntroOps
+        False -> Everything
+      },
     )
 
   campaign(plan)
@@ -124,11 +150,10 @@ fn campaign(plan: Plan) -> Nil {
       from: 0,
       to: plan.first,
       with: rng.new(plan.generator),
-      run: fn(acc, _) { draw(acc).1 },
+      run: fn(acc, _) { draw(acc, plan.focus).1 },
     )
   let started = ffi_vm.monotonic_us()
-  let #(ran, census) =
-    loop(plan, generator, plan.first, 0, Census(dict.new(), dict.new()))
+  let #(ran, census) = loop(plan, generator, plan.first, 0, empty_census())
   let elapsed = int.max(ffi_vm.monotonic_us() - started, 1)
 
   report_census(census.failures)
@@ -137,6 +162,23 @@ fn campaign(plan: Plan) -> Nil {
   |> list.each(fn(pair) {
     io.println("excused " <> pair.0 <> " x " <> int.to_string(pair.1))
   })
+  dict.to_list(census.covered)
+  |> list.sort(fn(x, y) { string.compare(x.0, y.0) })
+  |> list.each(fn(pair) {
+    io.println("covered " <> pair.0 <> " x " <> int.to_string(pair.1))
+  })
+
+  io.println(
+    "covered different seeds x " <> int.to_string(set.size(census.seeds)),
+  )
+  io.println(
+    int.to_string(census.steps)
+    <> " steps, "
+    <> int.to_string(census.virtual_ms / 1000)
+    <> " s of virtual time and "
+    <> int.to_string(census.slept)
+    <> " s of sleep",
+  )
   io.println(
     int.to_string(ran)
     <> " seeds in "
@@ -159,23 +201,72 @@ fn campaign(plan: Plan) -> Nil {
 /// // -> [<<..>>, ..]
 /// ```
 pub fn seeds(generator: Int, from: Int, count: Int) -> List(BitArray) {
+  focused_seeds(generator, from, count, Everything)
+}
+
+/// `seeds`, with op bytes drawn under a focus.
+///
+/// ## Examples
+///
+/// ```gleam
+/// swarm.focused_seeds(1, 0, 100, swarm.IntroOps)
+/// // -> [<<..>>, ..]
+/// ```
+pub fn focused_seeds(
+  generator: Int,
+  from: Int,
+  count: Int,
+  focus: Focus,
+) -> List(BitArray) {
   let start =
     int.range(from: 0, to: from, with: rng.new(generator), run: fn(acc, _) {
-      draw(acc).1
+      draw(acc, focus).1
     })
 
   int.range(from: 0, to: count, with: #([], start), run: fn(acc, _) {
-    let #(bytes, next) = draw(acc.1)
+    let #(bytes, next) = draw(acc.1, focus)
     #([bytes, ..acc.0], next)
   }).0
   |> list.reverse
 }
 
 /// One seed from the generator: three header bytes and up to `max_ops`
-/// two-byte ops.
-fn draw(generator: Rng) -> #(BitArray, Rng) {
+/// two-byte ops. A focus then changes some op bytes, with numbers of its
+/// own that are drawn after the seed's bytes.
+fn draw(generator: Rng, focus: Focus) -> #(BitArray, Rng) {
   let #(count, generator) = rng.below(generator, seed.max_ops - 7)
-  rng.bytes(generator, 3 + 2 * { count + 8 })
+  let #(bytes, generator) = rng.bytes(generator, 3 + 2 * { count + 8 })
+
+  // Every seed has a whole header, so only the focus decides.
+  case focus, bytes {
+    IntroOps, <<header:bytes-size(3), ops:bits>> -> {
+      let #(ops, generator) = focused(ops, generator, <<>>)
+      #(<<header:bits, ops:bits>>, generator)
+    }
+    _, _ -> #(bytes, generator)
+  }
+}
+
+/// Replaces two op bytes in three with a published-name op's, and leaves
+/// every argument as it was drawn.
+fn focused(ops: BitArray, generator: Rng, acc: BitArray) -> #(BitArray, Rng) {
+  // Each op is two bytes, and only the first may change.
+  case ops {
+    <<op, arg, rest:bits>> -> {
+      let names = seed.op_count - seed.first_intro_op
+      let #(roll, generator) = rng.below(generator, 3 * names)
+
+      // The roll that replaces the byte also picks the new one.
+      let op = case roll < 2 * names {
+        True -> seed.first_intro_op + roll % names
+        False -> op
+      }
+
+      focused(rest, generator, <<acc:bits, op, arg>>)
+    }
+
+    _ -> #(acc, generator)
+  }
 }
 
 /// Runs seeds until the count is spent or, without `--keep-going`, one
@@ -187,7 +278,7 @@ fn loop(
   ran: Int,
   census: Census,
 ) -> #(Int, Census) {
-  let #(drawn, next) = draw(generator)
+  let #(drawn, next) = draw(generator, plan.focus)
   let bytes = seed.mask_off(drawn, plan.without)
 
   // The count ends the campaign; a failure ends it too unless told not to.
@@ -195,13 +286,11 @@ fn loop(
     True -> #(ran, census)
 
     False -> {
-      let #(found, excused) = run_one(plan, bytes)
+      let #(found, report) = run_one(plan, bytes)
       let census =
         Census(
+          ..add_report(census, bytes, report),
           failures: tally(census.failures, found, index, bytes),
-          excuses: list.fold(excused, census.excuses, fn(acc, name) {
-            dict.upsert(acc, name, fn(seen) { option.unwrap(seen, 0) + 1 })
-          }),
         )
 
       // A failure stops the campaign unless it was told to keep going.
@@ -226,13 +315,16 @@ fn loop(
 }
 
 /// Runs one seed, once or twice, and returns its violations as lines and
-/// the names of the excuses it used.
-fn run_one(plan: Plan, bytes: BitArray) -> #(List(String), List(String)) {
+/// its report. A run that diverged has no report to count.
+fn run_one(
+  plan: Plan,
+  bytes: BitArray,
+) -> #(List(String), option.Option(runner.Report)) {
   // A double run reports a divergence; a single run its violations.
   case plan.runs_per_seed {
     Twice ->
       case sim.double_run(bytes) {
-        sim.Same(report) -> findings(report)
+        sim.Same(report) -> #(findings(report), option.Some(report))
         sim.Diverged(index:, first:, second:) -> #(
           [
             "diverged at "
@@ -242,28 +334,73 @@ fn run_one(plan: Plan, bytes: BitArray) -> #(List(String), List(String)) {
             <> " / "
             <> second,
           ],
-          [],
+          option.None,
         )
       }
 
-    Once -> findings(runner.run(bytes, runner.Options(verbose: runner.Quiet)))
+    Once -> {
+      let report = runner.run(bytes, runner.Options(verbose: runner.Quiet))
+      #(findings(report), option.Some(report))
+    }
   }
 }
 
-/// A report's violations as `check: detail` lines, and its excuses' names.
-fn findings(report: runner.Report) -> #(List(String), List(String)) {
-  #(
-    list.map(report.violations, fn(found) {
-      found.check <> ": " <> found.detail
-    }),
-    list.map(report.excuses, fn(found) { found.name }),
-  )
+/// A report's violations as `check: detail` lines.
+fn findings(report: runner.Report) -> List(String) {
+  list.map(report.violations, fn(found) { found.check <> ": " <> found.detail })
 }
 
 /// What a campaign has seen: each failure signature with its count and
-/// first seed, and how often each excuse was applied.
+/// first seed, how often each excuse was applied, what was covered, and how
+/// much ran.
 type Census {
-  Census(failures: Dict(String, #(Int, String)), excuses: Dict(String, Int))
+  Census(
+    failures: Dict(String, #(Int, String)),
+    excuses: Dict(String, Int),
+    covered: Dict(String, Int),
+    seeds: Set(BitArray),
+    steps: Int,
+    virtual_ms: Int,
+    slept: Int,
+  )
+}
+
+/// A census of nothing.
+fn empty_census() -> Census {
+  Census(
+    failures: dict.new(),
+    excuses: dict.new(),
+    covered: dict.new(),
+    seeds: set.new(),
+    steps: 0,
+    virtual_ms: 0,
+    slept: 0,
+  )
+}
+
+/// Adds one run to the census, failures aside.
+fn add_report(
+  census: Census,
+  bytes: BitArray,
+  report: option.Option(runner.Report),
+) -> Census {
+  let census = Census(..census, seeds: set.insert(census.seeds, bytes))
+
+  // A run that diverged counts only as a seed.
+  case report {
+    option.None -> census
+    option.Some(report) ->
+      Census(
+        ..census,
+        excuses: list.fold(report.excuses, census.excuses, fn(acc, found) {
+          dict.upsert(acc, found.name, fn(seen) { option.unwrap(seen, 0) + 1 })
+        }),
+        covered: dict.combine(census.covered, report.coverage, int.add),
+        steps: census.steps + report.steps,
+        virtual_ms: census.virtual_ms + report.virtual_ms,
+        slept: census.slept + report.slept_seconds,
+      )
+  }
 }
 
 /// Counts each failure signature, keeping the first seed that showed it.

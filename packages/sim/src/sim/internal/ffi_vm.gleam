@@ -182,6 +182,17 @@ pub fn table_clear(table: Table(key, value)) -> Nil
 @external(erlang, "sim_ffi", "table_size")
 pub fn table_size(table: Table(key, value)) -> Int
 
+/// Every entry of the table, in the order of its keys.
+///
+/// ## Examples
+///
+/// ```gleam
+/// ffi_vm.table_entries(table)
+/// // -> [#("a", 1)]
+/// ```
+@external(erlang, "sim_ffi", "table_entries")
+pub fn table_entries(table: Table(key, value)) -> List(#(key, value))
+
 /// A positive integer no other call in this VM returns. Used only for names
 /// that never reach a snapshot, such as a run's in-memory database names.
 ///
@@ -224,6 +235,22 @@ pub fn quiet_logger() -> LogLevel
 /// ```
 @external(erlang, "sim_ffi", "restore_logger")
 pub fn restore_logger(level: LogLevel) -> Nil
+
+/// A digest of what a parked delivery would deliver, without its pids,
+/// references and the unique parts of its process names, in lowercase hex.
+/// It tells apart two parcels that differ only in what they carry, such as
+/// the same question about two requests, in a way that two runs of one seed
+/// agree on. Foreign because only `erlang:fun_info` can see what a closure
+/// holds.
+///
+/// ## Examples
+///
+/// ```gleam
+/// ffi_vm.content_digest(fn() { request })
+/// // -> "5f2a.."
+/// ```
+@external(erlang, "sim_ffi", "content_digest")
+pub fn content_digest(term: a) -> String
 
 /// The SHA-256 of a term's external format, in lowercase hex: a table row's
 /// identity in a snapshot. Foreign because the external term format is the

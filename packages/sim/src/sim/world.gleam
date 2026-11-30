@@ -33,6 +33,8 @@ import daemon/mail as daemon_mail
 import daemon/store as daemon_store
 import daemon/transport
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/option.{type Option}
+import gleam/result
 import mailbox/mail as mailbox_mail
 import mailbox/store as mailbox_store
 import sim/internal/ffi_vm.{type Cells, type Table}
@@ -58,8 +60,12 @@ pub const transactions_cell = 5
 /// 1 while the mailbox refuses connections.
 pub const mailbox_down_cell = 6
 
+/// How long every machine has slept, in milliseconds. It moves every wall
+/// clock and no timer, and it never goes back.
+pub const slept_cell = 7
+
 /// How many cells a world needs.
-pub const cell_count = 6
+pub const cell_count = 7
 
 /// The wall-clock instant virtual time zero stands for, in milliseconds.
 pub const epoch_ms = 1_800_000_000_000
@@ -109,6 +115,17 @@ pub type Inbound {
   /// to a later `CodeAccept` as it hands invitation files across. Sent
   /// while the op goes on to wait for the run to end.
   Issued(op: Int, run: BitArray, code: String)
+
+  /// A `Decide` op is about to decide this request, and how (ADR-017). It
+  /// is sent before the call, so an approval whose answer is lost is known
+  /// too. `name` is what the operator calls the contact, if anything.
+  Choosing(
+    op: Int,
+    node: String,
+    request: BitArray,
+    decision: seed.Decision,
+    name: Option(String),
+  )
 }
 
 /// What an operator op came to.
@@ -139,6 +156,30 @@ pub type Outcome {
 
   /// A pairing by spoken code ended, for the side the op drove (ADR-016).
   Coded(ending: CodeEnding)
+
+  /// The record line that a name's operator was given to publish.
+  Printed(line: String)
+
+  /// How a name's daemon answered each request for pairing (ADR-017).
+  Asked(answers: List(Answer))
+}
+
+/// How `intro request` ended.
+pub type Answer {
+  /// The request is saved.
+  Saved
+
+  /// The key was used before for the same request.
+  SavedBefore
+
+  /// A change needs approval. This is the identifier that was shown.
+  Shown(change: String)
+
+  /// The evidence did not prove a record.
+  NotResolved
+
+  /// Any refusal or failure, by its name.
+  NotSaved(reason: String)
 }
 
 /// How a pairing by spoken code ended for one side: `daemon/api`'s
@@ -174,6 +215,29 @@ pub type FaultKey {
 
   /// The next response to a daemon.
   LieKey(node: String)
+
+  /// The next engine job of one kind on a daemon, whose first transaction
+  /// fails.
+  JobStoreKey(node: String, kind: String)
+
+  /// The next exchange of one kind that a daemon starts, request side.
+  ExchangeDropKey(node: String, exchange: String)
+
+  /// The same, response side.
+  ExchangeLoseKey(node: String, exchange: String)
+
+  /// The next responses to a daemon for one kind of exchange.
+  ExchangeLieKey(node: String, exchange: String)
+
+  /// A daemon's next job of one kind is the point of an interruption.
+  JobPointKey(node: String, kind: String)
+
+  /// The same for its next answered exchange of one kind.
+  AnswerPointKey(node: String, exchange: String)
+
+  /// A daemon has reached its point, and the runner acts on it once the VM
+  /// is quiescent.
+  DueKey(node: String)
 }
 
 /// An armed fault.
@@ -189,6 +253,12 @@ pub type FaultArm {
 
   /// A byzantine response.
   LieArm(lie: seed.Lie)
+
+  /// A byzantine response to each of the next `times` exchanges of a kind.
+  LiesArm(lie: seed.Lie, times: Int)
+
+  /// What happens at a point.
+  PointArm(what: seed.Interruption)
 }
 
 /// The shared state every seam reads and the runner writes.
@@ -200,6 +270,8 @@ pub type World {
     cells: Cells,
     /// The armed faults.
     faults: Table(FaultKey, FaultArm),
+    /// How often each fault in a daemon's hooks has fired, by what it is.
+    fired: Table(String, Int),
   )
 }
 
@@ -211,7 +283,12 @@ pub type World {
 /// let world = world.new(process.new_subject())
 /// ```
 pub fn new(inbox: Subject(Inbound)) -> World {
-  World(inbox:, cells: ffi_vm.cells_new(cell_count), faults: ffi_vm.table_new())
+  World(
+    inbox:,
+    cells: ffi_vm.cells_new(cell_count),
+    faults: ffi_vm.table_new(),
+    fired: ffi_vm.table_new(),
+  )
 }
 
 /// The virtual time in milliseconds.
@@ -242,7 +319,27 @@ pub fn skew_cell(node: String) -> Int {
   }
 }
 
-/// A node's wall clock: virtual time plus its skew, in whole seconds.
+/// The true time in unix seconds: what a clock that is right says.
+///
+/// ## Examples
+///
+/// ```gleam
+/// world.true_seconds(world)
+/// // -> 1_800_000_000
+/// ```
+pub fn true_seconds(world: World) -> Int {
+  let cells = world.cells
+
+  {
+    epoch_ms
+    + ffi_vm.cells_get(cells, now_cell)
+    + ffi_vm.cells_get(cells, slept_cell)
+  }
+  / 1000
+}
+
+/// A node's wall clock: virtual time, the time the machines slept, and the
+/// node's skew, in whole seconds.
 ///
 /// ## Examples
 ///
@@ -259,6 +356,7 @@ pub fn clock(world: World, node: String) -> fn() -> Instant {
     let ms =
       epoch_ms
       + ffi_vm.cells_get(cells, now_cell)
+      + ffi_vm.cells_get(cells, slept_cell)
       + ffi_vm.cells_get(cells, skew)
     Instant(unix_seconds: ms / 1000)
   }
@@ -492,11 +590,19 @@ fn take_store(
       Error(Nil)
     }
 
-    Ok(FateArm(_)) | Ok(LossArm) | Ok(LieArm(_)) | Error(Nil) -> Error(Nil)
+    Ok(FateArm(_))
+    | Ok(LossArm)
+    | Ok(LieArm(_))
+    | Ok(LiesArm(..))
+    | Ok(PointArm(_))
+    | Error(Nil) -> Error(Nil)
   }
 }
 
 /// A daemon engine's fault hook: the armed fate for this job's kind, once.
+/// A store fault armed for the job becomes the store's next one, so it
+/// meets this job's first transaction. An interruption armed for it becomes
+/// due, and happens after the job and whatever its answer causes.
 ///
 /// ## Examples
 ///
@@ -508,15 +614,48 @@ pub fn engine_hook(
   node: String,
 ) -> fn(engine.JobKind) -> engine.JobFate {
   let faults = world.faults
+  let fired = world.fired
 
   fn(kind) {
-    let key = EngineKey(node:, kind: engine.kind_label(kind))
+    let label = engine.kind_label(kind)
+    let key = EngineKey(node:, kind: label)
+
+    // The engine is the only process that runs this daemon's transactions,
+    // so the next one is this job's, if it makes one.
+    case ffi_vm.table_take(faults, JobStoreKey(node:, kind: label)) {
+      Ok(arm) -> {
+        count_fired(fired, "store fault in " <> label)
+        ffi_vm.table_put(faults, StoreKey(node), arm)
+      }
+      Error(Nil) -> Nil
+    }
+
+    // The hook runs inside the engine, so it can only say that the point
+    // was reached.
+    case ffi_vm.table_take(faults, JobPointKey(node:, kind: label)) {
+      Ok(arm) -> ffi_vm.table_put(faults, DueKey(node), arm)
+      Error(Nil) -> Nil
+    }
 
     // Only a fate armed for exactly this kind applies.
     case ffi_vm.table_take(faults, key) {
-      Ok(FateArm(fate:)) -> fate
-      Ok(StoreArm(..)) | Ok(LossArm) | Ok(LieArm(_)) | Error(Nil) ->
-        engine.Apply
+      Ok(FateArm(fate:)) -> {
+        count_fired(fired, "engine fault in " <> label)
+        fate
+      }
+      Ok(StoreArm(..))
+      | Ok(LossArm)
+      | Ok(LieArm(_))
+      | Ok(LiesArm(..))
+      | Ok(PointArm(_))
+      | Error(Nil) -> engine.Apply
     }
   }
+}
+
+/// Counts a fault that fired. Only one process runs hooks in a step, so
+/// the read and the write cannot be mixed up with another's.
+fn count_fired(fired: Table(String, Int), what: String) -> Nil {
+  let before = ffi_vm.table_get(fired, what) |> result.unwrap(0)
+  ffi_vm.table_put(fired, what, before + 1)
 }

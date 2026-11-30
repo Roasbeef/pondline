@@ -6,9 +6,9 @@
 %% caller and says why each one has no pure alternative.
 -module(sim_ffi).
 
--export([term_digest/1, quiesce/1, quiet_logger/0, restore_logger/1, cells_new/1, cells_get/2, cells_put/3, cells_add/3,
+-export([term_digest/1, content_digest/1, quiesce/1, quiet_logger/0, restore_logger/1, cells_new/1, cells_get/2, cells_put/3, cells_add/3,
          table_new/0, table_put/3, table_take/2, table_get/2, table_delete/1,
-         table_clear/1, table_size/1, unique/0, os_pid/0,
+         table_clear/1, table_size/1, table_entries/1, unique/0, os_pid/0,
          monotonic_us/0, registered_role/1, supervisor_children/1,
          install_sink/0, sink_lines/1, uninstall_sink/1, active_tasks/0]).
 
@@ -80,6 +80,7 @@ cells_add(Ref, I, D) -> atomics:add_get(Ref, I, D).
 table_new() -> ets:new(sim_faults, [set, public]).
 table_put(T, K, V) -> ets:insert(T, {K, V}), nil.
 table_size(T) -> ets:info(T, size).
+table_entries(T) -> lists:sort(ets:tab2list(T)).
 table_take(T, K) ->
     case ets:take(T, K) of
         [{_, V}] -> {ok, V};
@@ -174,3 +175,28 @@ restore_logger(Level) -> logger:set_primary_config(level, Level), nil.
 %% row's identity for the snapshot.
 term_digest(Term) ->
     binary:encode_hex(crypto:hash(sha256, term_to_binary(Term)), lowercase).
+
+%% The SHA-256 of what a closure carries, in lowercase hex, without
+%% anything that differs between two runs of one seed. Pids, references and
+%% ports become their kind. An atom loses what follows a `$`, which is the
+%% unique part of a process name. A fun becomes its module and the values
+%% it closed over.
+content_digest(Term) ->
+    binary:encode_hex(
+        crypto:hash(sha256, term_to_binary(content(Term))), lowercase).
+
+content(T) when is_pid(T) -> pid;
+content(T) when is_reference(T) -> reference;
+content(T) when is_port(T) -> port;
+content(T) when is_atom(T) ->
+    [Prefix | _] = binary:split(atom_to_binary(T), <<"$">>),
+    {atom, Prefix};
+content(T) when is_function(T) ->
+    {module, Module} = erlang:fun_info(T, module),
+    {env, Env} = erlang:fun_info(T, env),
+    {function, Module, content(Env)};
+content(T) when is_tuple(T) -> {tuple, content(tuple_to_list(T))};
+content(T) when is_map(T) ->
+    {map, lists:sort([{content(K), content(V)} || {K, V} <- maps:to_list(T)])};
+content([H | T]) -> [content(H) | content(T)];
+content(T) -> T.

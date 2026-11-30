@@ -13,16 +13,25 @@
 //// A lie is applied here, to the bytes of one response, so a byzantine
 //// mailbox needs nothing from production: a truncated body, a flipped
 //// byte, a non-200 status, a refusal in place of the real answer, or an
-//// answer of the wrong kind.
+//// answer of the wrong kind. The lies about a request to a published name
+//// (ADR-017) change the answer before it is framed (`mislead`), because
+//// they have to fit the request.
 
 import core/id
+import core/intro_key
+import core/intro_pow
+import core/limits
 import core/mailbox/codec
 import core/mailbox/protocol.{type Request, type Response}
+import core/time
 import gleam/bit_array
 import gleam/int
+import gleam/option
 import gleam/result
 import gleam/string
+import primitives
 import sim/seed
+import sim/suite
 import sim/world.{type Wire}
 
 /// What the runner keeps of a request it read.
@@ -175,6 +184,130 @@ pub fn lie(response: Response, lie: seed.Lie, at: Int) -> List(Wire) {
     seed.Refuse(reason:) -> [world.Data(frame(protocol.Refused(reason)))]
 
     seed.WrongKind -> [world.Data(frame(wrong_kind(response)))]
+
+    // These three need the request, so `mislead` has already changed the
+    // response by the time it is framed here.
+    seed.WrongReceipt | seed.AnotherKey | seed.Offers(_) -> [world.Data(honest)]
+  }
+}
+
+/// The answer that a lie about an intro exchange puts in place of the real
+/// one, which is then framed as usual. A lie that does not fit the request
+/// leaves the answer as it is. `at` picks the field that is wrong in a
+/// receipt.
+///
+/// ## Examples
+///
+/// ```gleam
+/// net.mislead(request, protocol.Refused(BadAdmission), seed.WrongReceipt, 0)
+/// // -> protocol.Appended(receipt: ..)
+/// ```
+pub fn mislead(
+  request: Request,
+  response: Response,
+  lie: seed.Lie,
+  at: Int,
+) -> Response {
+  // Each lie fits one request or one answer.
+  case lie, request, response {
+    seed.WrongReceipt,
+      protocol.IntroAppend(queue:, request:, retention_deadline:, ..),
+      _
+    ->
+      protocol.Appended(receipt: wrong_receipt(
+        queue,
+        primitives.sha256(request),
+        retention_deadline,
+        at,
+      ))
+
+    seed.AnotherKey, _, protocol.IntroKeyServed(offers:, ..) -> {
+      let assert Ok(pair) = intro_key.generate(suite.new(<<at>>, "liar"))
+        as "the simulation's suite makes key pairs"
+      protocol.IntroKeyServed(
+        keys: protocol.IntroKeys(
+          current: intro_key.public(pair),
+          previous: option.None,
+        ),
+        offers:,
+      )
+    }
+
+    seed.Offers(offer:), _, protocol.IntroKeyServed(keys:, ..) ->
+      protocol.IntroKeyServed(keys:, offers: offered(offer))
+
+    _, _, _ -> response
+  }
+}
+
+/// The receipt of an append with one field wrong, which `at` picks. Its
+/// deadline can be half an hour too early, between the two that are safe.
+fn wrong_receipt(
+  queue: id.Id(id.Queue),
+  digest: BitArray,
+  deadline: time.Instant,
+  at: Int,
+) -> protocol.AppendReceipt {
+  let assert Ok(envelope) = intro_pow.envelope_id(digest)
+    as "a SHA-256 digest names an envelope"
+  let assert Ok(other_queue) = id.from_bytes(<<at:128>>)
+    as "16 bytes are an identifier"
+  let assert Ok(other_envelope) = id.from_bytes(<<at:128>>)
+    as "16 bytes are an identifier"
+
+  let right =
+    protocol.AppendReceipt(
+      queue:,
+      envelope:,
+      digest:,
+      retention_deadline: deadline,
+    )
+
+  // Every field has its turn.
+  case at % 4 {
+    0 -> protocol.AppendReceipt(..right, queue: other_queue)
+    1 -> protocol.AppendReceipt(..right, envelope: other_envelope)
+    2 ->
+      protocol.AppendReceipt(
+        ..right,
+        digest: primitives.sha256(<<digest:bits, "other":utf8>>),
+      )
+    _ ->
+      protocol.AppendReceipt(
+        ..right,
+        retention_deadline: time.add(deadline, -1800),
+      )
+  }
+}
+
+/// A lying mailbox's postage offers.
+fn offered(lie: seed.OfferLie) -> List(protocol.Offer) {
+  let challenge = <<7:256>>
+
+  // Each offer is one that a requester must not pay.
+  case lie {
+    seed.TooHard -> [
+      protocol.ProofOfWorkOffer(
+        challenge:,
+        difficulty: limits.max_intro_pow_bits + 1,
+      ),
+    ]
+
+    seed.TooEasy -> [
+      protocol.ProofOfWorkOffer(
+        challenge:,
+        difficulty: limits.min_intro_pow_bits - 1,
+      ),
+    ]
+
+    seed.UnknownKinds -> [protocol.UnknownOffer(kind: 7)]
+
+    seed.WrongChallenge -> [
+      protocol.ProofOfWorkOffer(
+        challenge:,
+        difficulty: limits.min_intro_pow_bits,
+      ),
+    ]
   }
 }
 
