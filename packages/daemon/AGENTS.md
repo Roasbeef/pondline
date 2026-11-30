@@ -571,6 +571,68 @@ Invariants:
   its own engine fault op, not `seed.job_kinds`; no outside cryptographer
   has reviewed the exchange.
 
+## Name resolver (ADR-017)
+
+`daemon/resolver` turns a published name into its record and says who vouched
+for it. It keeps no state, writes no log line, and touches neither the store
+nor a mailbox. Nothing calls it yet. Its module doc has the full decision
+table.
+
+- `resolve(config, name)` asks each configured resolver (by default 1.1.1.1
+  and then 9.9.9.9) for a DNSSEC chain. Only if none settles the name does it
+  ask the web origin, first for the `.dnssec` file and then for the document.
+  `from_chain(trust, name, bytes)` verifies a chain the operator supplies.
+  `Trust` has nothing that can open a stream, so that call cannot reach a
+  network or fall back.
+- `Resolution` is `Dnssec(record, source)` or `WebOrigin(without, record)`.
+  The records are in different positions on purpose. Gleam therefore allows
+  no `.record` on either, and a caller has to match to get one. `without`
+  says why there was no verified chain. A caller must show the difference,
+  and checks its own pin.
+- **A verified chain always ends the search, and nothing else ends it
+  early.** If its TXT RRset holds no `pondline:` record, several, or a
+  malformed one, the answer is `SignedRecordUnusable`, with no further
+  resolver and no web fetch. Everything short of verification counts as no
+  answer, NXDOMAIN and aliases included. Every chain goes through `judge`,
+  wherever it came from.
+- The `.dnssec` file is fetched before the document, and the document is not
+  fetched if the chain settles the name, so the two are never compared. An
+  unverified chain file leaves the document to vouch alone, as ADR-017 says.
+  Anyone who can block the DNS path can force the web path. That cannot be
+  prevented, so it is shown in the result.
+- `resolver/dial` is the only way out. `resolver.new` takes the sidecar and
+  builds the Tor dialer itself, so production has no other dialer. Tests
+  replace `Config.dialer`. Its `Stream` is not a `transport.Connection`,
+  which keeps `tor/exit`'s wall between resolution and mailbox traffic. Lint
+  R23 lets only `daemon/resolver` and the modules under it import `tor/exit`,
+  `tor/exit/tls` or `resolver/dial`. Code that names those modules' error
+  variants, to render them for example, therefore belongs under
+  `daemon/resolver`. `carrier.sidecar` gives the running sidecar.
+- `resolver/dns` runs one conversation on one stream, around
+  `core/dns/assembly`. `resolver/web` makes one `GET` with four fixed header
+  lines, read by `core/http1`. Only a 200 is accepted, no redirect is
+  followed, and a chunked response is refused.
+- `Config.exit_streams` is the operator's `tor.with_exit_streams` choice.
+  Under `ExitStreamsRefused`, nothing is opened. The carrier does not yet
+  pass that choice to the sidecar, so the change that wires the resolver must
+  give both the same value. A name under `.onion` is refused before any
+  query (RFC 7686). A domain of one label, or one that is an IPv4 address,
+  is never fetched as an origin.
+- `Config.web_roots` is the path of a PEM file, with no default. The release
+  ships none yet, so without one the web path is `NoRootsConfigured` while
+  the DNS path works. The host's certificate store is never used. The file
+  is read at each fallback, so a bad one cannot stop the DNS path.
+- Each resolver and each fetch is its own `weft` run (45 s each), inside one
+  for the whole lookup (180 s), all on `Config.timer`. A run that is out of
+  time is killed with its worker, and the worker owns its stream. The scopes
+  are linked from the caller down, so a caller's death cancels the lookup.
+- `test/daemon/resolver_test` covers every row of the table with the exact
+  calls made, and fires deadlines by hand. `resolver_support` signs its zone
+  with a stand-in for a signature, so a test can choose what the zone says.
+  `resolver_network_test` is opt-in (`PONDLINE_TOR_NETWORK=1`, through
+  `daemon_slow_test.erl`). It fetches and verifies a real chain through an
+  exit from each default resolver.
+
 ## Simulation seams
 
 Nil-by-default hooks a deterministic simulation (`docs/dst/plan.md`) uses to

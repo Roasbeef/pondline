@@ -462,6 +462,22 @@ pub fn dialer(name: Handle(Message), policy: endpoint.CarrierPolicy) -> Dialer {
   })
 }
 
+/// The running sidecar, for `daemon/resolver/dial`. An error means that no
+/// sidecar is configured or that the carrier did not answer. Ask on every
+/// use, because a restarted carrier has another handle.
+///
+/// ## Examples
+///
+/// ```gleam
+/// carrier.sidecar(handle)
+/// // -> Ok(tor)
+/// ```
+pub fn sidecar(name: Handle(Message)) -> Result(tor.Tor, Nil) {
+  mail.ask(name, "get_tor", 1000, GetTor)
+  |> result.replace_error(Nil)
+  |> result.try(option.to_result(_, Nil))
+}
+
 /// Opens one onion stream through the sidecar and wraps it as a
 /// `Connection`.
 fn dial_onion(
