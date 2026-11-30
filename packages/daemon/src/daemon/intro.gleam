@@ -397,7 +397,7 @@ pub fn rotate(name: Name, fresh: Key) -> Result(Name, RotationRefusal) {
 ///
 /// ```gleam
 /// intro.hand_out(name)
-/// // -> Some(Name(overlap_left: Some(172_800), ..))
+/// // -> Some(Name(overlap_left: Some(176_400), ..))
 /// ```
 pub fn hand_out(name: Name) -> Option(Name) {
   use <- bool.guard(name.settled < name.revision, None)

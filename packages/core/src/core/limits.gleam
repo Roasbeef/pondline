@@ -259,10 +259,13 @@ pub const name_record_ttl_seconds = 3600
 /// show` warns when the live record's TTL is longer.
 pub const max_name_record_ttl_seconds = 86_400
 
-/// How long a named daemon keeps a rotated-out intro key (48 hours): the
-/// longest TTL plus the invitation window, so a request sealed against a
-/// record cached just before the switch can still be opened.
-pub const intro_key_overlap_seconds = 172_800
+/// How long a named daemon keeps a rotated-out intro key (49 hours): the
+/// longest record TTL, the invitation window, and the hour of clock
+/// difference by which a sealed deadline may exceed that window. A request
+/// sealed against a record cached just before the operator changed DNS can
+/// then still be opened, if the change was made as soon as the record was
+/// given out. The daemon cannot see when DNS changes.
+pub const intro_key_overlap_seconds = 176_400
 
 /// How many names one daemon holds, counting those it is still removing
 /// (8, ADR-017). Each live name keeps an intro queue, a long poll and up to

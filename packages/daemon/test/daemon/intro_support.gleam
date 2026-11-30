@@ -544,8 +544,10 @@ pub fn append(
       <> blob(id.to_bytes(queue)),
   )
 
-  let assert Ok(protocol.IntroKeyServed(challenge:, difficulty:, ..)) =
-    home_call(world, protocol.GetIntroKey(queue))
+  let assert Ok(protocol.IntroKeyServed(
+    offers: [protocol.ProofOfWorkOffer(challenge:, difficulty:)],
+    ..,
+  )) = home_call(world, protocol.GetIntroKey(queue))
   let assert Ok(nonce) =
     intro_pow.solve(
       primitives.sha256,

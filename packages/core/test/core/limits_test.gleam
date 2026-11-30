@@ -62,3 +62,14 @@ pub fn automatic_approval_is_the_tighter_bound_test() {
   assert limits.invitation_window_seconds <= limits.auto_approval_seconds
   assert limits.max_published_names >= 1
 }
+
+/// A request sealed to the old key can be based on a record cached just
+/// before DNS changed, and its sealed deadline can be as far ahead as a
+/// named daemon accepts. The overlap covers both.
+pub fn the_key_overlap_covers_the_latest_deadline_test() {
+  let latest_deadline =
+    limits.invitation_window_seconds + limits.retention_slack_seconds
+
+  assert limits.intro_key_overlap_seconds
+    >= limits.max_name_record_ttl_seconds + latest_deadline
+}
