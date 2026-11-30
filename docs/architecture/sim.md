@@ -627,6 +627,11 @@ and the fixed seeds all 28.
   that has a transaction of its own. The lost answer came only after a pin
   existed. Two steps of that seed were swapped, so that it now comes at
   first contact.
+- **One mutant can no longer be seen.** When this table was made, only the
+  join's own check kept a contact from being made after the deadline. The
+  engine now checks the sealed deadline as well (`join_in_time`). The
+  simulated requester uses one value for both, so removing the join's check
+  changes nothing here. `formal/tla` has a mutant for each check.
 - **The rarest finds.** The mutant that accepts any change identifier took
   446 seeds, and the one that seals to whatever key is served took 228. A
   short campaign can miss either, so the fixed seeds matter most for these.
