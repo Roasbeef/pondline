@@ -2345,8 +2345,12 @@ fn has_room(state: State, queue: Id(Queue)) -> Result(Bool, Failure) {
 ///    was fetched before it was removed.
 /// 2. A locator already held, for any name and in any state, is a repeat.
 ///    The request it belongs to does not change, whatever the copy says
-///    about itself, except that its locator is kept for as long as the copy
-///    could still be accepted.
+///    about itself. If the copy is timely, the request's locator is also
+///    kept for as long as that copy could still be accepted. An untimely
+///    one keeps nothing, because a stranger chose its deadline, and a
+///    distant one would keep the locator and then raise the floor over
+///    every later request. It can be stored as new if it comes again after
+///    the request was deleted.
 /// 3. A deadline that has passed, or is too far ahead, is refused and
 ///    nothing is stored (`intro.is_timely`).
 /// 4. With no room, the request is left where it is.
@@ -2715,8 +2719,9 @@ pub fn intro_ticket(
 ///
 /// An invitation with an open contact ends the request with that contact,
 /// before its deadline is looked at. That contact may have come from the
-/// same invitation accepted by hand. Otherwise the relationship and the end
-/// of the request are one commit. A request in any other state needs
+/// same invitation accepted by hand. Otherwise no contact is made after the
+/// sealed deadline, even if the invitation is still valid. The relationship
+/// and the end of the request are one commit. A request in any other state needs
 /// nothing, which is what a retry after a lost answer finds.
 ///
 /// ## Examples
@@ -2781,9 +2786,29 @@ fn redeem_approved(
           ))
           |> result.replace(Ended)
 
-        None -> join_intro(state, record, invite, choices)
+        None -> join_in_time(state, record, invite, choices)
       }
     }
+  }
+}
+
+/// Makes a contact only up to the sealed deadline, which is the one the
+/// operator saw. The requester chose it apart from the invitation's own, so
+/// a custom requester's invitation can outlast it. Both are checked against
+/// one reading of the clock.
+fn join_in_time(
+  state: State,
+  record: store.IntroRecord,
+  invite: invitation.Invitation,
+  choices: store.IntroChoices,
+) -> Result(Redemption, Failure) {
+  let now = state.clock()
+
+  // It is in doubt and not final, as an expired invitation is, because a
+  // clock that was ahead may be corrected.
+  case time.is_past(now, deadline: record.model.deadline) {
+    True -> settle_trouble(state, record, intro.Doubtful)
+    False -> join_intro(state, record, invite, choices, now)
   }
 }
 
@@ -2793,13 +2818,13 @@ fn join_intro(
   record: store.IntroRecord,
   invite: invitation.Invitation,
   choices: store.IntroChoices,
+  now: Instant,
 ) -> Result(Redemption, Failure) {
   use inbox <- result.try(new_inbox(state))
 
   let terms =
     relationship.Terms(inbox:, description: "", budget: choices.budget)
-  let joined =
-    relationship.join(state.suite, invite, state.policy, terms, state.clock())
+  let joined = relationship.join(state.suite, invite, state.policy, terms, now)
 
   // A refused join made nothing, so it can only be a trouble to judge.
   case joined {

@@ -848,3 +848,36 @@ pub fn an_expired_invitation_before_the_deadline_is_retried_test() {
   let _ = node.stop(daemon)
   let _ = node.stop(requester)
 }
+
+/// A requester can seal a deadline that is earlier than its invitation's
+/// own. The operator saw the sealed one, so an approval given in time makes
+/// no contact after it, although the invitation could still be redeemed.
+pub fn no_contact_is_made_after_the_sealed_deadline_test() {
+  let world = names.start_world()
+  let #(daemon, settings, name) = names.start_still(world, OperatorApproves)
+  let engine = api.engine_handle(daemon)
+  let requester = names.start_requester(world)
+  let assert Ok(issued) =
+    api.invite_ticket(requester, "x", offer.AutoApprove, 5)
+
+  // The invitation lasts a day, and the sealed deadline is in an hour.
+  let assert Ok(engine.Settled) =
+    engine.receive_intro(
+      engine,
+      name.queue,
+      names.arrival_of(issued.ticket, <<>>, names.in(3600)),
+    )
+  let assert [request] = names.listed(daemon)
+  let assert Ok(_) = api.intro_approve(daemon, request.request, None, None)
+
+  names.shift_wall(world, 3700)
+  assert redeemer.attempt(attempts(world, daemon), request.request)
+    == engine.Ended
+  let assert [failed] = names.listed(daemon)
+  assert failed.state == intro_request.Failed
+  assert failed.contact == None
+  assert relationships(settings) == 0
+  assert held_secrets(settings) == 0
+  let _ = node.stop(daemon)
+  let _ = node.stop(requester)
+}

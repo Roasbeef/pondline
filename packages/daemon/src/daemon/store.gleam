@@ -453,9 +453,9 @@ pub type IntroRecord {
     name: name_record.Name,
     /// Where it stands, with the requester's deadline.
     model: intro_request.Model,
-    /// The latest deadline any copy of it carried. Its locator is kept
-    /// until then, so every copy that could still be accepted is
-    /// recognised.
+    /// The latest deadline of any copy of it that was timely when it came.
+    /// Its locator is kept until then, so each of those copies is
+    /// recognised for as long as it could still be accepted.
     keep_until: Instant,
     /// When this daemon stored it.
     received_at: Instant,
@@ -2754,8 +2754,10 @@ pub fn approved_intro_ticket(
 /// Expires the pending requests whose deadline has passed at `now`, then
 /// deletes the finished ones no copy of which could still be accepted. The
 /// floor is raised to the latest deadline among the deleted, in the same
-/// transaction. A copy of a deleted request is at or under the floor, so it
-/// is refused even if the clock is later set back (`intro.is_timely`).
+/// transaction. Every copy that was stored or recognised in time is then at
+/// or under the floor, so it is refused even if the clock is later set back
+/// (`intro.is_timely`). A copy of the same ticket with a later deadline is
+/// a new request.
 ///
 /// Each step is one statement and the whole sweep one commit. Strangers
 /// choose the deadlines, and could give a thousand requests the same one.

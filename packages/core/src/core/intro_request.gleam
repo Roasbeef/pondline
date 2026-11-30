@@ -46,11 +46,13 @@
 //// `DeadlinePassed`, so a request is never newly `Approved` after its
 //// deadline, whatever order the events arrive in. `Tick` is the sweep for
 //// requests nobody approved: it moves a `Pending` request whose deadline
-//// has passed to `Expired` and changes nothing else. What stops an expired
-//// ticket from being redeemed is the ticket's own deadline check in the
-//// existing accept path (ADR-009), not this module, so an `Approved`
-//// request past its deadline ends in `RedemptionFailed` and `Failed`, not
-//// in a late pairing. `Redeem` and `RedemptionFailed` carry no instant:
+//// has passed to `Expired` and changes nothing else. No contact is made
+//// after the deadline either, but that is not this module's check. The
+//// engine compares the deadline with its clock in the job that makes the
+//// contact, and the accept path compares the invitation's own (ADR-009),
+//// which a custom requester can make later. An `Approved` request past its
+//// deadline therefore ends in `RedemptionFailed` and `Failed`, unless its
+//// invitation already has a contact. `Redeem` and `RedemptionFailed` carry no instant:
 //// they report facts, which stay true however late they are learned.
 ////
 //// ## Repeats
