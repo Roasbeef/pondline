@@ -24,6 +24,18 @@ the protocol logic stays pure.
   `random_bytes`, keypair generation and `openssl_version`) stay direct
   calls. `sha512` exists for CPace (ADR-016) and is the suite's only
   SHA-512 field.
+- `primitives/dnssec_verifier` (ADR-017): `new()`, the production
+  `core/dnssec/chain.Verifier` for the DNSSEC chain verifier. Ed25519 and
+  SHA-256 are the package's existing primitives; RSA/SHA-256 verification,
+  ECDSA P-256/SHA-256 verification and SHA-384 go through
+  `primitives/internal/ffi_dnssec` and its own shim
+  `src/primitives_dnssec_ffi.erl`, which catches every exception and
+  answers `False`. DNSSEC's raw ECDSA forms (key `x || y`, signature
+  `r || s`, RFC 6605) are converted to the SEC1 point and DER signature
+  OpenSSL wants in Gleam (`der_signature`); RSA key components reach OTP as
+  integers, because `crypto` reads a binary there as an mpint. The key-shape
+  rules (RSA size and exponent, signature lengths) are `core`'s, not this
+  module's.
 - `primitives/suite`: `suite()`, the production `core/crypto/suite.Suite`
   built from the functions above. The only place the record is filled with
   real implementations; the fake lives in `core`'s `test/` only.
@@ -119,6 +131,16 @@ None. Pure function calls into OpenSSL; no processes, no messages.
   and verify through the binding, NIST signatures with an empty context
   verify and ones under another context do not). `docs/formal/crypto.md`
   records the sources, counts and what each suite cannot reach.
+- The DNSSEC verifier's primitives (`test/primitives/dnssec_verifier_test`)
+  run Wycheproof's RSASSA-PKCS1-v1_5 2048/SHA-256 file (259 cases: 9 valid,
+  249 invalid, 1 `acceptable` that is not asserted) and its ECDSA
+  secp256r1/SHA-256 P1363 file (262 cases) through `new()`, every valid case
+  accepted and every invalid one refused. `test/vectors/trim_dnssec.py`
+  derives both from the upstream commit each file records. The chains
+  captured for `core`'s DNSSEC tests (`packages/core/test/core/dnssec/
+  fixtures`, read from this package's tests by relative path) are run
+  through `chain.verify` with the production verifier: RSA, ECDSA, mixed
+  and, at the zone-key level, Ed25519.
 - SHA-512 matches FIPS 180-4's `abc` digest
   (`sha512_fips_180_4_abc_test` in `test/primitives/cpace_test.gleam`).
 - The spoken-code PAKE (`core/crypto/cpace`, `kemeleon`, `bua_skem`,
