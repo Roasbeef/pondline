@@ -723,7 +723,12 @@ enter one extract, and so do the ephemeral X25519 key, the whole ML-KEM
 ciphertext and `key_hash`, which commits to both halves of the recipient's
 key. PQXDH's HKDF can leave the ciphertext and the recipient key out
 because a signature binds them there (§10); a stranger's seal has no
-signature, so the KDF does the binding. HMAC-SHA-256 is a dual PRF in
+signature. The AEAD's associated data also binds `E`, `ct_m` and the
+prefix, and the symbolic model finds the two bindings redundant: it
+finds an attack only when `ct_m` is in neither and the KEM is not
+ciphertext-binding (`docs/formal/crypto.md`, "Named intro requests").
+The binding in the extract is kept for the combiner's computational
+argument, which a symbolic model cannot check. HMAC-SHA-256 is a dual PRF in
 either input under the usual assumption, so `PRK` stays secret while
 either `ss_m` or `ss_x` does. ML-KEM-1024 comes first in `ikm` because it
 is the half that must hold against a quantum adversary, and its

@@ -499,7 +499,7 @@ rendezvous and payer privacy stay open.
 | Rotation overlap floor | `intro_key_overlap_seconds` | 172 800 | `max_name_record_ttl_seconds` plus `invitation_window_seconds`: a request sealed against a record cached just before the switch, with the longest deadline, can still be opened. |
 | DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | A chain from a TXT record to the root, with RSA-2048 keys at the root and a TLD, estimated at 4 to 9 KiB for second-level names (to be measured against captured chains when the verifier lands); four times that leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
 | Chain depth | `max_dnssec_zones` | 8 | Zone cuts from the name to the root, root included. |
-| Proof-of-work difficulty | `min_intro_pow_bits`, `max_intro_pow_bits` | 16, 28 | The mailbox picks a difficulty in this range per intro queue; a requester refuses a challenge above the maximum, so a mailbox cannot demand unbounded work. 28 bits is about four minutes of SHA-256 on one core of the BEAM's `crypto`; 16 is a second's fraction. |
+| Proof-of-work difficulty | `min_intro_pow_bits`, `max_intro_pow_bits` | 16, 28 | The mailbox picks a difficulty in this range per intro queue; a requester refuses a challenge above the maximum, so a mailbox cannot demand unbounded work. Solve times are to be measured when the solver lands; the expected work is 2^16 to 2^28 hashes. |
 | Proof-of-work challenge epoch | `intro_challenge_seconds` | 600 | The mailbox accepts the current and the previous epoch's challenge, so work must be spent within twenty minutes of the fetch. |
 | Well-known document | `max_well_known_bytes` | 1 024 | The record line and a newline, with headroom. |
 
@@ -519,9 +519,13 @@ SHA-256("Pondline_IntroPow_v1" || queue id (16) || challenge (32)
 has at least `difficulty` leading zero bits. It binds the queue, a
 mailbox-issued challenge and the request's exact bytes, so work cannot be
 precomputed before the challenge exists, moved to another queue, or
-reused for another request. A retried append sends the same request and
-the same nonce under the same envelope identifier, so it is the same
-append and is admitted once (§6.4).
+reused for another request. A retried append sends the same request
+under the same envelope identifier. The mailbox looks for a stored
+envelope before it checks the rate or the proof, so a retry whose first
+answer was lost is answered as before even after its challenge expired,
+and it is admitted once (§6.4). If nothing was stored and the challenge
+has expired, the requester solves a new one for the same request bytes;
+the nonce is not part of the request.
 
 **The challenge is stateless and arrives with the key.** `GetIntroKey`
 answers the queue's key documents, the current challenge and the
@@ -618,3 +622,20 @@ is keyed by the ticket's locator, so a request that arrives twice is one
 request, and the move from `Pending` to `Approved` commits before the
 first `GetBlob`, so a crash during redemption resumes it rather than
 asking the operator again.
+
+**What the ProVerif model established** (`formal/crypto/intro.pv.in`,
+`docs/formal/crypto.md`, "Named intro requests"). The claim that a
+completed pairing shows the requester reached the intro key's holder,
+assumed in Consequences above, now holds in the symbolic model while the
+intro key and at least one half of the hybrid stand. So does the secrecy
+of the sealed ticket and description. A leaked intro key, a skipped hash
+check and a redemption without approval each break the property they
+should. Leaving the ciphertext and `key_hash` out of the combiner alone
+gave no attack, because the associated data already binds the header. An
+attack appears only when the ciphertext is in neither place and the KEM
+is not ciphertext-binding, and what breaks is non-malleability, not
+secrecy or authentication. No row shows `key_hash` in the extract to be
+necessary. Both bindings stay, for the computational argument the model
+cannot check. The model does not cover the pin, how a record is vouched
+for, deadlines, the proof of work, a collision of key prefixes, crashes,
+or single redemption.
