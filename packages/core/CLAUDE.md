@@ -103,6 +103,46 @@ cryptographer has reviewed this code.
   loopback), `keys` (locator, retrieve capability, AEAD key and nonce,
   commitment key, each under its own HKDF label), `seal` and `open` (the
   AEAD, then the HMAC commitment to the plaintext).
+- `core/intro_key` (ADR-017): `IntroKey` (the public 1601-byte document:
+  version 1, X25519 public key, ML-KEM-1024 encapsulation key; opaque),
+  `IntroKeyPair` (the document plus both private halves as typed secret
+  keys; opaque, prints without them), `KeyHash` (SHA-256 of the document,
+  32 bytes, opaque) with `prefix` (its first 8 bytes). `generate`,
+  `encode`/`decode` (`DecodeError`: `WrongLength`, `UnknownVersion`),
+  `to_secret`/`from_secret` (the store form, 4801 bytes). `decode` does
+  not run FIPS 203 §7.2's key check; the suite's encapsulation (OpenSSL)
+  does, and `intro_seal.seal` reports it as `EncapsulationFailed`.
+- `core/intro_seal` (ADR-017, profile §13): `seal(suite, intro_key,
+  Fields)` and `open(suite, Held, request)`. `Fields` is the ticket (a
+  `Secret`), the deadline and the description; `Held` is the current key
+  and an optional previous one. `open` returns `Error(Nil)` for every
+  refusal, in the profile's order: length, version, prefix, nonzero
+  X25519, decapsulation, AEAD, commitment, lengths, zero padding. The key
+  schedule is one private function shared by both directions.
+  `encode_plaintext`/`decode_plaintext` are the strict 512-byte plaintext
+  codec; `seal_plaintext` seals a ready plaintext so tests can build
+  validly sealed but ill-formed requests.
+- `core/name_record` (ADR-017, spec §4.1): `Name` (`parse_name`; one
+  lowercase LDH user label, a lowercase ASCII domain), `owner_name`
+  (`<user>.user._pondline.<domain>`, at most 255 bytes in wire form),
+  `Record` (an onion address, a port, an intro queue id and a `KeyHash`,
+  so a non-onion mailbox is unrepresentable), the line
+  `pondline:v=1;mb=...;q=...;ik=...` (`encode`/`decode`), the TXT RRset
+  rule (`from_txt_strings`: exactly one `pondline:` string), the
+  well-known document (`decode_well_known`: the line and one final
+  newline), and the pin comparison `check_pin` (`Fresh`, `Same`,
+  `Changed`). The decoder works on bytes, never graphemes.
+- `core/intro_pow` (ADR-017, profile §13): `epoch`, `challenge(hmac,
+  mailbox_secret, queue, epoch)`, `verify(sha256, ...)` and `solve(sha256,
+  ...)` for the hashcash over SHA-256 that admits an intro append. They
+  take the hash and HMAC as functions, not a `Suite`, so a mailbox needs no
+  suite. Difficulty must lie in `min_intro_pow_bits` to `max_intro_pow_bits`.
+- `core/intro_request` (ADR-017): the named party's state for one pending
+  request, `transition(model, event)` over `Pending`, `Approved`,
+  `Redeemed`, `Declined`, `Failed`, `Expired` and the events
+  `Approve(now)`, `Redeem`, `RedemptionFailed` (a permanent redemption
+  failure; a retryable one sends no event), `Decline`, `Tick(now)`; a
+  refusal is a typed `Refusal` and the model is unchanged.
 - `core/grant` (ADR-015): `GrantToken` (an `Endpoint` and a 32-byte `Capability(Provision)`, opaque), `encode`/`decode` of the `plg1` codex32 text (131 characters onion, 75 loopback), domain-separated from `pl1` tickets.
 - `core/http1`: pure, total HTTP/1.1 framing for the mailbox binding; an
   incremental response parser bounded as bytes arrive.
@@ -216,6 +256,39 @@ None. `core` sends no messages and owns no processes.
   derived value has its own label. Mutation-checked: dropping the
   commitment check, or deriving the commitment key under the AEAD key's
   label, each fail a test there.
+- An intro request opens to nothing unless every check of profile §13
+  passes in order, and the refusal is one opaque `Error(Nil)`. The
+  checks that precede a primitive (length, version, prefix) are tested
+  with a suite that panics if a primitive runs. Mutation-checked: skipping
+  the commitment, accepting nonzero padding or a ticket or description
+  length past its limit, ignoring the prefix, dropping `key_hash` from or
+  reordering the extract's inputs, a mistyped label, an unbound header and
+  skipping the all-zero X25519 check each fail a test in
+  `test/core/intro_seal_test.gleam` or in
+  `packages/primitives/test/primitives/intro_seal_test.gleam`, which
+  reproduces the independent vectors in `intro_seal_vectors.txt` byte for
+  byte through the test-only FIPS 203 reference. Dropping `key_hash` from
+  both directions at once survives the round trip and is caught only by
+  the vectors.
+- A name record has one spelling: lowercase names and hex, a port without
+  sign or leading zero, printable ASCII only, one `pondline:` string per
+  RRset, and an owner name that mirrors BIP 353 (`.user._pondline.`).
+  Mutation-checked in `test/core/name_record_test.gleam`. Never cut a
+  record's newline with a grapheme function: CR LF is one grapheme.
+- A proof of work is judged on the leading bits of byte 0 downward, within
+  16 to 28 bits, over the label, queue, challenge, request digest and
+  nonce in that order; the challenge is checked against an independent
+  Python computation in the primitives test.
+- A pending intro request is never newly `Approved` after its deadline,
+  and the clock never ends an `Approved` one: `Tick` expires only
+  `Pending`, so a crash after the relationship committed and before `Redeem`
+  was recorded still resumes to `Redeemed`. Only redemption's outcome ends
+  `Approved`, as `Redeemed` or, for a permanent failure, `Failed`. An
+  expired ticket is stopped by the ticket's own deadline check in the
+  accept path, not by this module. Final states stay final, a late
+  `RedemptionFailed` never undoes `Redeemed`, and an accepted event
+  repeated changes nothing (`test/core/intro_request_test.gleam`, with
+  properties; mutation-checked).
 - An application message the relationship would store under an identifier
   it already used (`UsedId`) is ignored: the session advances, the plan is
   the `Processed` record and one `RepeatedMessage`, with no delivery, receipt
@@ -413,6 +486,8 @@ derivations are sound uses of the session key, and the timing argument.
 - `docs/adr/009-invitation-tickets.md` (tickets, the sealed blob) and
   `docs/crypto-profile-v1.md` §11.
 - `docs/adr/010-dedup-and-quarantine.md` (repeated identifiers).
+- `docs/adr/017-named-intro-endpoints.md` (named intro endpoints) and
+  `docs/crypto-profile-v1.md` §13 (the seal and the proof of work).
 - `docs/adr/016-spoken-pairing-codes.md` (the spoken code, the PAKE, the
   rendezvous), `docs/crypto-profile-v1.md` §12 (its bytes), and
   `docs/formal/crypto.md`, "Spoken pairing codes" (the ProVerif model).
