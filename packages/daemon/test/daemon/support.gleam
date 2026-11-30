@@ -567,3 +567,7 @@ pub fn crash_if_armed(role: String) -> Nil
 /// Whether a crash armed for `role` has not happened yet.
 @external(erlang, "daemon_test_ffi", "is_armed")
 pub fn is_armed(role: String) -> Bool
+
+/// How many messages wait in a process's mailbox.
+@external(erlang, "daemon_test_ffi", "queue_length")
+pub fn queue_length(pid: process.Pid) -> Int

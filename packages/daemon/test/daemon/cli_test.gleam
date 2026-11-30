@@ -18,6 +18,7 @@ import daemon/local_api_protocol as protocol
 import daemon/mailbox_client
 import daemon/pairing
 import daemon/provisioner
+import daemon/resolver
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -444,12 +445,14 @@ pub fn name_and_intro_commands_test() {
   assert action(["intro", "decline", "--request", hex])
     == cli.DeclineIntro(identifier(hex))
 
-  // Only the two that wait for the mailbox wait long, and for at least as
-  // long as the daemon may.
+  // Only those that wait for the mailbox or look names up wait long, and
+  // for at least as long as the daemon may.
   assert cli.timeout_ms(create) == cli.invitation_timeout_ms
   assert cli.timeout_ms(rotate) == cli.invitation_timeout_ms
   assert cli.invitation_timeout_ms > api.bootstrap_wait_ms + api.invite_wait_ms
-  assert cli.timeout_ms(cli.ShowNames(None)) == 10_000
+  assert cli.timeout_ms(cli.ShowNames(None)) == cli.lookup_timeout_ms
+  assert cli.lookup_timeout_ms
+    > api.bootstrap_wait_ms + resolver.lookup_ms + 6 * 30_000
   assert cli.input_of(create) == NoInput
 }
 
@@ -470,8 +473,7 @@ pub fn a_refused_name_says_why_test() {
 }
 
 /// Bad name and intro command lines are usage errors that repeat nothing
-/// but the name of an option. `intro request` is not built yet, and is an
-/// unknown command.
+/// but the name of an option.
 pub fn bad_name_and_intro_command_lines_are_usage_errors_test() {
   let marker = "S3cret"
   let bad = [
@@ -499,9 +501,6 @@ pub fn bad_name_and_intro_command_lines_are_usage_errors_test() {
     assert !string.contains(message, marker)
       || message == "unknown option --" <> marker
   })
-  assert parse(["intro", "request", "agents@example.com"])
-    == Error("unknown command")
-
   // The help says what automatic approval does.
   assert string.contains(
     cli.usage,
@@ -521,6 +520,7 @@ pub fn daemon_test() {
       cli.ExplicitMailbox("abc.onion:80", "/p"),
       None,
       None,
+      cli.no_lookup_options,
     )
 
   let assert Ok(RunDaemon(options)) =
@@ -560,7 +560,14 @@ pub fn daemon_test() {
   assert result_is_error(parse(list.append(base, ["--mailbox", "h:99999"])))
   assert result_is_error(parse(list.append(base, ["--mailbox", ":80"])))
   let assert Ok(RunDaemon(saved_opts)) = parse(["daemon", "--state-dir", "/s"])
-  assert saved_opts == cli.DaemonCommand("/s", cli.SavedMailbox, None, None)
+  assert saved_opts
+    == cli.DaemonCommand(
+      "/s",
+      cli.SavedMailbox,
+      None,
+      None,
+      cli.no_lookup_options,
+    )
   assert result_is_error(
     parse(list.append(base, ["--mailbox", "h:80", "--carrier", "pigeon"])),
   )
@@ -618,12 +625,19 @@ pub fn init_and_default_state_dir_test() {
       cli.GrantMailbox(InputStdin),
       cli.Tor,
       None,
+      cli.no_lookup_options,
       HumanOutput,
     )
 
   let assert Ok(RunDaemon(bare_daemon)) = cli.parse_with_env(["daemon"], env)
   assert bare_daemon
-    == cli.DaemonCommand("/home/u/.pondline", cli.SavedMailbox, None, None)
+    == cli.DaemonCommand(
+      "/home/u/.pondline",
+      cli.SavedMailbox,
+      None,
+      None,
+      cli.no_lookup_options,
+    )
 }
 
 pub fn json_output_is_a_flag_test() {

@@ -119,7 +119,7 @@ type Data {
 /// ## Examples
 ///
 /// ```gleam
-/// carrier.start(name, status, Some("/opt/pondline/pondline-tor"), dir, timer.WallClock)
+/// carrier.start(name, status, Some(path), dir, tor.ExitStreamsAllowed, timer.WallClock)
 /// // -> Ok(started)
 /// ```
 pub fn start(
@@ -127,18 +127,39 @@ pub fn start(
   status_name: Handle(status.Message),
   binary: Option(String),
   state_dir: String,
+  exit_streams: tor.ExitStreams,
   source: timer.Source,
 ) -> actor.StartResult(Subject(Message)) {
-  sm.start(builder(name, status_name, fn() { Nil }, binary, state_dir, source))
+  sm.start(builder(
+    name,
+    status_name,
+    fn() { Nil },
+    binary,
+    state_dir,
+    exit_streams,
+    source,
+  ))
 }
 
 /// The carrier as a supervised child, invoking `on_bootstrapped` each time
 /// Tor reaches `Bootstrapped` so network workers retry queued work at once.
+/// `exit_streams` is the operator's choice, and the sidecar enforces it. It
+/// must be the value that `daemon/resolver` is given (`node.launch` passes
+/// the same one to both), or one of them would allow what the other does
+/// not.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// carrier.supervised(name, status, fn() { Nil }, None, dir, timer.WallClock)
+/// carrier.supervised(
+///   name,
+///   status,
+///   fn() { Nil },
+///   None,
+///   dir,
+///   tor.ExitStreamsAllowed,
+///   timer.WallClock,
+/// )
 /// ```
 pub fn supervised(
   name: Name(Message),
@@ -146,6 +167,7 @@ pub fn supervised(
   on_bootstrapped: fn() -> Nil,
   binary: Option(String),
   state_dir: String,
+  exit_streams: tor.ExitStreams,
   source: timer.Source,
 ) -> supervision.ChildSpecification(Subject(Message)) {
   sm.supervised(builder(
@@ -154,6 +176,7 @@ pub fn supervised(
     on_bootstrapped,
     binary,
     state_dir,
+    exit_streams,
     source,
   ))
 }
@@ -249,10 +272,19 @@ fn builder(
   on_bootstrapped: fn() -> Nil,
   binary: Option(String),
   state_dir: String,
+  exit_streams: tor.ExitStreams,
   source: timer.Source,
 ) -> sm.Builder(State, Data, Message, Subject(Message)) {
   sm.new_with_initialiser(60_000, fn(subject) {
-    launch(subject, status_name, on_bootstrapped, binary, state_dir, source)
+    launch(
+      subject,
+      status_name,
+      on_bootstrapped,
+      binary,
+      state_dir,
+      exit_streams,
+      source,
+    )
   })
   |> sm.on_event(handle)
   |> sm.named(name)
@@ -266,6 +298,7 @@ fn launch(
   on_bootstrapped: fn() -> Nil,
   binary: Option(String),
   state_dir: String,
+  exit_streams: tor.ExitStreams,
   source: timer.Source,
 ) -> Result(sm.Initialised(State, Data, Message, Subject(Message)), String) {
   // Without a binary there is no Tor and nothing to start.
@@ -298,7 +331,9 @@ fn launch(
       // The sidecar's unix socket lives under its state directory, which
       // must be short enough for a socket path.
       use started <- result.try(
-        tor.start(tor.config(path, state_dir <> "/tor"))
+        tor.config(path, state_dir <> "/tor")
+        |> tor.with_exit_streams(exit_streams)
+        |> tor.start
         |> result.replace_error("the Tor sidecar could not be started"),
       )
 

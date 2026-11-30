@@ -72,8 +72,10 @@
 ////    `status`; the operator's trail: `audit` and `incidents`.
 //// 5. `subscribe` and `health` for adapters and monitoring.
 //// 6. Published names: `name_create` and `name_rotate` (both through
-////    `await_record`), `name_show` and `name_remove`, then `intro_list`,
-////    `intro_approve` and `intro_decline`.
+////    `await_record`), `name_show`, `name_live` and `name_remove`, then
+////    `intro_list`, `intro_approve` and `intro_decline`.
+//// 7. Requests to published names: `intro_request` (`find_record`, then
+////    `decide`) and `intro_sent`.
 ////
 //// ## Published names
 ////
@@ -94,6 +96,31 @@
 //// `ContactChanged`, when a redemption makes its contact, as for any
 //// `accept`. That names the contact and nothing of the request, so the
 //// events an agent adapter's `receive` waits on say nothing of who asked.
+////
+//// `name_live` looks up what the world sees for each name, and compares it
+//// with what this daemon would publish. It uses DNSSEC alone. A lookup that
+//// failed is never a match.
+////
+//// ## Sending a request to a name
+////
+//// `intro_request` is the requester's side of ADR-017. It looks for an
+//// earlier request, gets a record for the name, decides by the pin, and
+//// commits. It returns then. Everything after the commit is
+//// `daemon/intro_sender`'s, which resumes it after a restart, and
+//// `intro_sent` says how far it got. Nothing is sent to anyone unless that
+//// commit happened.
+////
+//// The lookup runs in the caller's process, and one that dies takes its
+//// lookup and its streams with it (`daemon/lookups`). The local API ends
+//// the process when its client goes away, so a lookup nobody waits for
+//// stops. A request that has been committed by then is kept, because a
+//// repeat is safe. With an idempotency key it answers with that request,
+//// and without one it is refused while the request is alive.
+////
+//// The operator's identifier for a pin change arrives as a
+//// `name_record.ChangeId` and goes to `check_pin` as it came. Nothing here
+//// can make one. `parse_change_id` is called only where the operator's
+//// argument is read, in the command line and again in the local API.
 ////
 //// ## Why the types are repeated
 ////
@@ -131,10 +158,14 @@ import core/time.{type Instant}
 import daemon/engine
 import daemon/events
 import daemon/intro
+import daemon/intro_send
+import daemon/lookups
 import daemon/mail.{type Handle}
 import daemon/mailbox_client
 import daemon/pairing
 import daemon/redemption
+import daemon/resolver
+import daemon/resolver/explain.{type Explanation, Explanation}
 import daemon/status
 import daemon/store
 import daemon/transport.{type Dialer}
@@ -146,6 +177,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import weft
 import weft/poll
 
 /// How long `invite` and onion `accept_ticket` wait for a `TorStarting`
@@ -192,6 +224,17 @@ pub opaque type Daemon {
     dialer: Dialer,
     pairing: Handle(pairing.Message),
     rendezvous: Rendezvous,
+    lookups: Lookups,
+  )
+}
+
+/// What looking up a published name needs (ADR-017).
+pub type Lookups {
+  Lookups(
+    /// How names are resolved, by the operator's settings.
+    resolver: resolver.Config,
+    /// The bound on how many lookups run at once.
+    gate: Handle(lookups.Message),
   )
 }
 
@@ -466,6 +509,89 @@ pub type IntroApproval {
   IntroAlreadyApproved(request: IntroView)
 }
 
+/// How a name's record is to be found for one request. Only one of the two
+/// can be asked for. A chain that the operator supplies is used alone.
+pub type Evidence {
+  /// Look the name up. The policy is this request's permission to use the
+  /// web origin, and nothing else grants it.
+  LookUp(policy: resolver.OriginPolicy)
+
+  /// Use this DNSSEC chain, and make no network lookup.
+  SuppliedChain(chain: BitArray)
+}
+
+/// What asking a name for pairing did. Only `IntroSaved` committed
+/// anything.
+pub type IntroRequested {
+  /// The request is committed, and will be sent in the background.
+  /// `caution` is there whenever only the web origin vouched for the
+  /// record.
+  IntroSaved(request: SendView, caution: Option(Explanation))
+
+  /// The idempotency key was used for this same request before. Nothing was
+  /// looked up or sent.
+  IntroSavedBefore(request: SendView)
+
+  /// What was found is not what was accepted for the name before, and the
+  /// operator has not approved exactly this change. Nothing was sent.
+  IntroNeedsApproval(
+    change: name_record.Change,
+    given: name_record.GivenId,
+    caution: Option(Explanation),
+  )
+
+  /// No record could be found for the name. Nothing was sent.
+  IntroNotResolved(explanation: Explanation)
+}
+
+/// A request this daemon sends, as its operator sees it. It holds neither
+/// the ticket, the sealed bytes nor the description.
+pub type SendView {
+  SendView(
+    /// Its identifier in this daemon.
+    request: Id(intro_send.Outgoing),
+    /// The name it is sent to.
+    name: name_record.Name,
+    /// Where it stands.
+    state: intro_send.State,
+    /// When it ends if it has not been delivered, and the last moment the
+    /// named party can accept it.
+    deadline: Instant,
+    /// When it was committed.
+    created_at: Instant,
+    /// The record it is sent by.
+    record: name_record.Record,
+    /// Who vouched for that record.
+    vouched_by: name_record.VouchedBy,
+    /// Why it has not been delivered yet, if an attempt has failed.
+    trouble: Option(intro_send.Trouble),
+    /// What its contact is called, or will be.
+    contact_name: String,
+    /// The contact, once the named party has answered.
+    contact: Option(Id(Contact)),
+  )
+}
+
+/// How a name's published record compares with the one this daemon would
+/// publish.
+pub type Live {
+  /// A signed lookup found exactly this daemon's record.
+  LiveMatches
+
+  /// A signed lookup found another record.
+  LiveDiffers(found: name_record.Record)
+
+  /// The zone signed an answer that has no usable record.
+  LiveMissing(explanation: Explanation)
+
+  /// Nothing signed was found, so this is not known. It is not a match.
+  LiveUnknown(explanation: Explanation)
+
+  /// This daemon has no record to publish for the name now, so nothing was
+  /// looked up.
+  NothingToCompare
+}
+
 /// What subscribers hear. Neither carries data: the subscriber reads the
 /// committed store through this API.
 pub type Event {
@@ -497,13 +623,14 @@ pub type Health {
 /// `node.stop` wait on; `dialer` is what the ticket calls reach a mailbox
 /// through, the same one the tree's workers use. `pairing` is the registry
 /// that owns an inviter's spoken-code run, and `rendezvous` what those runs
-/// need of the daemon's own configuration.
+/// need of the daemon's own configuration. `lookups` is what looking up a
+/// published name needs.
 ///
 /// ## Examples
 ///
 /// ```gleam
 /// api.assemble(engine, events, status, suite, policy, pid, dir, clock,
-///   dialer, pairing, rendezvous)
+///   dialer, pairing, rendezvous, lookups)
 /// ```
 pub fn assemble(
   engine: Handle(engine.Message),
@@ -517,6 +644,7 @@ pub fn assemble(
   dialer: Dialer,
   pairing: Handle(pairing.Message),
   rendezvous: Rendezvous,
+  lookups: Lookups,
 ) -> Daemon {
   Daemon(
     engine:,
@@ -530,6 +658,7 @@ pub fn assemble(
     dialer:,
     pairing:,
     rendezvous:,
+    lookups:,
   )
 }
 
@@ -1824,7 +1953,7 @@ pub fn name_rotate(
 }
 
 /// The names this daemon holds, or the one asked for, from its own state
-/// alone. `NotFound` when it does not hold that one. A removed name is
+/// alone. `name_live` looks up what is published. `NotFound` when it does not hold that one. A removed name is
 /// listed until its overlap ends and its queue is gone.
 ///
 /// ## Examples
@@ -2018,6 +2147,337 @@ fn intro_view(record: store.IntroRecord) -> IntroView {
     unverified_description: record.description,
     contact_description: record.contact_description,
     budget: record.budget,
+    contact: record.contact,
+  )
+}
+
+/// How many of a daemon's names are looked up side by side. It leaves half
+/// of `lookups.max_lookups` for requests.
+const live_lookups = 2
+
+/// Looks up what is published for each of these names, and compares it with
+/// the record given beside it, which is the one `name_show` says this daemon
+/// would publish. The answers are in the order of
+/// `names`. Only DNSSEC is used. The web origin is never contacted, because
+/// a comparison that weaker evidence can satisfy would hide a record that
+/// is missing from the DNS.
+///
+/// All the lookups together have `resolver.lookup_ms`. Any that have not
+/// finished by then are `LiveUnknown`.
+///
+/// It says nothing about the record's TTL, because the resolver gives none.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.name_live(daemon, [#(view.name, view.record)])
+/// // -> [LiveMatches]
+/// ```
+pub fn name_live(
+  daemon: Daemon,
+  names: List(#(name_record.Name, Option(name_record.Record))),
+) -> List(Live) {
+  let source = daemon.lookups.resolver.timer
+
+  // Every lookup is a process of its own, so each holds its own place at
+  // the gate. The run is linked to the caller, and ends with it.
+  let outcomes =
+    weft.new(
+      list.map(names, fn(one) {
+        fn() { Ok(compare_live(daemon, one.0, one.1)) }
+      }),
+    )
+    |> weft.limit(live_lookups)
+    |> weft.deadline(resolver.lookup_ms)
+    |> weft.with_timer_source(source)
+    |> weft.start
+
+  list.map(outcomes, fn(outcome) {
+    case outcome {
+      weft.Completed(value:, ..) -> value
+
+      // A lookup that was lost found nothing out.
+      weft.Abandoned(..) | weft.NeverStarted(..) ->
+        LiveUnknown(explain.resolve_error(resolver.LookupTimedOut))
+
+      weft.Failed(error: Nil, ..)
+      | weft.Crashed(..)
+      | weft.DrainProofLost(..)
+      | weft.CancellationUnconfirmed(..) ->
+        LiveUnknown(explain.resolve_error(resolver.LookupCrashed))
+    }
+  })
+}
+
+/// Compares one name. Every error that is not the zone's own signed answer
+/// leaves the question open.
+fn compare_live(
+  daemon: Daemon,
+  name: name_record.Name,
+  ours: Option(name_record.Record),
+) -> Live {
+  case ours {
+    None -> NothingToCompare
+
+    Some(ours) ->
+      case resolve(daemon, name, resolver.DnssecOnly) {
+        Ok(resolver.Dnssec(record:, ..)) if record == ours -> LiveMatches
+        Ok(resolver.Dnssec(record:, ..)) -> LiveDiffers(record)
+
+        // `DnssecOnly` cannot give this, and a web document is not a match.
+        Ok(resolver.WebOrigin(without:, ..)) ->
+          LiveUnknown(explain.web_origin(without))
+
+        Error(Unresolved(resolver.SignedRecordUnusable(..) as error)) ->
+          LiveMissing(explain.resolve_error(error))
+
+        Error(Unresolved(error)) -> LiveUnknown(explain.resolve_error(error))
+        Error(NoLookup(explanation)) -> LiveUnknown(explanation)
+      }
+  }
+}
+
+/// Why a name was not resolved.
+type NotResolved {
+  /// The lookup ended without a record.
+  Unresolved(error: resolver.ResolveError)
+
+  /// The lookup did not start.
+  NoLookup(explanation: Explanation)
+}
+
+/// Looks a name up over the network, inside the bound on how many lookups
+/// run at once. This is the only call of `resolver.resolve`.
+fn resolve(
+  daemon: Daemon,
+  name: name_record.Name,
+  policy: resolver.OriginPolicy,
+) -> Result(resolver.Resolution, NotResolved) {
+  let looked_up =
+    lookups.run(daemon.lookups.gate, fn() {
+      resolver.resolve(daemon.lookups.resolver, name, policy)
+    })
+
+  // A lookup that did not start opened nothing.
+  case looked_up {
+    Ok(outcome) -> result.map_error(outcome, Unresolved)
+
+    Error(lookups.TooMany) ->
+      Error(
+        NoLookup(
+          Explanation("Too many name lookups are running.", [], [
+            "Try again when one of them has ended. Each takes at most three "
+            <> "minutes.",
+          ]),
+        ),
+      )
+
+    Error(lookups.NoAnswer) ->
+      Error(
+        NoLookup(
+          Explanation("The daemon could not start a name lookup.", [], [
+            "Try again.",
+          ]),
+        ),
+      )
+  }
+}
+
+/// How many times a request is decided again because its pin changed in
+/// between. Each time needs another request to the same name to have
+/// committed a new pin just then.
+const max_decisions = 4
+
+/// Asks a published name for pairing. It returns once the request is
+/// committed, with its pin, its ticket and everything it needs. Sending it
+/// happens in the background, and `intro_sent` shows how far it got.
+///
+/// `accept_change` is the identifier that the operator typed, and goes to
+/// `check_pin` unchanged. It approves one exact change. If nothing needs
+/// approval, giving it is refused and nothing is sent.
+///
+/// An `Unavailable` may hide a request that was committed. Asking again is
+/// safe.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_request(daemon, ask, LookUp(resolver.DnssecOnly), None)
+/// // -> Ok(IntroSaved(view, None))
+/// ```
+pub fn intro_request(
+  daemon: Daemon,
+  ask: engine.SendAsk,
+  evidence: Evidence,
+  accept_change: Option(name_record.ChangeId),
+) -> Result(IntroRequested, ApiError) {
+  use earlier <- result.try(
+    engine.earlier_intro_send(daemon.engine, ask)
+    |> result.map_error(from_failure),
+  )
+
+  // A repeat is answered before anything is looked up.
+  case earlier {
+    Some(record) -> Ok(IntroSavedBefore(send_view(record)))
+
+    None -> {
+      use found <- result.try(find_record(daemon, ask.name, evidence))
+
+      // Without a record there is nothing to decide.
+      case found {
+        Error(explanation) -> Ok(IntroNotResolved(explanation))
+        Ok(resolution) ->
+          decide(daemon, ask, resolution, accept_change, max_decisions)
+      }
+    }
+  }
+}
+
+/// Gets a record for the name in the one way that was asked for. A supplied
+/// chain is verified here. It is never followed by a lookup, whatever is
+/// wrong with it.
+fn find_record(
+  daemon: Daemon,
+  name: name_record.Name,
+  evidence: Evidence,
+) -> Result(Result(resolver.Resolution, Explanation), ApiError) {
+  // Only `LookUp` can reach the network.
+  case evidence {
+    SuppliedChain(chain:) ->
+      resolver.from_chain(daemon.lookups.resolver.trust, name, chain)
+      |> result.map_error(explain.resolve_error)
+      |> Ok
+
+    LookUp(policy:) -> {
+      use Nil <- result.map(await_tor_if_starting(daemon))
+
+      resolve(daemon, name, policy)
+      |> result.map_error(fn(error) {
+        case error {
+          Unresolved(error) -> explain.resolve_error(error)
+          NoLookup(explanation) -> explanation
+        }
+      })
+    }
+  }
+}
+
+/// Decides by the stored pin, and commits. If the pin changed since it was
+/// read, nothing was written, and the decision is made again with the new
+/// one. The lookup's result is the same each time. Only `check_pin` makes a
+/// pin, so nothing can be committed that it did not accept.
+fn decide(
+  daemon: Daemon,
+  ask: engine.SendAsk,
+  resolution: resolver.Resolution,
+  accept_change: Option(name_record.ChangeId),
+  tries: Int,
+) -> Result(IntroRequested, ApiError) {
+  use <- bool.guard(tries <= 0, Error(Unavailable))
+  use pin <- result.try(
+    engine.intro_pin(daemon.engine, ask.name)
+    |> result.map_error(from_failure),
+  )
+
+  // The web origin's caution goes with every result, whether or not the
+  // record is the one that was accepted before.
+  let caution = case resolution {
+    resolver.Dnssec(..) -> None
+    resolver.WebOrigin(without:, ..) -> Some(explain.web_origin(without))
+  }
+
+  let checked =
+    name_record.check_pin(
+      daemon.suite.sha256,
+      pin,
+      resolver.finding(ask.name, resolution),
+      accept_change,
+      daemon.rendezvous.clock(),
+    )
+
+  // Each result either gives the pin to commit by, or ends here with
+  // nothing sent.
+  use decided <- result.try(case checked {
+    Ok(name_record.FirstContact(write:))
+    | Ok(name_record.Updated(write:))
+    | Ok(name_record.Approved(write:)) -> Ok(Ok(store.WritePin(write)))
+
+    Ok(name_record.SameRecord(pin:)) -> Ok(Ok(store.KeepPin(pin)))
+
+    Ok(name_record.NeedsApproval(change:, given:)) ->
+      Ok(Error(IntroNeedsApproval(change:, given:, caution:)))
+
+    Error(name_record.ApprovalNotNeeded) ->
+      Error(Refused(
+        "no change needs approval, so nothing was sent; an earlier request with this identifier may already be saved, so look for it with pondline intro sent, and only if it is not there ask again without --accept-change",
+      ))
+
+    // The store looks pins up by name, so this is a damaged row or a
+    // mistake, and never a reason to go on.
+    Error(name_record.PinForAnotherName) -> Error(Unavailable)
+  })
+
+  // Only a decision that gives a pin reaches the store.
+  case decided {
+    Error(ending) -> Ok(ending)
+
+    Ok(pin) -> {
+      use started <- result.try(
+        engine.start_intro_send(daemon.engine, ask, pin)
+        |> result.map_error(from_failure),
+      )
+
+      // A pin that changed in between wrote nothing, so it is decided
+      // again.
+      case started {
+        engine.StartedSend(request:) ->
+          Ok(IntroSaved(request: send_view(request), caution:))
+
+        engine.StartedBefore(request:) ->
+          Ok(IntroSavedBefore(send_view(request)))
+
+        engine.PinChanged ->
+          decide(daemon, ask, resolution, accept_change, tries - 1)
+      }
+    }
+  }
+}
+
+/// The requests this daemon sent, the unfinished ones first and then the
+/// newest, after the first `skip` and at most `max`. A request is kept for
+/// a week after it was made.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_sent(daemon, 0, 50)
+/// // -> Ok([SendView(..)])
+/// ```
+pub fn intro_sent(
+  daemon: Daemon,
+  skip: Int,
+  max: Int,
+) -> Result(List(SendView), ApiError) {
+  use found <- result.map(
+    engine.intro_sends(daemon.engine, skip, max)
+    |> result.map_error(from_failure),
+  )
+
+  list.map(found, send_view)
+}
+
+/// A stored outgoing request as its operator sees it.
+fn send_view(record: store.SendRecord) -> SendView {
+  SendView(
+    request: record.request,
+    name: record.name,
+    state: record.model.state,
+    deadline: record.model.deadline,
+    created_at: record.created_at,
+    record: record.record,
+    vouched_by: record.vouched_by,
+    trouble: record.trouble,
+    contact_name: record.contact_name,
     contact: record.contact,
   )
 }

@@ -7,6 +7,8 @@ import core/codex32
 import core/crypto/suite.{type Suite, Suite} as _core_suite
 import core/endpoint
 import core/id
+import core/mailbox/protocol
+import core/name_record
 import core/offer
 import core/pairing_code/words
 import core/route
@@ -16,12 +18,19 @@ import daemon/api
 import daemon/config
 import daemon/engine
 import daemon/intro
+import daemon/intro_send
 import daemon/intro_support as names
 import daemon/mail
 import daemon/node
+import daemon/resolver
+import daemon/resolver_support as scripted
+import daemon/send_support as sends
+import daemon/store
 import daemon/support
 import gleam/bit_array
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
+import gleam/io
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
@@ -29,6 +38,7 @@ import mailbox/mail as mailbox_mail
 import primitives/suite
 import telemetry/handler
 import telemetry/level
+import weft/poll
 
 const payload = "SECRET-PAYLOAD-0b1c2d3e4f"
 
@@ -635,4 +645,193 @@ pub fn crashes_around_a_request_carry_no_secret_test() {
   assert !string.contains(captured, "event=unformattable")
   let _ = node.stop(daemon)
   let _ = node.stop(requester)
+}
+
+/// Whether one of these texts holds any spelling of any of these secrets,
+/// base64 included, because the local API speaks it. The case of hex does
+/// not matter.
+fn spells(texts: List(String), secrets: List(BitArray)) -> Bool {
+  let spellings =
+    list.flat_map(secrets, fn(one) {
+      [bit_array.base64_encode(one, False), ..support.spellings(one)]
+    })
+  let texts =
+    list.flat_map(texts, fn(text) {
+      let text = string.replace(text, " ", "")
+      [text, string.lowercase(text)]
+    })
+
+  list.any(texts, fn(text) {
+    list.any(spellings, fn(spelling) {
+      string.contains(text, string.replace(spelling, " ", ""))
+    })
+  })
+}
+
+/// A request to a published name, from the command to the contact, with the
+/// sender crashing around its commits and the ticket, the description and
+/// the key pair in reach of the crash (ADR-017). Nothing that is logged or
+/// rendered, by the API or between the processes, spells the ticket, the
+/// sealed bytes, the description, the named party's key or the proof's
+/// nonce. Each is out of its row once its state says so.
+///
+/// The same search finds each of these secrets when it really is printed,
+/// so its silence means something.
+pub fn a_sent_request_reaches_no_log_and_no_rendering_test() {
+  let assert Ok(Nil) = handler.install(level.Info)
+  support.capture_start()
+
+  let world = names.start_world()
+  let #(named, _, record) = names.start_named(world, offer.OperatorApproves)
+  sends.ease(world, record)
+  let zone = scripted.Answers(scripted.zone_with([name_record.encode(record)]))
+  let #(found, _) = scripted.config(zone, zone, scripted.empty_origin())
+  let real = poll.monotonic()
+  let settings =
+    config.Config(
+      ..sends.requester_config(world, support.fresh("wall"), found),
+      interceptor: Some(crashing_daemon_interceptor()),
+      // Each crash is followed by a wait on this clock, which runs fast.
+      poll_clock: poll.Clock(..real, now: fn() { real.now() * 20 }),
+    )
+
+  // The request is committed while nothing can send it, so its ticket can
+  // be read before it is erased.
+  let words = <<"PRIVATE-WORDS-77aa88bb":utf8>>
+  let ask =
+    engine.SendAsk(..sends.ask(Some("key")), description: secret.new(words))
+  let assert Ok(asker) = node.start_offline(settings)
+  let saved =
+    api.intro_request(asker, ask, api.LookUp(resolver.DnssecOnly), None)
+  let path = names.database(settings)
+  let assert [ticket] =
+    names.rows(
+      path,
+      "SELECT ticket FROM intro_sends",
+      decode.field(0, decode.bit_array, decode.success),
+    )
+  let still = [
+    string.inspect(saved),
+    string.inspect(api.intro_sent(asker, 0, 10)),
+    string.inspect(ask),
+    string.inspect(api.intro_request(
+      asker,
+      ask,
+      api.LookUp(resolver.DnssecOnly),
+      None,
+    )),
+  ]
+  node.stop(asker)
+
+  let name = names.only_name(named)
+  let assert [private, ..] = names.private_bytes(name.current)
+  support.arm_crash("daemon:intro_sender>intro_send_step", words)
+  support.arm_crash("daemon:intro_sender>seal_intro_send", ticket)
+  support.arm_crash("daemon:intro_sender>deliver_intro_send", private)
+  let assert Ok(asker) = node.start(settings)
+  let pending = names.await_request(named)
+  let view =
+    support.eventually(40_000, fn() {
+      case api.intro_sent(asker, 0, 10) {
+        Ok([only]) if only.state == intro_send.Delivered -> Some(only)
+        _ -> None
+      }
+    })
+
+  // The ticket, the words and the sealed bytes are gone from the row.
+  assert names.count(
+      path,
+      "SELECT count(*) FROM intro_sends WHERE ticket IS NOT NULL
+       OR description IS NOT NULL OR sealed IS NOT NULL",
+    )
+    == 0
+
+  let assert Ok(_) =
+    api.intro_approve(named, pending.request, Some("vendor"), None)
+  let _ = names.await_active(asker)
+  let appends =
+    list.filter_map(names.calls(world), fn(call) {
+      case call.request {
+        protocol.IntroAppend(
+          request:,
+          admission: protocol.ProofOfWork(nonce:),
+          ..,
+        ) -> Ok([request, nonce])
+        _ -> Error(Nil)
+      }
+    })
+    |> list.flatten
+    |> list.unique
+    |> list.filter(fn(bytes) { bytes != <<0:64>> })
+  assert list.length(appends) == 2
+
+  // What travels between the sender and the engine, and back.
+  let engine = api.engine_handle(asker)
+  let assert Ok([record]) = engine.intro_sends(engine, 0, 10)
+  let permit =
+    engine.AppendPermit(
+      request: record,
+      sealed: secret.new(<<"sealed":utf8>>),
+      now: record.created_at,
+    )
+  let parts =
+    engine.Prepare(
+      record,
+      store.SendParts(
+        ticket: secret.new(ticket),
+        description: secret.new(words),
+        file: secret.new(words),
+        inbox: route_inbox(),
+      ),
+    )
+  let rendered = [
+    string.inspect(view),
+    string.inspect(record),
+    string.inspect(permit),
+    string.inspect(parts),
+    string.inspect(api.intro_sent(asker, 0, 10)),
+    string.inspect(engine.intro_send_step(engine, record.request)),
+    string.inspect(engine.earlier_intro_send(engine, ask)),
+    ..still
+  ]
+  let captured = support.flatten(support.capture_stop())
+
+  let secrets =
+    list.flatten([
+      [words],
+      onion_ticket_secrets(secret.new(ticket)),
+      name_secrets(name),
+      appends,
+    ])
+  assert !spells([captured, ..rendered], secrets)
+
+  // The log is not empty, every crash happened, and each left its report.
+  assert string.contains(captured, "response=appended")
+  assert !support.is_armed("daemon:intro_sender>intro_send_step")
+  assert !support.is_armed("daemon:intro_sender>seal_intro_send")
+  assert !support.is_armed("daemon:intro_sender>deliver_intro_send")
+  assert string.contains(captured, "event=crash")
+  assert !string.contains(captured, "event=unformattable")
+
+  // The search finds each secret in each way that it could be printed.
+  list.each(secrets, fn(one) {
+    let leaks = [
+      string.inspect(one),
+      bit_array.base64_encode(one, True),
+      bit_array.base16_encode(one),
+    ]
+    assert spells([bit_array.base64_encode(one, True)], [one])
+    assert spells([bit_array.base16_encode(one)], [one])
+    support.capture_start()
+    list.each(leaks, io.println_error)
+    let leaked = support.flatten(support.capture_stop())
+    assert spells([leaked], [one])
+  })
+  node.stop(named)
+  node.stop(asker)
+}
+
+fn route_inbox() -> route.Inbox {
+  let assert Ok(inbox) = support.test_inbox()
+  inbox
 }

@@ -40,7 +40,8 @@
 //// ## Flow
 ////
 //// `new` builds a configuration, and `parse_resolvers` refuses one without
-//// a resolver. `resolve` checks that exit streams are on, then runs
+//// a resolver. `check_web_roots` checks its certificate file when the
+//// operator sets it. `resolve` checks that exit streams are on, then runs
 //// `look_up` under the whole deadline. `look_up` runs `ask_resolvers`, and
 //// then `ask_origin` only if no resolver settled the name and the policy
 //// allows it. `ask_origin` runs `ask_origin_chain`, and
@@ -134,7 +135,7 @@ import daemon/resolver/dns
 import daemon/resolver/web
 import gleam/bool
 import gleam/list
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import primitives
@@ -227,6 +228,9 @@ pub type ConfigError {
   /// The resolver at this place in the list, counting from zero, is neither
   /// an IPv4 address nor a DNS name an exit accepts.
   BadResolver(position: Int)
+
+  /// The certificate file cannot be used, for this reason.
+  BadWebRoots(reason: OriginFailure)
 }
 
 /// Whether one lookup may contact the name's web origin. The operator
@@ -449,6 +453,27 @@ pub fn new(
     random: primitives.random_bytes,
     timer: timer.WallClock,
   )
+}
+
+/// Checks the certificate file that a configuration names, if it names one,
+/// so that a command can refuse to save a bad one. The daemon does not
+/// check it when it starts. A lookup reads the file again, and only if the
+/// web origin is allowed and needed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// resolver.check_web_roots(config)
+/// // -> Error(RootsUnreadable)
+/// ```
+pub fn check_web_roots(config: Config) -> Result(Nil, ConfigError) {
+  case config.web_roots {
+    None -> Ok(Nil)
+    Some(file) ->
+      read_roots(file)
+      |> result.replace(Nil)
+      |> result.map_error(BadWebRoots)
+  }
 }
 
 /// Reads the configured resolvers. Each must be a host an exit accepts, and
@@ -750,8 +775,8 @@ fn ask_document(
 
 /// Finds everything the web path needs before it opens a stream: an origin
 /// an exit accepts, and a trust store that is not empty. The file is read
-/// here, and not when the daemon starts, so a bad one cannot stop the DNS
-/// path from working.
+/// here, when it is needed. `check_web_roots` read it when it was set, but
+/// it may have changed since, and then only the web path fails.
 ///
 /// A parsed name's domain is never an address. `tor/exit/tls` would refuse
 /// one anyway.
@@ -763,14 +788,18 @@ fn prepare_origin(config: Config, name: Name) -> Result(Origin, OriginFailure) {
 
   // There is no default file, so a configuration without one stops here.
   use file <- result.try(option.to_result(config.web_roots, NoRootsConfigured))
+  use roots <- result.map(read_roots(file))
+
+  Origin(host:, path:, roots:)
+}
+
+/// Reads a certificate file.
+fn read_roots(file: String) -> Result(TrustStore, OriginFailure) {
   use pem <- result.try(
     simplifile.read_bits(file) |> result.replace_error(RootsUnreadable),
   )
-  use roots <- result.map(
-    tls.trust_store(pem) |> result.map_error(RootsRefused),
-  )
 
-  Origin(host:, path:, roots:)
+  tls.trust_store(pem) |> result.map_error(RootsRefused)
 }
 
 /// One bounded fetch from the origin.

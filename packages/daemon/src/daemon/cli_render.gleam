@@ -29,9 +29,9 @@ import daemon/cli.{
   type Action, type ContactEntry, type Decoding, AcceptInvite, Acknowledge,
   ApproveContact, ApproveIntro, CloseContact, CreateInvite, CreateName,
   DeclineContact, DeclineIntro, DecodeText, KeepEncoded, ListContacts,
-  ListIntros, MessageStatus, RaiseBudget, Raw, ReceiveMessages, RemoveName,
-  RenameContact, RotateName, SendMessage, ShowAudit, ShowHealth, ShowIncidents,
-  ShowMessages, ShowNames,
+  ListIntros, ListSent, MessageStatus, RaiseBudget, Raw, ReceiveMessages,
+  RemoveName, RenameContact, RequestIntro, RotateName, SendMessage, ShowAudit,
+  ShowHealth, ShowIncidents, ShowMessages, ShowNames,
 }
 import daemon/local_api_protocol as protocol
 import gleam/bit_array
@@ -181,6 +181,8 @@ pub fn render(
     ShowNames(..) -> names_held(result)
     ListIntros(..) -> intros(result)
     ApproveIntro(..) -> intro_approval(result)
+    RequestIntro(..) -> intro_requested(result)
+    ListSent(..) -> intros_sent(result)
 
     SendMessage(..) -> message_line(result)
     ReceiveMessages(view:, ..) -> deliveries(result, view)
@@ -754,7 +756,7 @@ fn incidents(result: Dynamic) -> Result(Rendered, String) {
 /// One published name, as `name create` and `name rotate` print it.
 fn name(result: Dynamic) -> Result(Rendered, String) {
   decode.run(result, name_decoder())
-  |> result.map(text)
+  |> result.map(fn(shown) { names_rendered([shown]) })
   |> result.replace_error("the daemon sent a malformed result")
 }
 
@@ -762,13 +764,28 @@ fn name(result: Dynamic) -> Result(Rendered, String) {
 fn names_held(result: Dynamic) -> Result(Rendered, String) {
   use found <- result.map(field(result, "names", decode.list(name_decoder())))
 
-  lines_of(list.intersperse(found, ""))
+  names_rendered(found)
+}
+
+/// Names on standard output. What has to be said about a record that was
+/// handed out goes to standard error, once, so it cannot be read as part of
+/// the record.
+fn names_rendered(shown: List(#(String, Option(String)))) -> Rendered {
+  let lines = list.map(shown, fn(one) { one.0 })
+  let advice =
+    list.filter_map(shown, fn(one) { option.to_result(one.1, Nil) })
+    |> list.unique
+    |> string.join("\n")
+
+  Rendered(..lines_of(list.intersperse(lines, "")), stderr: advice)
 }
 
 /// A published name as `field value` lines. The record's lines come last,
 /// and only when there is a record, so a script reads `txt-value` exactly
 /// when there is something to publish. Each value is the daemon's own.
-fn name_decoder() -> decode.Decoder(String) {
+/// `name show` also says how what is published compares. The second value
+/// is what must be said beside a record.
+fn name_decoder() -> decode.Decoder(#(String, Option(String))) {
   let key = {
     use hash <- decode.field("hash", decode.string)
     use age <- decode.field("age_seconds", decode.int)
@@ -799,6 +816,12 @@ fn name_decoder() -> decode.Decoder(String) {
   use previous <- decode.field("previous_key", decode.optional(key))
   use left <- decode.field("overlap_seconds_left", decode.optional(decode.int))
   use record <- decode.field("record", decode.optional(record))
+  use publish_now <- decode.optional_field(
+    "publish_now",
+    None,
+    decode.optional(decode.string),
+  )
+  use live <- decode.optional_field("live", [], live_decoder())
 
   // A line whose value is absent is left out.
   let shown = [
@@ -812,10 +835,177 @@ fn name_decoder() -> decode.Decoder(String) {
     }),
   ]
 
-  option.values(shown)
-  |> list.append(option.unwrap(record, []))
-  |> string.join("\n")
-  |> decode.success
+  let lines =
+    list.flatten([option.values(shown), live, option.unwrap(record, [])])
+    |> string.join("\n")
+
+  decode.success(#(lines, publish_now))
+}
+
+/// How a name's published record compares, as lines. Only a signed lookup
+/// that found exactly this daemon's record is a match. A result this build
+/// does not know is a malformed one, and never a match.
+fn live_decoder() -> decode.Decoder(List(String)) {
+  use compared <- decode.field("result", decode.string)
+  use found <- decode.field("found", decode.optional(decode.string))
+  use explanation <- decode.field("explanation", decode.optional(decode.string))
+
+  let details =
+    option.values([
+      option.map(found, fn(record) { "live-record " <> inline(record) }),
+      option.map(explanation, fn(text) {
+        "live-reason " <> inline(string.replace(text, "\n", " "))
+      }),
+    ])
+
+  // Each result is spelled out, so that one cannot be read as another.
+  case compared {
+    "matches" -> decode.success(["live matches", ..details])
+    "differs" ->
+      decode.success([
+        "live DIFFERS: the published record is not this one",
+        ..details
+      ])
+    "missing" ->
+      decode.success([
+        "live MISSING: the zone's signed answer has no usable record",
+        ..details
+      ])
+    "unknown" ->
+      decode.success([
+        "live UNKNOWN: the lookup failed, so this was not checked",
+        ..details
+      ])
+    "not_compared" ->
+      decode.success([
+        "live not checked: there is no record to publish now",
+        ..details
+      ])
+    _ -> decode.failure([], "a comparison")
+  }
+}
+
+/// What `intro request` saved. The request's line is on standard output.
+/// What happens next, and the web origin's caution, are on standard error.
+fn intro_requested(result: Dynamic) -> Result(Rendered, String) {
+  use outcome <- result.try(field(result, "outcome", decode.string))
+  use line <- result.try(field(result, "request", sent_decoder()))
+  use caution <- result.try(field(
+    result,
+    "caution",
+    decode.optional(decode.string),
+  ))
+
+  // An outcome this build does not know is a malformed result.
+  use next <- result.map(case outcome {
+    "saved" ->
+      Ok(
+        "saved; it is being sent in the background, and pondline intro sent shows how far it got",
+      )
+    "already_saved" -> Ok("already saved under this key; nothing new was sent")
+    _ -> Error("the daemon sent a malformed result")
+  })
+
+  let notes = [next, ..option.values([option.map(caution, printable)])]
+  Rendered(..text(line), stderr: string.join(notes, "\n"))
+}
+
+/// The requests this daemon sent, one to a line.
+fn intros_sent(result: Dynamic) -> Result(Rendered, String) {
+  use lines <- result.map(field(result, "requests", decode.list(sent_decoder())))
+
+  lines_of(lines)
+}
+
+/// One outgoing request as a line:
+/// `<request> <state> <name> deadline=<UTC time> vouched=<dnssec|web_origin>
+/// contact=<hex|-> called=<quoted> trouble=<quoted|->`. Both texts are
+/// quoted by `untrusted`, and every other value has its controls escaped.
+fn sent_decoder() -> decode.Decoder(String) {
+  use request <- decode.field("request", decode.string)
+  use state <- decode.field("state", decode.string)
+  use name <- decode.field("name", decode.string)
+  use deadline <- decode.field("deadline", decode.int)
+  use vouched <- decode.field("vouched_by", decode.string)
+  use contact <- decode.field("contact", decode.optional(decode.string))
+  use called <- decode.field("contact_name", decode.string)
+  use trouble <- decode.field("trouble_text", decode.optional(decode.string))
+
+  let quoted = fn(text: String) { untrusted(<<text:utf8>>) }
+
+  decode.success(string.join(
+    [
+      inline(request),
+      inline(state),
+      inline(name),
+      "deadline=" <> string.replace(utc_time(deadline), " ", "T"),
+      "vouched=" <> inline(vouched),
+      "contact=" <> inline(or_dash(contact)),
+      "called=" <> quoted(called),
+      "trouble=" <> or_dash(option.map(trouble, quoted)),
+    ],
+    " ",
+  ))
+}
+
+/// The change that an `approval_needed` response asks about, as text for
+/// the operator to compare: both records in full, who vouched for each,
+/// when the old one was accepted, every cause, the identifier, and what to
+/// do before approving it. Every value has its control characters escaped.
+///
+/// ## Examples
+///
+/// ```gleam
+/// cli_render.change(line)
+/// // -> Ok("name agents@example.com\naccepted 2027-01-15 ...")
+/// ```
+pub fn change(line: String) -> Result(String, String) {
+  let side = {
+    use record <- decode.field("record", decode.string)
+    use vouched <- decode.field("vouched_by", decode.string)
+
+    decode.success(inline(record) <> " (vouched by " <> inline(vouched) <> ")")
+  }
+
+  let cause = {
+    use name <- decode.field("cause", decode.string)
+    use from <- decode.optional_field("from", "", decode.string)
+    use to <- decode.optional_field("to", "", decode.string)
+
+    // Only the move to the web origin has no two values.
+    decode.success(case from, to {
+      "", "" -> inline(name)
+      _, _ -> inline(name) <> " from " <> inline(from) <> " to " <> inline(to)
+    })
+  }
+
+  let decoder = {
+    use name <- decode.field("name", decode.string)
+    use accepted <- decode.field("accepted", side)
+    use at <- decode.subfield(["accepted", "at"], decode.int)
+    use found <- decode.field("found", side)
+    use causes <- decode.field("causes", decode.list(cause))
+    use id <- decode.field("id", decode.string)
+    use advice <- decode.field("advice", decode.string)
+    use caution <- decode.field("caution", decode.optional(decode.string))
+
+    let lines =
+      list.flatten([
+        [
+          "name: " <> inline(name),
+          "accepted " <> utc_time(at) <> ": " <> accepted,
+          "found now: " <> found,
+        ],
+        list.map(causes, fn(one) { "cause: " <> one }),
+        [printable(advice)],
+        option.values([option.map(caution, printable)]),
+        ["to approve exactly this change: --accept-change " <> inline(id)],
+      ])
+    decode.success(string.join(lines, "\n"))
+  }
+
+  json.parse(line, decode.at(["error", "change"], decoder))
+  |> result.replace_error("the daemon sent a malformed response")
 }
 
 /// What the CLI shows of an intro request.

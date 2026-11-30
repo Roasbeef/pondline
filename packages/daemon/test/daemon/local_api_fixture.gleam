@@ -13,6 +13,7 @@ import core/name_record
 import core/offer
 import core/secret
 import core/time.{Instant}
+import daemon/api
 import daemon/credential
 import daemon/internal/ffi_local_system
 import daemon/intro
@@ -442,6 +443,9 @@ pub fn backend(fake: Fake) -> Backend {
       record("intro_decline " <> id.to_hex(request))
       Ok(Nil)
     },
+    name_live: list.map(_, fn(_) { api.NothingToCompare }),
+    intro_request: fn(_, _, _) { Error(local_api_types.Unavailable) },
+    intro_sent: fn(_, _) { Ok([]) },
     subscribe: fn(subscriber) { actor.send(fake, Subscribe(subscriber)) },
     health: fn() {
       record("health")

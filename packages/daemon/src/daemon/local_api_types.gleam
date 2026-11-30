@@ -7,6 +7,12 @@
 //// types (`daemon/api`) field for field; when the runtime's shapes change,
 //// the mapping in that one module changes with them and the server does
 //// not.
+////
+//// The requests that this daemon sends to published names (ADR-017) are the
+//// exception. `SendAsk`, `Evidence`, `IntroRequested`, `SendView` and `Live`
+//// are the runtime's own types. They are plain values, and a copy of each
+//// would add a second place for a new `check_pin` result or pin cause to
+//// be forgotten.
 
 import core/endpoint.{type Endpoint}
 import core/id.{type Contact, type Id, type Message, type Queue, type Rendezvous}
@@ -16,6 +22,8 @@ import core/name_record
 import core/offer.{type Approval}
 import core/secret.{type Secret}
 import core/time.{type Instant}
+import daemon/api.{type Evidence, type IntroRequested, type Live, type SendView}
+import daemon/engine.{type SendAsk}
 import daemon/intro
 import gleam/erlang/process.{type Subject}
 import gleam/option.{type Option}
@@ -231,9 +239,12 @@ pub type Health {
 /// code operations are ADR-016's: `invite_code` opens a run and answers its
 /// code, `await_code` waits for that run, and `accept_code` takes a code, an
 /// optional rendezvous `HOST:PORT`, a description and a budget. The `name_`
-/// and `intro_` operations are ADR-017's: `intro_list` takes how many to
-/// skip and how many to return, and `intro_approve` an optional contact
-/// description and budget.
+/// and `intro_` operations are ADR-017's: `intro_list` and `intro_sent` take
+/// how many to skip and how many to return, and `intro_approve` an optional
+/// contact description and budget. `name_live` compares the given names
+/// and records with what is published, in the same order. `intro_request` takes what is
+/// asked, how the record is to be found, and the operator's identifier for
+/// a pin change.
 pub type Backend {
   Backend(
     invite: fn(String, Approval, Int) -> Result(BitArray, ApiError),
@@ -267,6 +278,11 @@ pub type Backend {
     intro_approve: fn(Id(intro.Request), Option(String), Option(Int)) ->
       Result(IntroApproval, ApiError),
     intro_decline: fn(Id(intro.Request)) -> Result(Nil, ApiError),
+    name_live: fn(List(#(name_record.Name, Option(name_record.Record)))) ->
+      List(Live),
+    intro_request: fn(SendAsk, Evidence, Option(name_record.ChangeId)) ->
+      Result(IntroRequested, ApiError),
+    intro_sent: fn(Int, Int) -> Result(List(SendView), ApiError),
     subscribe: fn(Subject(Event)) -> Nil,
     health: fn() -> Health,
   )

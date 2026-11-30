@@ -932,6 +932,7 @@ pub fn init_and_saved_config_round_trip_test() {
         cli.GrantMailbox(cli.InputFile(grant_file)),
         cli.Tor,
         None,
+        cli.no_lookup_options,
         cli.HumanOutput,
       )),
     )
@@ -945,6 +946,7 @@ pub fn init_and_saved_config_round_trip_test() {
         cli.GrantMailbox(cli.InputFile(grant_file)),
         cli.Loopback,
         None,
+        cli.no_lookup_options,
         cli.JsonOutput,
       )),
     )
@@ -961,6 +963,7 @@ pub fn init_and_saved_config_round_trip_test() {
       dir <> "/provision.cap",
       cli.Loopback,
       None,
+      cli.no_lookup_options,
     )
   // A refused re-init must leave the existing `provision.cap` and `config.json` intact.
   let assert Ok(other_token) = grant.from_parts(ep, <<99:256>>)
@@ -974,6 +977,7 @@ pub fn init_and_saved_config_round_trip_test() {
         cli.GrantMailbox(cli.InputFile(other_file)),
         cli.Tor,
         None,
+        cli.no_lookup_options,
         cli.HumanOutput,
       )),
     )

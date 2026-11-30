@@ -45,6 +45,7 @@ import daemon/resolver/dns
 import daemon/resolver/web
 import gleam/int
 import gleam/list
+import gleam/string
 import tor/exit
 import tor/exit/tls
 import tor/stream.{type StreamError}
@@ -202,7 +203,42 @@ pub fn config_error(error: ConfigError) -> Explanation {
           <> "without a port.",
         ],
       )
+
+    resolver.BadWebRoots(reason:) ->
+      Explanation(
+        "The certificate file for web origins cannot be used.",
+        origin_details(reason),
+        [
+          "Name a PEM file of trusted certificates that this daemon can "
+          <> "read, or remove the setting. Without it, only DNSSEC can "
+          <> "vouch for a name.",
+        ],
+      )
   }
+}
+
+/// An explanation as one text: the problem, then each detail and each next
+/// step on a line of its own. Like every string here, it holds nothing that
+/// anyone sent.
+///
+/// ## Examples
+///
+/// ```gleam
+/// explain.to_text(explain.resolve_error(resolver.LookupTimedOut))
+/// ```
+pub fn to_text(explanation: Explanation) -> String {
+  let Explanation(problem:, details:, next_steps:) = explanation
+
+  string.join(
+    [
+      problem,
+      ..list.append(
+        list.map(details, fn(detail) { "  " <> detail }),
+        list.map(next_steps, fn(step) { "- " <> step }),
+      )
+    ],
+    "\n",
+  )
 }
 
 // --------------------------------------------------------------- next steps

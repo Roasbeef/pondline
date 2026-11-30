@@ -1,6 +1,6 @@
 -module(daemon_local_ffi).
 -export([
-    listen/1, accept/1, connect/2, recv_line/4, send/2, close/1,
+    listen/1, accept/1, connect/2, recv_line/4, recv_some/2, send/2, close/1,
     monotonic_ms/0, create_private_file/2, write_private_file/2,
     make_private_dir/1, file_mode/1, write_stdout/1, stdout_is_terminal/0,
     read_stdin/1, read_stdin_line/1, stdin_is_terminal/0, read_hidden_line/1,
@@ -65,6 +65,13 @@ recv_line(Socket, Buffer, Max, TimeoutMs) ->
                 {error, Reason} ->
                     reason(Reason)
             end
+    end.
+
+%% Whatever bytes have arrived, or `timeout` if there are none.
+recv_some(Socket, TimeoutMs) ->
+    case gen_tcp:recv(Socket, 0, TimeoutMs) of
+        {ok, Bytes} -> {ok, Bytes};
+        {error, Reason} -> reason(Reason)
     end.
 
 send(Socket, Bytes) ->

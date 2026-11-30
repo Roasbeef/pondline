@@ -73,6 +73,7 @@ import core/offer.{type Approval, AutoApprove, OperatorApproves}
 import daemon/intro
 import daemon/local_api_protocol as protocol
 import gleam/bit_array
+import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/json.{type Json}
@@ -102,6 +103,13 @@ pub const exit_refused = 5
 /// The exit status when the daemon cannot be reached or cannot serve.
 pub const exit_unavailable = 6
 
+/// The exit status when a name's record is not the one accepted before, and
+/// the operator has not approved exactly this change. Nothing was sent. It
+/// is not `exit_refused`, so a script can tell it from every other refusal,
+/// and it is not zero, so no script can take it for success. The other
+/// statuses mean what they always have.
+pub const exit_approval_needed = 7
+
 /// The text printed for `help` and for a usage error.
 pub const usage =
   "usage: pondline <command> [options]
@@ -109,8 +117,9 @@ pub const usage =
 commands:
   init (--stdin | --file F | --mailbox HOST:PORT --provision-file F)
        [--state-dir D] [--carrier tor|loopback] [--tor-bin PATH] [--json]
+       [lookup settings]
   daemon [--state-dir D] [--mailbox HOST:PORT --provision-file F | --grant-file F | --grant-stdin]
-         [--carrier tor|loopback] [--tor-bin PATH]
+         [--carrier tor|loopback] [--tor-bin PATH] [lookup settings]
   service install|uninstall|status [--state-dir D] [--json]
   invite create --description TEXT --budget N [--auto-approve]
                 ([--out FILE] [--ticket] | --code)
@@ -128,6 +137,14 @@ commands:
   intro list [--limit N] [--skip N]
   intro approve --request ID [--description TEXT] [--budget N]
   intro decline --request ID
+  intro request USER@DOMAIN --description TEXT --budget N
+                [--chain-file FILE | --allow-web-origin] [--accept-change ID]
+                [--idempotency-key KEY] [--operator-approves]
+       (TEXT is sent to the name's owner. The request is saved and then sent
+        in the background. Repeating this with the same key and the same
+        name, text, budget and approval gives the same request. Without a
+        key it is refused until the earlier request's deadline has come)
+  intro sent [--limit N] [--skip N]
   send --contact CONTACT [--content-type T] (--file F | --stdin) [--reply-to HEX]
        [--idempotency-key KEY]
   receive [--contact CONTACT] [--max N] [--wait SECONDS] [--raw]
@@ -139,9 +156,15 @@ commands:
   health
   --version
 
+lookup settings (init saves them in config.json, as daemon does when it is
+given a mailbox or a grant; otherwise daemon uses them for that run only):
+  --exit-streams on|off       whether names may be looked up through Tor exits
+  --dns-resolvers HOST[,HOST] the resolvers to ask, in order
+  --web-roots FILE            a PEM file to check web origins against (no default)
 client options: --state-dir D (default ~/.pondline or $PONDLINE_STATE_DIR) | --socket P, --credential-file F, --json
 exit codes: 0 ok, 1 local failure, 2 usage, 3 unauthorized or forbidden,
-            4 not found, 5 refused or invalid, 6 unavailable"
+            4 not found, 5 refused or invalid, 6 unavailable,
+            7 a changed record needs approval, and nothing was sent"
 
 /// How the daemon reaches mailboxes.
 pub type Carrier {
@@ -169,6 +192,27 @@ pub type MailboxSetup {
   SavedMailbox
 }
 
+/// The lookup settings given on a command line (ADR-017). Each is absent
+/// unless it was given, so the saved one is kept.
+pub type LookupOptions {
+  LookupOptions(
+    exit_streams: Option(ExitStreams),
+    /// The resolvers, in order. `node.start` checks each of them.
+    dns_resolvers: Option(List(String)),
+    web_roots: Option(String),
+  )
+}
+
+/// No lookup setting at all, so each keeps its saved or default value.
+pub const no_lookup_options =
+  LookupOptions(exit_streams: None, dns_resolvers: None, web_roots: None)
+
+/// Whether names may be looked up through Tor exits.
+pub type ExitStreams {
+  ExitStreamsOn
+  ExitStreamsOff
+}
+
 /// The parsed `pondline init` command.
 pub type InitCommand {
   InitCommand(
@@ -176,6 +220,7 @@ pub type InitCommand {
     setup: MailboxSetup,
     carrier: Carrier,
     tor_bin: Option(String),
+    lookups: LookupOptions,
     output: Output,
   )
 }
@@ -187,6 +232,7 @@ pub type DaemonCommand {
     setup: MailboxSetup,
     carrier: Option(Carrier),
     tor_bin: Option(String),
+    lookups: LookupOptions,
   )
 }
 
@@ -199,6 +245,8 @@ pub type DaemonOptions {
     provision_file: String,
     carrier: Carrier,
     tor_bin: Option(String),
+    /// The lookup settings. An absent one has its default.
+    lookups: LookupOptions,
   )
 }
 
@@ -221,6 +269,23 @@ pub type Input {
 
   /// One line typed at a prompt on standard error, for a spoken code.
   InputPrompt
+
+  /// A DNSSEC chain, which is refused if it is not an ordinary file or is
+  /// longer than a chain may be.
+  InputChainFile(path: String)
+}
+
+/// How `intro request` finds the name's record. A chain file is used alone,
+/// so it cannot be combined with the web origin.
+pub type RecordSource {
+  /// Look the name up by DNSSEC alone.
+  ByDnssec
+
+  /// Look the name up, and use the web origin if DNSSEC gives no answer.
+  ByDnssecOrWebOrigin
+
+  /// Use this chain, and look nothing up.
+  ByChainFile(path: String)
 }
 
 /// What `invite create` hands the operator: the invitation file, a ticket
@@ -337,6 +402,16 @@ pub type Action {
     budget: Option(Int),
   )
   DeclineIntro(request: Id(intro.Request))
+  RequestIntro(
+    name: name_record.Name,
+    description: String,
+    approval: Approval,
+    budget: Int,
+    source: RecordSource,
+    accept_change: Option(name_record.ChangeId),
+    idempotency_key: Option(String),
+  )
+  ListSent(limit: Int, skip: Int)
   ShowHealth
 }
 
@@ -601,17 +676,30 @@ pub fn parse_with_env(
 
     ["intro", "list", ..rest] ->
       client(rest, env, ["--limit", "--skip"], [], fn(options) {
-        use limit <- result.try(optional_number(options, "--limit", 50, 1, 100))
-        use skip <- result.map(optional_number(
-          options,
-          "--skip",
-          0,
-          0,
-          1_000_000,
-        ))
-
+        use #(limit, skip) <- result.map(page(options))
         ListIntros(limit:, skip:)
       })
+
+    ["intro", "sent", ..rest] ->
+      client(rest, env, ["--limit", "--skip"], [], fn(options) {
+        use #(limit, skip) <- result.map(page(options))
+        ListSent(limit:, skip:)
+      })
+
+    // The name is the one argument here that is not an option. It is
+    // public, so it may be in a command line, and a refusal still does not
+    // repeat it.
+    ["intro", "request", name, ..rest] ->
+      client(
+        rest,
+        env,
+        [
+          "--description", "--budget", "--chain-file", "--accept-change",
+          "--idempotency-key",
+        ],
+        ["--allow-web-origin", "--operator-approves"],
+        fn(options) { intro_request_action(name, options) },
+      )
 
     // `--description` is what the operator calls the contact. It is never
     // filled in from what the requester said about itself.
@@ -644,6 +732,96 @@ pub fn parse_with_env(
     ["health", ..rest] -> client(rest, env, [], [], fn(_) { Ok(ShowHealth) })
 
     _ -> Error("unknown command")
+  }
+}
+
+/// How many entries of a list to print and how many to skip.
+fn page(options: Options) -> Result(#(Int, Int), String) {
+  use limit <- result.try(optional_number(options, "--limit", 50, 1, 100))
+  use skip <- result.map(optional_number(options, "--skip", 0, 0, 1_000_000))
+
+  #(limit, skip)
+}
+
+/// Reads `intro request`. `--accept-change` is read strictly here, and read
+/// again by the daemon. It is never made from anything but this argument.
+fn intro_request_action(
+  name: String,
+  options: Options,
+) -> Result(Action, String) {
+  use name <- result.try(
+    name_record.parse_name(name)
+    |> result.map_error(fn(error) {
+      "the name " <> intro.describe_name_error(error)
+    }),
+  )
+  use description <- result.try(required(options, "--description"))
+  use budget <- result.try(number(
+    options,
+    "--budget",
+    1,
+    limits.max_budget_messages,
+  ))
+  use source <- result.try(record_source(options))
+  use accept_change <- result.try(accept_change(options))
+
+  // It goes to a stranger, so its bound is checked before anything else
+  // happens.
+  let size = string.byte_size(description)
+  use <- bool.lazy_guard(size < 1 || size > limits.max_description_bytes, fn() {
+    Error(
+      "--description must be 1 to "
+      <> int.to_string(limits.max_description_bytes)
+      <> " bytes",
+    )
+  })
+
+  // The other party was chosen by its name, so its answer is accepted at
+  // once unless the operator says otherwise.
+  let approval = case has_flag(options, "--operator-approves") {
+    True -> OperatorApproves
+    False -> AutoApprove
+  }
+
+  Ok(RequestIntro(
+    name:,
+    description:,
+    approval:,
+    budget:,
+    source:,
+    accept_change:,
+    idempotency_key: dict.get(options.values, "--idempotency-key")
+      |> option.from_result,
+  ))
+}
+
+/// How the record is found. A chain file needs no lookup, so allowing the
+/// web origin beside one would mean nothing.
+fn record_source(options: Options) -> Result(RecordSource, String) {
+  let chain = dict.get(options.values, "--chain-file")
+
+  // At most one of the two says where the record comes from.
+  case chain, has_flag(options, "--allow-web-origin") {
+    Ok(_), True ->
+      Error("give at most one of --chain-file and --allow-web-origin")
+    Ok(path), False -> Ok(ByChainFile(path))
+    Error(Nil), True -> Ok(ByDnssecOrWebOrigin)
+    Error(Nil), False -> Ok(ByDnssec)
+  }
+}
+
+/// The identifier of the change the operator approves, if it was given.
+fn accept_change(
+  options: Options,
+) -> Result(Option(name_record.ChangeId), String) {
+  case dict.get(options.values, "--accept-change") {
+    Error(Nil) -> Ok(None)
+    Ok(typed) ->
+      name_record.parse_change_id(typed)
+      |> result.map(Some)
+      |> result.replace_error(
+        "--accept-change must be the whole identifier, 64 lowercase hex digits",
+      )
   }
 }
 
@@ -812,7 +990,8 @@ fn parse_init(rest: List(String), env: Environment) -> Result(Command, String) {
       rest,
       [
         "--state-dir", "--mailbox", "--provision-file", "--grant-file", "--file",
-        "--carrier", "--tor-bin",
+        "--carrier", "--tor-bin", "--exit-streams", "--dns-resolvers",
+        "--web-roots",
       ],
       ["--grant-stdin", "--stdin", "--json"],
     ),
@@ -820,6 +999,7 @@ fn parse_init(rest: List(String), env: Environment) -> Result(Command, String) {
   use state_dir <- result.try(resolve_state_dir(options, env.default_state_dir))
   use setup <- result.try(init_setup(options))
   use chosen_carrier <- result.try(carrier(options))
+  use lookups <- result.try(lookup_options(options))
 
   // Select JSON or human confirmation output for `init`.
   let output = case has_flag(options, "--json") {
@@ -833,6 +1013,7 @@ fn parse_init(rest: List(String), env: Environment) -> Result(Command, String) {
       setup:,
       carrier: chosen_carrier,
       tor_bin: option.from_result(dict.get(options.values, "--tor-bin")),
+      lookups:,
       output:,
     )),
   )
@@ -848,7 +1029,8 @@ fn parse_daemon(
       rest,
       [
         "--state-dir", "--mailbox", "--provision-file", "--grant-file",
-        "--carrier", "--tor-bin",
+        "--carrier", "--tor-bin", "--exit-streams", "--dns-resolvers",
+        "--web-roots",
       ],
       ["--grant-stdin"],
     ),
@@ -856,6 +1038,7 @@ fn parse_daemon(
   use state_dir <- result.try(resolve_state_dir(options, env.default_state_dir))
   use setup <- result.try(daemon_setup(options))
   use explicit_carrier <- result.try(optional_carrier(options))
+  use lookups <- result.try(lookup_options(options))
 
   Ok(
     RunDaemon(DaemonCommand(
@@ -863,8 +1046,48 @@ fn parse_daemon(
       setup:,
       carrier: explicit_carrier,
       tor_bin: option.from_result(dict.get(options.values, "--tor-bin")),
+      lookups:,
     )),
   )
+}
+
+/// The lookup settings that were given. Whether each resolver and the
+/// certificate file can be used is for `node.start` to say.
+fn lookup_options(options: Options) -> Result(LookupOptions, String) {
+  // Only this setting has a fixed set of words.
+  use exit_streams <- result.map(
+    case dict.get(options.values, "--exit-streams") {
+      Error(Nil) -> Ok(None)
+      Ok(text) ->
+        parse_exit_streams(text)
+        |> result.map(Some)
+        |> result.replace_error("--exit-streams must be on or off")
+    },
+  )
+
+  LookupOptions(
+    exit_streams:,
+    dns_resolvers: dict.get(options.values, "--dns-resolvers")
+      |> option.from_result
+      |> option.map(string.split(_, ",")),
+    web_roots: dict.get(options.values, "--web-roots") |> option.from_result,
+  )
+}
+
+/// Reads the word for whether exit streams are allowed, which is the same
+/// on the command line and in `config.json`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// assert cli.parse_exit_streams("off") == Ok(ExitStreamsOff)
+/// ```
+pub fn parse_exit_streams(text: String) -> Result(ExitStreams, Nil) {
+  case text {
+    "on" -> Ok(ExitStreamsOn)
+    "off" -> Ok(ExitStreamsOff)
+    _ -> Error(Nil)
+  }
 }
 
 /// Parses `service install|uninstall|status`.
@@ -1516,8 +1739,12 @@ pub fn input_of(action: Action) -> Input {
   case action {
     AcceptInvite(source:, ..) -> source
     SendMessage(source:, ..) -> source
+    RequestIntro(source: ByChainFile(path:), ..) -> InputChainFile(path)
 
-    CreateInvite(..)
+    RequestIntro(source: ByDnssec, ..)
+    | RequestIntro(source: ByDnssecOrWebOrigin, ..)
+    | ListSent(..)
+    | CreateInvite(..)
     | ListContacts
     | ApproveContact(..)
     | DeclineContact(..)
@@ -1560,6 +1787,12 @@ pub const code_wait_timeout_ms = 710_000
 /// redemption. `cli_test` checks the sum.
 pub const code_accept_timeout_ms = 1_120_000
 
+/// How long the CLI waits for a command that looks names up (600 s). The
+/// daemon may first wait `api.bootstrap_wait_ms` for Tor. A lookup then has
+/// `resolver.lookup_ms`, and the calls to the engine before and after it
+/// have 30 seconds each. `cli_test` checks the sum.
+pub const lookup_timeout_ms = 600_000
+
 /// How long to wait for the daemon's answer, in milliseconds: the wait the
 /// action asks for plus a margin.
 ///
@@ -1577,6 +1810,7 @@ pub fn timeout_ms(action: Action) -> Int {
     | AcceptInvite(form: FromTicket, ..)
     | CreateName(..)
     | RotateName(..) -> invitation_timeout_ms
+    RequestIntro(..) | ShowNames(_) -> lookup_timeout_ms
     _ -> 10_000
   }
 }
@@ -1725,6 +1959,50 @@ pub fn request(action: Action, input: BitArray) -> #(String, Json) {
       json.object([#("request", hex_json(request))]),
     )
 
+    // A chain is the input, and its bytes go as base64.
+    RequestIntro(
+      name:,
+      description:,
+      approval:,
+      budget:,
+      source:,
+      accept_change:,
+      idempotency_key:,
+    ) -> {
+      // What is not given is left out, and then the daemon's defaults hold.
+      let evidence = case source {
+        ByDnssec -> []
+        ByDnssecOrWebOrigin -> [#("allow_web_origin", json.bool(True))]
+        ByChainFile(_) -> [
+          #("chain", json.string(bit_array.base64_encode(input, True))),
+        ]
+      }
+
+      // The identifier is exactly what the operator typed.
+      let change = case accept_change {
+        None -> []
+        Some(change) -> [
+          #("accept_change", json.string(name_record.change_id_to_text(change))),
+        ]
+      }
+
+      #(
+        "intro_request",
+        json.object([
+          #("name", name_json(name)),
+          #("description", json.string(description)),
+          #("approval", json.string(approval_name(approval))),
+          #("budget", json.int(budget)),
+          ..list.flatten([evidence, change, key_args(idempotency_key)])
+        ]),
+      )
+    }
+
+    ListSent(limit:, skip:) -> #(
+      "intro_sent",
+      json.object([#("limit", json.int(limit)), #("skip", json.int(skip))]),
+    )
+
     ShowHealth -> #("health", json.object([]))
   }
 }
@@ -1855,5 +2133,6 @@ pub fn exit_code(category: protocol.Category) -> Int {
     protocol.NotFound -> exit_not_found
     protocol.Invalid | protocol.Refused | protocol.TooLarge -> exit_refused
     protocol.Unavailable -> exit_unavailable
+    protocol.ApprovalNeeded -> exit_approval_needed
   }
 }

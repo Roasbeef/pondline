@@ -98,6 +98,8 @@ pub fn a_populated_first_schema_migrates_test() {
        DROP TABLE intro_names;
        DROP TABLE intro_requests;
        DROP TABLE intro_floor;
+       DROP TABLE intro_pins;
+       DROP TABLE intro_sends;
        PRAGMA user_version=1;",
       connection,
     )
@@ -135,6 +137,8 @@ pub fn a_populated_sixth_schema_migrates_test() {
       "DROP TABLE intro_names;
        DROP TABLE intro_requests;
        DROP TABLE intro_floor;
+       DROP TABLE intro_pins;
+       DROP TABLE intro_sends;
        PRAGMA user_version=6;",
       connection,
     )
@@ -143,7 +147,7 @@ pub fn a_populated_sixth_schema_migrates_test() {
 
   let assert Ok(migrated) = store.open(path, suite.suite())
   let assert Ok(settings) = store.settings(migrated)
-  assert settings.user_version == 7
+  assert settings.user_version == store.schema_version
   let assert Ok(Some(found)) = store.relationship_by_contact(migrated, contact)
   assert found.relationship.contact == contact
   assert store.rendezvous_failures(migrated, here, at) == Ok(1)

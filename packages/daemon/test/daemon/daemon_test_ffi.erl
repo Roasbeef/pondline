@@ -1,6 +1,6 @@
 -module(daemon_test_ffi).
 -export([env/1, capture_start/0, capture_stop/0, capture_peek/0, set_clock_shift/2, clock_shift/1,
-         seal_or_crash/5, sealing_key/0, arm_crash/2, crash_if_armed/1, is_armed/1]).
+         queue_length/1, seal_or_crash/5, sealing_key/0, arm_crash/2, crash_if_armed/1, is_armed/1]).
 
 %% An environment variable as a Gleam `Result(String, Nil)`.
 env(Name) ->
@@ -81,6 +81,13 @@ set_clock_shift(Name, Seconds) ->
 
 clock_shift(Name) ->
     persistent_term:get({?MODULE, clock_shift, Name}, 0).
+
+%% How many messages wait in a process's mailbox.
+queue_length(Pid) ->
+    case erlang:process_info(Pid, message_queue_len) of
+        {message_queue_len, Length} -> Length;
+        undefined -> 0
+    end.
 
 %% The key `seal_or_crash` handed OpenSSL when it crashed, so a test can
 %% search the output for it too.

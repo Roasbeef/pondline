@@ -29,16 +29,26 @@
 //// directory lives outside the agent's sandbox; encryption at rest is still
 //// open (`docs/design-intent.md` §17).
 ////
+//// ## Name lookups
+////
+//// `lookups` is the operator's settings for resolving published names
+//// (ADR-017). There is one choice about exit streams, and `daemon/node`
+//// gives it to both the Tor sidecar and the resolver. `node.start` refuses
+//// a setting it cannot use, the certificate file included, before any
+//// process starts.
+////
 //// ## Simulation seams
 ////
-//// The last seven fields exist so a deterministic simulation can run the
+//// The last eight fields exist so a deterministic simulation can run the
 //// real tree: where timers are armed (`timer`), what `weft/poll` waits on
 //// (`poll_clock`), how mailboxes are dialled (`dialer`), where the database
 //// lives (`database`), fault hooks for the store and the engine
-//// (`store_faults`, `engine_faults`), and a mail interceptor that orders
-//// every cross-actor message (`interceptor`). `new` sets each to what
+//// (`store_faults`, `engine_faults`), a mail interceptor that orders
+//// every cross-actor message (`interceptor`), and a change to how lookups
+//// run (`adjust_resolver`). `new` sets each to what
 //// production does: the wall clock, the monotonic clock, the carrier's own
-//// dialer, `daemon.db` in the state directory, no faults and direct sends.
+//// dialer, `daemon.db` in the state directory, no faults, direct sends and
+//// an unchanged resolver.
 //// No production code sets them to anything else; only a test does.
 
 import core/crypto/suite.{type Suite}
@@ -47,10 +57,12 @@ import core/time.{type Instant, Instant}
 import daemon/engine.{type JobFate, type JobKind}
 import daemon/internal/ffi_runtime_clock
 import daemon/mail.{type Interceptor}
+import daemon/resolver
 import daemon/store
 import daemon/transport.{type Dialer}
 import gleam/option.{type Option, None}
 import primitives/suite as primitive_suite
+import tor
 import weft/poll
 import weft/timer
 
@@ -67,6 +79,21 @@ pub type Mailbox {
     endpoint: Endpoint,
     /// A file holding the 32-byte provisioning capability.
     provisioning_file: String,
+  )
+}
+
+/// How published names are looked up, as the operator set it.
+pub type LookupSettings {
+  LookupSettings(
+    /// Whether streams may leave Tor through an exit relay, which is how
+    /// names are looked up. This is the only place it is set.
+    exit_streams: tor.ExitStreams,
+    /// The recursive resolvers to ask, in order. An empty list is refused.
+    resolvers: List(String),
+    /// A PEM file of the certificates that a web origin is checked against.
+    /// There is no default. Without one, the web origin cannot vouch for a
+    /// name even when a request allows it.
+    web_roots: Option(String),
   )
 }
 
@@ -87,6 +114,8 @@ pub type Config {
     suite: Suite,
     /// The inbound budget `accept` grants.
     accept_budget: Int,
+    /// How published names are looked up.
+    lookups: LookupSettings,
     /// Where every weft actor, state machine and run of the tree arms its
     /// timers. Production: `timer.WallClock`.
     timer: timer.Source,
@@ -108,6 +137,10 @@ pub type Config {
     /// Where cross-actor messages are handed instead of sent, or `None` to
     /// send them directly.
     interceptor: Option(Interceptor),
+    /// A change to the resolver that `lookups` describes, or `None`. Its
+    /// choice about exit streams is ignored, because the sidecar has
+    /// already been given the one in `lookups`.
+    adjust_resolver: Option(fn(resolver.Config) -> resolver.Config),
   )
 }
 
@@ -134,6 +167,7 @@ pub fn new(
     clock: system_clock(),
     suite: primitive_suite.suite(),
     accept_budget: default_accept_budget,
+    lookups: default_lookups(),
     timer: timer.WallClock,
     poll_clock: poll.monotonic(),
     dialer: None,
@@ -141,6 +175,24 @@ pub fn new(
     store_faults: None,
     engine_faults: None,
     interceptor: None,
+    adjust_resolver: None,
+  )
+}
+
+/// The lookup settings of a daemon whose operator set none: exit streams
+/// allowed, the default resolvers and no certificate file.
+///
+/// ## Examples
+///
+/// ```gleam
+/// config.default_lookups().web_roots
+/// // -> None
+/// ```
+pub fn default_lookups() -> LookupSettings {
+  LookupSettings(
+    exit_streams: tor.ExitStreamsAllowed,
+    resolvers: resolver.default_resolvers,
+    web_roots: None,
   )
 }
 

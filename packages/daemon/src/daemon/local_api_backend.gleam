@@ -24,6 +24,8 @@ import daemon/local_api_types.{
   type ApiError, type Backend, type Event, Backend, Health, Unavailable,
 }
 import daemon/node
+import daemon/resolver
+import daemon/resolver/explain
 import daemon/status
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -31,6 +33,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import simplifile
+import tor
 
 /// A backend that refuses every call as `Unavailable`. It answers `health`
 /// with a state saying why. Tests of the local API use it as a stand-in.
@@ -70,6 +73,9 @@ pub fn unavailable() -> Backend {
     intro_list: fn(_, _) { Error(Unavailable) },
     intro_approve: fn(_, _, _) { Error(Unavailable) },
     intro_decline: fn(_) { Error(Unavailable) },
+    name_live: list.map(_, fn(_) { api.NothingToCompare }),
+    intro_request: fn(_, _, _) { Error(Unavailable) },
+    intro_sent: fn(_, _) { Error(Unavailable) },
     subscribe: fn(_) { Nil },
     health: fn() { Health([#("runtime", "not linked")]) },
   )
@@ -109,9 +115,65 @@ pub fn start_node(options: DaemonOptions) -> Result(Backend, String) {
       policy,
     )
 
-  node.start(config.Config(..base, tor:))
+  let lookups = lookup_settings(options.lookups)
+
+  node.start(config.Config(..base, tor:, lookups:))
   |> result.map(from_daemon)
   |> result.map_error(describe_start_error)
+}
+
+/// The runtime's lookup settings for what the operator set. An absent one
+/// has the runtime's default.
+fn lookup_settings(options: cli.LookupOptions) -> config.LookupSettings {
+  let defaults = config.default_lookups()
+
+  config.LookupSettings(
+    exit_streams: case options.exit_streams {
+      None -> defaults.exit_streams
+      Some(cli.ExitStreamsOn) -> tor.ExitStreamsAllowed
+      Some(cli.ExitStreamsOff) -> tor.ExitStreamsRefused
+    },
+    resolvers: option.unwrap(options.dns_resolvers, defaults.resolvers),
+    web_roots: option.or(options.web_roots, defaults.web_roots),
+  )
+}
+
+/// Checks the lookup settings as `start_node` will, or says what is wrong
+/// with them. `cli_run` asks before it saves them, so a setting that cannot
+/// be used is never saved.
+///
+/// `given` is what this command set. Only a certificate file named there
+/// is read. A saved one may have been deleted since, and that must not
+/// stop the daemon, because only the optional web path needs the file.
+///
+/// ## Examples
+///
+/// ```gleam
+/// local_api_backend.check_lookups(
+///   cli.LookupOptions(None, Some([]), None),
+///   given: cli.no_lookup_options,
+/// )
+/// // -> Error("No DNS resolver is configured. ...")
+/// ```
+pub fn check_lookups(
+  options: cli.LookupOptions,
+  given given: cli.LookupOptions,
+) -> Result(Nil, String) {
+  let settings = lookup_settings(options)
+
+  resolver.new(
+    fn() { Error(Nil) },
+    config.system_clock(),
+    settings.exit_streams,
+    settings.resolvers,
+    settings.web_roots,
+  )
+  |> result.try(fn(built) {
+    resolver.check_web_roots(
+      resolver.Config(..built, web_roots: given.web_roots),
+    )
+  })
+  |> result.map_error(fn(error) { explain.to_text(explain.config_error(error)) })
 }
 
 /// The backend over a running daemon: every field calls the runtime and
@@ -240,6 +302,11 @@ pub fn from_daemon(daemon: api.Daemon) -> Backend {
     intro_decline: fn(request) {
       api.intro_decline(daemon, request) |> map_error
     },
+    name_live: fn(names) { api.name_live(daemon, names) },
+    intro_request: fn(ask, evidence, accept_change) {
+      api.intro_request(daemon, ask, evidence, accept_change) |> map_error
+    },
+    intro_sent: fn(skip, max) { api.intro_sent(daemon, skip, max) |> map_error },
     subscribe: fn(subscriber) { subscribe(daemon, subscriber) },
     health: fn() { health(api.health(daemon)) },
   )
@@ -350,6 +417,9 @@ fn describe_start_error(error: node.StartError) -> String {
     node.MailboxNotPermitted ->
       "the mailbox endpoint is not permitted by the carrier policy"
     node.BadProvisioning -> "the provisioning file is missing or malformed"
+    node.BadLookupSettings(error:) ->
+      "the name lookup settings cannot be used: "
+      <> explain.to_text(explain.config_error(error))
     node.StartupFailed -> "the daemon failed to start"
   }
 }
