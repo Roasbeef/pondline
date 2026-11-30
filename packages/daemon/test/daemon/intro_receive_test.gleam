@@ -37,6 +37,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import primitives
 import primitives/suite
 import qcheck
 import weft/timer
@@ -993,16 +994,33 @@ type Known {
   Known(model: intro_request.Model, keep_until: Int)
 }
 
-fn step_generator() -> qcheck.Generator(Step) {
-  let ticket = qcheck.bounded_int(1, 4)
-  use kind <- qcheck.bind(qcheck.bounded_int(0, 9))
+/// The steps of one run.
+///
+/// Each list that qcheck generates starts one draw after the list before
+/// it, so its runs were nearly the same: 365 steps, only 38 of them
+/// different. Each run therefore draws a number of its own, and every step
+/// is made from that number and the step's. No step depends on its place,
+/// so shrinking can drop any of them without changing the others.
+fn steps() -> qcheck.Generator(List(Step)) {
+  let any = qcheck.bounded_int(0, 1_000_000_000)
+  let numbers = qcheck.generic_list(any, qcheck.bounded_int(1, 25))
+  use own, numbers <- qcheck.map2(any, numbers)
 
+  list.map(numbers, fn(number) {
+    let digest = primitives.sha256(<<own:32, number:32>>)
+    let assert <<kind:32, ticket:32, detail:32, _:bytes>> = digest
+    step(kind % 10, ticket % 4 + 1, detail)
+  })
+}
+
+/// One step of this kind.
+fn step(kind: Int, ticket: Int, detail: Int) -> Step {
   case kind {
-    0 | 1 | 2 | 3 -> qcheck.map2(ticket, qcheck.bounded_int(-50, 400), Arrives)
-    4 -> qcheck.map(ticket, Approves)
-    5 -> qcheck.map(ticket, Declines)
-    6 -> qcheck.map(ticket, Fails)
-    _ -> qcheck.map(qcheck.bounded_int(0, 200), Passes)
+    0 | 1 | 2 | 3 -> Arrives(ticket:, lasting: detail % 451 - 50)
+    4 -> Approves(ticket)
+    5 -> Declines(ticket)
+    6 -> Fails(ticket)
+    _ -> Passes(detail % 201)
   }
 }
 
@@ -1018,13 +1036,11 @@ type Model {
 /// one has its ticket and description, and a finished one has neither.
 pub fn receiving_and_deciding_follow_the_model_property_test() {
   let world = names.start_world()
-  let generator =
-    qcheck.generic_list(step_generator(), qcheck.bounded_int(1, 25))
 
   qcheck.default_config()
   |> qcheck.with_test_count(30)
   |> qcheck.with_seed(qcheck.seed(17))
-  |> qcheck.run(generator, fn(steps) {
+  |> qcheck.run(steps(), fn(steps) {
     let clock = support.fresh("model_clock")
     support.shift_clock(clock, 1_800_000_000)
     let settings =
