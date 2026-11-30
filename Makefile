@@ -34,12 +34,17 @@ build: ## Warning-free build of every Gleam package
 test: sidecar ## Run every package's tests (builds the Tor sidecar the tor tests drive)
 	@set -e; for p in $(PACKAGES); do \
 		echo "==> test $$p"; \
-		(cd packages/$$p && gleam test); \
+		$(MAKE) --no-print-directory test-$$p; \
 	done
 
 .PHONY: test-%
 test-%: ## Run one package's tests, e.g. make test-core
 	@cd packages/$* && gleam test
+
+# The simulation scans the VM's whole process table twice a step, and OTP
+# 29's default table has a million slots. Only its tests get a small one, so
+# every other package still runs on the VM's defaults.
+check-sim test-sim: export ERL_FLAGS += +P 8192
 
 # ---------------------------------------------------------------- sidecar
 

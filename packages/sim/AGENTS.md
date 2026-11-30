@@ -216,7 +216,8 @@ gleam run -m sim/swarm -- --seed 1 --runs 1000 --focus intro # two ops in three 
 gleam run -m sim/replay -- <seed hex>               # every event and log line
 ```
 
-**Set `ERL_FLAGS="+P 8192"` for anything longer than one seed.** Quiescence
+**Set `ERL_FLAGS="+P 8192"` for anything longer than one seed.** `make test`,
+`make test-sim` and `make check-sim` set it. A bare `gleam` does not. Quiescence
 reads `erlang:processes()` twice a step, and that scans the whole process
 table. OTP 29's default table has 1,048,576 slots, and scanning it took 0.55
 ms a time, which was over 80% of a run. With 8,192 slots it takes a few
