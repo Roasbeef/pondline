@@ -197,6 +197,34 @@ cryptographer has reviewed this code.
   `retention_slack_seconds` below the mailbox's maximum and never past
   `expires_at`, and up to `max_deadline_offers - 1` shorter ones, each
   halving the lifetime, all after `now`.
+- `core/dnssec` (ADR-017): the pure verifier for an RFC 9102 DNSSEC chain,
+  in four modules. `wire` is a total decoder and encoder for the chain, an
+  unordered set of uncompressed records. It refuses compression, classes
+  other than IN, chains over `limits.max_dnssec_chain_bytes`, and every
+  type but TXT, DNSKEY, DS, RRSIG, CNAME and DNAME. `canonical` holds the
+  RFC 4034 section 6 forms, key tags, DS digest input and RFC 1982
+  comparison. `anchors` holds the root KSKs 20326 and 38696 as DS records.
+  `chain.verify(verifier, anchors, chain, name, now)` returns the TXT
+  records at a name as `List(BitArray)`, or a `ChainError` that carries no
+  chain bytes. Each element is one record's character-strings joined, with
+  no UTF-8 check, in canonical order and without exact duplicates;
+  `name_record.from_txt_strings` counts and decodes them, so a malformed
+  second record is counted and not lost. Signature functions and hashes
+  come in as a `chain.Verifier`; `primitives/dnssec_verifier.new()` builds
+  the production one. No function here reads a clock.
+- `core/dnssec/chain` bounds its work in two ways, and both must stay.
+  `authenticate` settles each zone above the name once, from the root
+  down, and stores failures too; a signature's signer is only looked up.
+  Checking the parents again for each signature made forged signatures
+  multiply at every level: 43,690 checks on a test chain that now takes 37.
+  One budget, `limits.max_dnssec_verifications`, covers the whole call, and
+  the check that would pass it fails the chain as `TooMuchWork` (key tags
+  collide; CVE-2023-50387). `test/core/dnssec/work_test.gleam` pins both by
+  counting verifier calls. The verifier also refuses CNAME, DNAME, wildcard
+  expansions, revoked and non-zone keys, RSA keys under 1024 bits, more
+  than `limits.max_dnssec_zones` zones, and a DS signed by its own zone.
+  Its tests use chains captured from live DNS
+  (`fixtures/capture_chain.py`) and chains signed with fresh Ed25519 keys.
 
 ## Relationships
 
