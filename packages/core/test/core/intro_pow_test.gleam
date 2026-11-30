@@ -302,3 +302,30 @@ pub fn solve_refuses_out_of_range_difficulty_test() {
   assert solve(29, challenge()) == Error(DifficultyOutOfRange)
   assert solve(16, <<6:248>>) == Error(MalformedInput)
 }
+
+// ------------------------------------------------------------- identifier
+
+/// The identifier is the first 16 of the digest's 32 bytes, and the rest do
+/// not change it.
+pub fn the_identifier_is_the_first_half_of_the_digest_test() {
+  let assert Ok(named) = intro_pow.envelope_id(<<1:128, 2:128>>)
+  let assert Ok(expected) = id.from_bytes(<<1:128>>)
+
+  assert named == expected
+  assert intro_pow.envelope_id(<<1:128, 3:128>>) == Ok(expected)
+  assert intro_pow.envelope_id(<<3:128, 2:128>>) != Ok(expected)
+}
+
+/// Only a whole digest names an envelope. Sixteen bytes, a digest one byte
+/// short or long, a request in the digest's place and a bit array that is
+/// not whole bytes do not.
+pub fn only_a_whole_digest_gives_an_identifier_test() {
+  let request_bits = limits.intro_request_bytes * 8
+
+  assert intro_pow.envelope_id(<<>>) == Error(Nil)
+  assert intro_pow.envelope_id(<<1:128>>) == Error(Nil)
+  assert intro_pow.envelope_id(<<1:248>>) == Error(Nil)
+  assert intro_pow.envelope_id(<<1:264>>) == Error(Nil)
+  assert intro_pow.envelope_id(<<1:255>>) == Error(Nil)
+  assert intro_pow.envelope_id(<<1:size(request_bits)>>) == Error(Nil)
+}

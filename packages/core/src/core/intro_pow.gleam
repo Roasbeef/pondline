@@ -18,6 +18,14 @@
 //// be precomputed before the challenge exists, moved to another queue, or
 //// reused for another request.
 ////
+//// ## The envelope's identifier is the request's
+////
+//// A proof binds the request and no envelope identifier, so an identifier
+//// the client chose would let one proof admit the same bytes many times.
+//// The client therefore sends none. `envelope_id` derives it from the
+//// request's digest, here because the mailbox that stores the envelope and
+//// the daemon that checks the receipt must agree on it.
+////
 //// ## The challenge is stateless
 ////
 //// ```text
@@ -41,7 +49,7 @@
 //// module needs two of the suite's fields and a mailbox, which has no
 //// suite of its own to hand around, needs only the same two.
 
-import core/id.{type Id, type Queue}
+import core/id.{type Envelope, type Id, type Queue}
 import core/limits
 import core/secret.{type Secret}
 import core/time.{type Instant}
@@ -54,6 +62,9 @@ pub const nonce_bytes = 8
 
 /// The length of a challenge, an HMAC-SHA-256 output.
 pub const challenge_bytes = 32
+
+/// The length of a request's digest, a SHA-256 output.
+pub const digest_bytes = 32
 
 /// Why a proof was refused or could not be searched for. No variant carries
 /// any bytes.
@@ -141,6 +152,27 @@ pub fn verify(
   {
     True -> Ok(Nil)
     False -> Error(InsufficientWork)
+  }
+}
+
+/// The identifier a request is stored under: the first 16 bytes of its
+/// SHA-256, given here as the whole digest. Anything but a whole digest is
+/// an error, so passing the request itself in its place cannot quietly name
+/// another envelope.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let assert Ok(envelope) = intro_pow.envelope_id(suite.sha256(request))
+/// ```
+pub fn envelope_id(request_digest: BitArray) -> Result(Id(Envelope), Nil) {
+  let kept = id.id_bytes
+  let dropped = digest_bytes - id.id_bytes
+
+  // The pattern's two parts add up to exactly one digest.
+  case request_digest {
+    <<head:bytes-size(kept), _:bytes-size(dropped)>> -> id.from_bytes(head)
+    _ -> Error(Nil)
   }
 }
 
