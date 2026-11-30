@@ -181,8 +181,8 @@ a check counts only if a deliberately broken variant makes it fail.
 | Protocol simulation | The pure core under generated duplicates, replays, reordering and crashes at every step | [packages/core](packages/core) |
 | Lean 4 | 79 theorems on the codec, padding, retention, the retransmit schedule and the spoken-code arithmetic (Kemeleon, nameplates, the word draw), plus 12,995 vectors the Gleam code must match | [docs/formal/lean.md](docs/formal/lean.md) |
 | P | End-to-end delivery across three parties, with faults and crash points, and the spoken-code rendezvous against an active attacker | [docs/formal/p.md](docs/formal/p.md) |
-| TLA+ | The scheduler's claims, the fetcher's acknowledgement rule, the rendezvous slot table and the spoken-code guess count, 39 configurations including mutants | [docs/formal/tla.md](docs/formal/tla.md) |
-| ProVerif | The handshake, sealed tickets and pairing by spoken code, 58 rows under broken-primitive and leaked-secret adversaries | [docs/formal/crypto.md](docs/formal/crypto.md) |
+| TLA+ | The scheduler's claims, the fetcher's acknowledgement rule, the rendezvous slot table, the spoken-code guess count, and how requests to published names are admitted, approved and redeemed, 131 configurations including mutants | [docs/formal/tla.md](docs/formal/tla.md) |
+| ProVerif | The handshake, sealed tickets, pairing by spoken code and requests by name, 74 rows under broken-primitive and leaked-secret adversaries | [docs/formal/crypto.md](docs/formal/crypto.md) |
 | Vectors | Wycheproof and NIST ACVP through the same bindings the protocol calls | [packages/primitives](packages/primitives) |
 
 `make check` is the gate for every change: formatting, a warning-free build,
