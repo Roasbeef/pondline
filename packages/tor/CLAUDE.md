@@ -120,11 +120,18 @@ same `backoff_ms` the machine arms (`lifecycle_test`).
 - Exit streams are a separate verb with a separate parser. The sidecar's
   `CONNECT` still refuses every non-onion host, including an exit target
   (`exit_test`, `connect_verb_still_refuses_exit_targets_test`). The exit
-  verb has no group field; its streams use one isolation token held outside
-  the group-name map, so no name reaches it and an exit stream never shares a
-  circuit with a mailbox stream. Its hosts are IPv4 literals or strict DNS
-  names, never `.onion`, and its ports are 53 and 443 only, on both sides of
-  the socket.
+  verb has no group field. Its hosts are IPv4 literals or strict DNS names,
+  never `.onion`, and its ports are 53 and 443 only, on both sides of the
+  socket.
+- Each exit stream has an isolation token that nothing else has used or
+  will use, so it never shares a circuit with a mailbox stream or with
+  another exit stream (ADR-001, "one circuit for each exit stream"). In
+  `native/pondline-tor/src/isolation.rs` no token leaves the module. An
+  `ExitRoute` takes no argument to make, cannot be copied, is consumed by
+  its one `connect`, and opens only an `ExitTarget`. An `OnionRoute` opens
+  only an onion `Target`. Only group tokens are kept, so a full group table
+  does not affect exit streams. The tests read the token from the
+  preferences Arti is given, along with whether onion services are allowed.
 - With `ExitStreamsRefused` every exit request is `Refused(ExitDisabled)`,
   and a respawned sidecar keeps the choice
   (`exit_refusal_survives_a_restart_test`).

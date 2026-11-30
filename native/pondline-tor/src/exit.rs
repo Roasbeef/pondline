@@ -10,10 +10,10 @@
 //! - It is a separate verb, `RESOLVE-CONNECT`. The `CONNECT` parser in
 //!   `connect` is untouched and still refuses every host that is not a v3
 //!   onion, so no existing path can reach clearnet.
-//! - The line has no isolation group. Every exit stream uses the one token
-//!   that `connect::Isolation` holds outside its name map, so no group name
-//!   a `CONNECT` line can carry maps to it, and an exit stream never shares
-//!   a circuit with a mailbox stream.
+//! - The line has no isolation group. Each exit stream gets a token of its
+//!   own from `isolation`, which is never stored or used again. No `CONNECT`
+//!   line can name it, so an exit stream never shares a circuit with a
+//!   mailbox stream or with another exit stream.
 //! - The host is an IPv4 literal or a strictly validated DNS name, and the
 //!   port is 53 or 443. An onion host is refused by name, so a caller that
 //!   confuses the two verbs gets `onion-host` and not a quiet exit

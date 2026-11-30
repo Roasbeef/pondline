@@ -25,9 +25,12 @@
 ////   one with `OnionHost`, and so does the sidecar.
 //// - The port is an `ExitPort`, which has two values: DNS over TCP (53) and
 ////   HTTPS (443). No other port is representable.
-//// - There is no isolation group. The sidecar gives every exit stream one
-////   fixed group that no mailbox group can name, so exit streams never
-////   share a circuit with a mailbox stream.
+//// - There is no isolation group. The sidecar gives each exit stream an
+////   isolation token of its own, which it never uses again and which no
+////   mailbox group can name. An exit stream therefore never shares a
+////   circuit with a mailbox stream or with another exit stream, and opening
+////   one usually means building a circuit (ADR-001, "one circuit for each
+////   exit stream").
 ////
 //// The sidecar enforces all three again, so a bug here does not open a
 //// path to clearnet. It can be told to refuse exit streams outright

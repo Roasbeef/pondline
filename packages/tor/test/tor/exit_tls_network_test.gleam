@@ -6,6 +6,7 @@
 //// without the second variable it reports a skip.
 
 import gleam/bit_array
+import gleam/int
 import gleam/io
 import gleam/string
 import tor
@@ -34,7 +35,9 @@ fn https_over_tor(path: String) -> Nil {
 
   // The origin verifies against the bundle and answers in HTTP.
   let assert Ok(host) = exit.parse_host("example.com")
+  let started = support.monotonic_ms()
   let assert Ok(opened) = tls.open(t, host, roots, 60_000)
+  report("the verified stream opened", started)
   let request =
     "GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: identity\r\n"
     <> "Connection: close\r\n\r\n"
@@ -43,13 +46,23 @@ fn https_over_tor(path: String) -> Nil {
   let assert Ok(start) = bit_array.slice(reply, 0, 9)
   let assert Ok(start) = bit_array.to_string(start)
   assert string.starts_with(start, "HTTP/1.1 ")
+  report("the response arrived", started)
   tls.close(opened)
 
   // With the real origin and a store that does not hold its authority, the
   // same connection is refused.
   let assert Ok(others) = tls.trust_store(exit_tls_test.unrelated_roots())
+  let started = support.monotonic_ms()
   let assert Error(tls.UnknownAuthority) = tls.open(t, host, others, 60_000)
+  report("the stream with the wrong roots was refused", started)
 
   tor.shutdown(t)
   support.remove_dir(dir)
+}
+
+/// Prints how long something took since `started`. Each stream has a
+/// circuit of its own, so opening one includes building a circuit.
+fn report(what: String, started: Int) -> Nil {
+  let taken = int.to_string(support.monotonic_ms() - started)
+  io.println_error("exit_tls_network: " <> what <> " after " <> taken <> " ms")
 }

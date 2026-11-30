@@ -27,6 +27,7 @@ mod connect;
 mod exit;
 mod frame;
 mod host;
+mod isolation;
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
