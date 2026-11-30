@@ -497,7 +497,7 @@ rendezvous and payer privacy stay open.
 | Name record | `max_name_record_bytes` | 255 | One TXT character-string. |
 | Name record TTL the daemon prints | `name_record_ttl_seconds` | 3 600 | What `name create` writes into the record it prints. |
 | Largest TTL a rotation allows for | `max_name_record_ttl_seconds` | 86 400 | The overlap below assumes no resolver caches the old record longer. `name show` warns when the live record's TTL exceeds it. |
-| Rotation overlap floor | `intro_key_overlap_seconds` | 172 800 | `max_name_record_ttl_seconds` plus `invitation_window_seconds`: a request sealed against a record cached just before the switch, with the longest deadline, can still be opened. |
+| Rotation overlap floor | `intro_key_overlap_seconds` | 176 400 | `max_name_record_ttl_seconds` plus `invitation_window_seconds` plus `retention_slack_seconds` (the clock difference a sealed deadline may use): a request sealed against a record cached just before the switch, with the longest deadline, can still be opened. |
 | DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | Three chains from a TXT record to the root, captured on 2026-11-29, are 2.5 to 4.0 KiB, the all-RSA one the largest; a fourth, the keys of an Ed25519 zone with no TXT record, is 2.2 KiB. Each crosses three zones. Eight times the largest leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
 | Chain depth | `max_dnssec_zones` | 8 | Zone cuts from the name to the root, root included. |
 | Signature verifications per chain | `max_dnssec_verifications` | 64 | Eight zones have at most 16 RRsets, so four attempts each. Key tags can collide, and without a cap a chain can force a verification for every pair of key and signature (KeyTrap, CVE-2023-50387). Each zone's keys are authenticated once, whatever the number of signatures that name them, so the work does not multiply with depth. |
@@ -795,3 +795,67 @@ onion service is not TLS. The ADR must either use a protected HTTP
 endpoint or define Pondline's own binding and not call it MPP. Until a
 paid method is built, the warning above about one sender taking every
 slot still applies.
+
+**What building the named daemon established.**
+
+- **The relationship and `Redeemed` commit together.** The earlier text
+  accepts the ticket and then records the result. A crash between the
+  two would leave a contact whose request still says `Approved`. With
+  one commit, that state cannot exist. Redemption and the ordinary
+  accept path share the same ticket checks, which happen before that
+  commit. Redemption also looks for an open contact from the same
+  invitation before it checks any deadline.
+- **One gap is accepted.** An operator can also accept a request's
+  ticket by hand. If its blob can then never be fetched, the request
+  ends as `Failed` while that contact stays. Redemption cannot cause
+  this. Closing the gap would mean keeping the locators of contacts'
+  tickets after their deadlines, which the daemon otherwise deletes.
+- **The daemon draws each request's identifier at random.** A stranger
+  computes the locator, so it could search for one whose first digits
+  make the contact name it wants. Commands take the whole identifier.
+- **The contact's name is not sent to a stranger.** It is the operator's
+  private label, so the `Hello` for an intro contact has an empty
+  description. `invite accept` still sends its description to the peer.
+  Whether it should is a separate question.
+- **Each redemption failure has a class.** A ticket or invitation that
+  can never work ends the request at once. A missing blob, or one that
+  does not open, ends it only after the sealed deadline. An unreachable
+  mailbox or other retryable trouble ends it 24 hours after that
+  deadline. An engine or store error never ends it. The sweep never ends
+  an approved request, so it can stay `Approved` for about 49 hours after
+  it arrives, plus one more attempt and its backoff. This needs a running
+  daemon, a working store and a clock that moves forward.
+- **The overlap covers the clock difference, but not late publication.**
+  A sealed deadline may be 25 hours ahead, so the overlap is now 49
+  hours. It is counted in observed running time from when the new record
+  is first handed out, so time when the daemon is stopped does not count,
+  and the wall clock is never used. Old records can stay cached for a TTL
+  after DNS changes, so the operator must publish the new record as soon
+  as it is given out. If it is published late, requests sealed to the old
+  key may be dropped. The setup guide and the command's output must say
+  so. `name show` gives the record again without restarting the overlap.
+- **A removed name keeps its keys for the overlap, as decided, although
+  they no longer open anything new.** After its queue is deleted, no
+  request can arrive. Keeping the keys longer only means that someone who
+  takes the daemon's files can open requests recorded earlier. Deleting
+  them once the mailbox confirms the queue is gone would be better. It
+  needs a removed name's row without keys, and can be done later.
+- **Automatic approval is limited, but unattended use is not safe.** Each
+  name approves at most 16 requests in a fixed 24-hour window, so up to
+  32 around its boundary. Each contact starts with a budget of 10
+  messages. There is no lifetime limit, and the daemon does not delete
+  a closed contact's mailbox queue. An unattended name that approves
+  everything therefore uses up its queue allowance in the end. The
+  operator must watch it. Deleting closed queues is separate work.
+- **A clock set forward does lasting harm.** It expires pending requests,
+  and they do not come back when it is corrected. It also raises the
+  floor, so new requests with a deadline at or below it are refused until
+  real time catches up, for at most about 25 hours. A clock more than an
+  hour slow refuses honest requests that use the full 24 hours.
+- **The daemon does not recover a queue that the mailbox lost.** The name
+  must be removed and created again, which gives it a new record. A
+  delayed old `PutIntroKey` could also replace newer keys, and nothing
+  sends them again.
+- **Erased is not wiped.** The store is not encrypted. SQLite can keep
+  erased bytes in its write-ahead log or its free pages. Erasing a ticket
+  removes it from the rows, but not necessarily from the disk.

@@ -25,7 +25,7 @@
 (*                              code before ef9d5c2; mutant)               *)
 (*   Drain      = TRUE          the fetch manager also starts a fetcher    *)
 (*                              for a retired queue with unacked rows      *)
-(*                              (`reconcile`, fetch_manager.gleam:161,     *)
+(*                              (`reconcile`, fetch_manager.gleam:174,     *)
 (*                              current); FALSE is the pre-fix manager     *)
 (*   AckSource  = "store"       ack `engine.unacked` (current)             *)
 (*              = "batch"       ack the batch the last poll fetched        *)
@@ -264,10 +264,10 @@ Work:
             \* `process_batch` (:450): `engine.process` per envelope in
             \* order, stopping at the first that cannot commit. A poison
             \* envelope is quarantined, which commits it, after
-            \* `limits.max_process_attempts` failures (engine.gleam:1175);
+            \* `limits.max_process_attempts` failures (engine.gleam:1291);
             \* the fault budget stands for that bound. A repeat (already
             \* processed) marks its row unacknowledged (`repeat`,
-            \* engine.gleam:1148, ADR-010 addendum). Here that write changes
+            \* engine.gleam:1264, ADR-010 addendum). Here that write changes
             \* nothing: this model's mailbox never serves a deleted envelope
             \* again, so a repeat's row is always still unacknowledged. A
             \* failure of that write is the abandon step below.
@@ -314,7 +314,7 @@ Fire:
     end while;
 end process;
 
-\* `daemon/fetch_manager` `reconcile` (fetch_manager.gleam:150): a fetcher
+\* `daemon/fetch_manager` `reconcile` (fetch_manager.gleam:163): a fetcher
 \* per live queue (:152), and with Drain one for a retired queue that still
 \* owes acknowledgements (`engine.draining_inboxes`, :161).
 fair process Manager = "manager"
