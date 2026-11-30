@@ -534,11 +534,12 @@ pub fn config(
         dial_origin(log, web)
       },
     )
-  let base =
+  let assert Ok(base) =
     resolver.new(
       fn() { Error(Nil) },
       fn() { Instant(now) },
       tor.ExitStreamsAllowed,
+      resolver.default_resolvers,
       Some(roots_file),
     )
 

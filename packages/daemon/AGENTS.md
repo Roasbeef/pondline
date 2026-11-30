@@ -578,17 +578,24 @@ for it. It keeps no state, writes no log line, and touches neither the store
 nor a mailbox. Nothing calls it yet. Its module doc has the full decision
 table.
 
-- `resolve(config, name)` asks each configured resolver (by default 1.1.1.1
-  and then 9.9.9.9) for a DNSSEC chain. Only if none settles the name does it
-  ask the web origin, first for the `.dnssec` file and then for the document.
+- `resolve(config, name, policy)` asks each configured resolver
+  (`default_resolvers` is 1.1.1.1 and then 9.9.9.9) for a DNSSEC chain. If
+  none settles the name, `policy` decides. Under `WebOriginAllowed` it asks
+  the web origin, first for the `.dnssec` file and then for the document.
+  Under `DnssecOnly` it never contacts the origin or reads the certificate
+  file, and returns `FallbackNotAllowed` with every resolver's failure. The
+  policy is one request's permission, so it is an argument with no default
+  and never part of `Config`. It is separate from `name_record.Approval`,
+  which accepts a pin change. Read each from its own flag.
   `from_chain(trust, name, bytes)` verifies a chain the operator supplies.
   `Trust` has nothing that can open a stream, so that call cannot reach a
   network or fall back.
 - `Resolution` is `Dnssec(record, source)` or `WebOrigin(without, record)`.
   The records are in different positions on purpose. Gleam therefore allows
   no `.record` on either, and a caller has to match to get one. `without`
-  says why there was no verified chain. A caller must show the difference,
-  and checks its own pin.
+  says why there was no verified chain. A caller must show the difference.
+  `finding(name, resolution)` makes the `name_record.Finding` for
+  `check_pin`, so who vouched is never chosen by hand.
 - **A verified chain always ends the search, and nothing else ends it
   early.** If its TXT RRset holds no `pondline:` record, several, or a
   malformed one, the answer is `SignedRecordUnusable`, with no further
@@ -598,16 +605,22 @@ table.
 - The `.dnssec` file is fetched before the document, and the document is not
   fetched if the chain settles the name, so the two are never compared. An
   unverified chain file leaves the document to vouch alone, as ADR-017 says.
-  Anyone who can block the DNS path can force the web path. That cannot be
-  prevented, so it is shown in the result.
+  Anyone who can block the DNS path, or a wrong clock, can force the web
+  path when the request allows it.
 - `resolver/dial` is the only way out. `resolver.new` takes the sidecar and
   builds the Tor dialer itself, so production has no other dialer. Tests
   replace `Config.dialer`. Its `Stream` is not a `transport.Connection`,
   which keeps `tor/exit`'s wall between resolution and mailbox traffic. Lint
   R23 lets only `daemon/resolver` and the modules under it import `tor/exit`,
-  `tor/exit/tls` or `resolver/dial`. Code that names those modules' error
-  variants, to render them for example, therefore belongs under
-  `daemon/resolver`. `carrier.sidecar` gives the running sidecar.
+  `tor/exit/tls` or `resolver/dial`. `carrier.sidecar` gives the running
+  sidecar.
+- `resolver/explain` turns every nested error into a problem, details and
+  next steps, for a CLI that R23 stops from naming those types. Its text
+  holds only its own words, a resolver's place in the list and HTTP status
+  numbers. A date problem puts the clock first. Only `FallbackNotAllowed`
+  names `--allow-web-origin`, as its last step.
+- Each resolver attempt and each fetch opens its own stream, and each
+  stream has its own circuit (ADR-001). The exact-call tests count them.
 - `resolver/dns` runs one conversation on one stream, around
   `core/dns/assembly`. `resolver/web` makes one `GET` with four fixed header
   lines, read by `core/http1`. Only a 200 is accepted, no redirect is
@@ -615,13 +628,18 @@ table.
 - `Config.exit_streams` is the operator's `tor.with_exit_streams` choice.
   Under `ExitStreamsRefused`, nothing is opened. The carrier does not yet
   pass that choice to the sidecar, so the change that wires the resolver must
-  give both the same value. A name under `.onion` is refused before any
-  query (RFC 7686). A domain of one label, or one that is an IPv4 address,
-  is never fetched as an origin.
+  give both the same value. `name_record.parse_name` refuses the domains
+  that must never be looked up, so nothing here checks for them again.
+  `NotAnOrigin` remains for a last label with digits and hyphens but no
+  letter, such as `1-2`, which an exit does not accept.
+- `Config.resolvers` is a `Resolvers(first, rest)`, so it is never empty.
+  `new` takes the list as text and returns `NoResolvers` or
+  `BadResolver(position)`. An empty list never means the defaults.
 - `Config.web_roots` is the path of a PEM file, with no default. The release
   ships none yet, so without one the web path is `NoRootsConfigured` while
   the DNS path works. The host's certificate store is never used. The file
-  is read at each fallback, so a bad one cannot stop the DNS path.
+  is read at each fallback that the policy allows, so a bad one cannot stop
+  the DNS path. Configuring a file does not allow the fallback.
 - Each resolver and each fetch is its own `weft` run (45 s each), inside one
   for the whole lookup (180 s), all on `Config.timer`. A run that is out of
   time is killed with its worker, and the worker owns its stream. The scopes
@@ -631,7 +649,9 @@ table.
   with a stand-in for a signature, so a test can choose what the zone says.
   `resolver_network_test` is opt-in (`PONDLINE_TOR_NETWORK=1`, through
   `daemon_slow_test.erl`). It fetches and verifies a real chain through an
-  exit from each default resolver.
+  exit from each default resolver, and prints how long each stream took.
+  `daemon_trace_ffi` observes file reads with call tracing, which is how a
+  test knows that the certificate file was not read.
 
 ## Simulation seams
 

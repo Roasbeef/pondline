@@ -4,19 +4,46 @@
 //// There are two ways a record can be trusted. A DNSSEC chain proves itself
 //// against the root anchors the release ships, whoever handed it over. A
 //// document from the name's web origin is only as good as that origin's
-//// TLS certificate. This module tries DNSSEC first and the web document
-//// last, and returns a type in which the two cannot be mistaken for each
+//// TLS certificate. This module asks for DNSSEC. It turns to the web origin
+//// only if DNSSEC gave no answer and the operator allowed that for this one
+//// request. It returns a type in which the two cannot be mistaken for each
 //// other.
 ////
 //// It keeps no state. It neither reads nor writes pins, stores nothing,
-//// calls no mailbox and writes no log line. A caller compares the result
-//// with its pin (`name_record.check_pin`) before it uses it.
+//// calls no mailbox and writes no log line. A caller turns the result into
+//// a `name_record.Finding` with `finding`, and gives that to
+//// `name_record.check_pin` before it uses the record.
+//// `daemon/resolver/explain` turns an error into text.
+////
+//// ## The web origin needs permission
+////
+//// Anyone who can block DNS can force the fallback, and so can a wrong clock
+//// on this machine. A warning does not protect a script. `resolve` therefore
+//// takes an `OriginPolicy` as an argument. It has no default, and it is not
+//// in `Config`, because the operator allows the fallback for one request
+//// (`--allow-web-origin`) and not for the daemon.
+////
+//// Under `DnssecOnly` the origin is never contacted, not even for its
+//// `.dnssec` file, because any request tells it which user was looked up.
+//// The certificate file is not read either. A lookup that DNSSEC cannot
+//// settle ends as `FallbackNotAllowed`, with every resolver's failure. An
+//// expired signature, which can mean that this machine's clock is wrong, is
+//// one of them and is never hidden.
+////
+//// This permission and the approval of a pin change are separate. The policy
+//// decides whether the origin may be asked. `name_record.Approval` decides
+//// whether what was found may replace the pin. Neither type can stand in for
+//// the other, so a caller reads each from its own flag and passes each to
+//// its own function. A pin by the web origin does not allow the next
+//// request to contact the origin.
 ////
 //// ## Flow
 ////
-//// `resolve` checks what it can without a stream, then runs `look_up` under
-//// the whole deadline. `look_up` runs `ask_resolvers`, and `ask_origin` only
-//// if no resolver settled the name. `ask_origin` runs `ask_origin_chain`, and
+//// `new` builds a configuration, and `parse_resolvers` refuses one without
+//// a resolver. `resolve` checks that exit streams are on, then runs
+//// `look_up` under the whole deadline. `look_up` runs `ask_resolvers`, and
+//// then `ask_origin` only if no resolver settled the name and the policy
+//// allows it. `ask_origin` runs `ask_origin_chain`, and
 //// `ask_document` only if that did not settle it either. Every chain goes
 //// through `judge`, wherever it came from. `from_chain` is `judge` alone, for
 //// a chain the operator supplies.
@@ -34,19 +61,21 @@
 //// |---|---|
 //// | A chain verifies and holds one good record | `Dnssec`, at once |
 //// | A chain verifies and its TXT RRset holds no `pondline:` record, several, or one that is malformed | `SignedRecordUnusable`, at once. No other resolver is asked, and the web origin is not |
-//// | A chain does not verify, for any reason | the next source |
-//// | A resolver cannot be reached, stalls, answers with an error code (NXDOMAIN included), sends an alias, an unsigned RRset or anything malformed, or would exceed a limit | the next source |
+//// | A chain from a resolver does not verify, for any reason | the next resolver |
+//// | A resolver cannot be reached, stalls, answers with an error code (NXDOMAIN included), sends an alias, an unsigned RRset or anything malformed, or would exceed a limit | the next resolver |
+//// | No resolver settled the name, under `DnssecOnly` | `FallbackNotAllowed`. No web stream is opened and no certificate file is read |
+//// | No resolver settled the name, under `WebOriginAllowed` | the origin's `.dnssec` file |
 //// | The origin's `.dnssec` file is absent, cannot be fetched, or does not verify | the well-known document |
 //// | The document is fetched and holds one good record | `WebOrigin` |
 //// | Anything else from the origin | `NotResolved` |
 ////
-//// The sources are, in order: each configured resolver, the origin's
-//// `.dnssec` file, and the origin's document.
+//// There is always at least one resolver, because a `Config` cannot hold
+//// none. The origin is never the only source.
 ////
 //// Three of those choices need their reasons stated:
 ////
-//// - **A signed RRset with no `pondline:` record is final.** It is not the
-////   "missing record" that ADR-017 says cannot be proved. An RRSIG covers
+//// - **A signed RRset with no `pondline:` record is final.** It is the
+////   zone's own answer, and not a missing one (ADR-017). An RRSIG covers
 ////   its whole RRset, so a verified RRset shows everything the zone
 ////   publishes at that name. Falling back would let the web origin add what
 ////   the zone left out.
@@ -62,27 +91,23 @@
 ////
 //// ## What an attacker can still force
 ////
-//// Anyone who can stop the DNS path can force the web path. That means the
-//// exit relay, every configured resolver acting together, or whoever is
-//// between them. Nothing can prevent that, because absence is never proved.
-//// Such an attacker still needs a certificate for the name's domain to
-//// supply a record of its own, and the result then says `WebOrigin`. An
-//// origin, or an attacker with a certificate for it, can always withhold
-//// `.dnssec`. The caller has to make that downgrade visible and must not
-//// treat `WebOrigin` as a weaker spelling of `Dnssec`.
+//// Anyone who can stop the DNS path can stop a `DnssecOnly` lookup, and can
+//// force the web path if the operator allowed it. That could be each
+//// stream's exit relay, every resolver acting together, or someone between
+//// them. A wrong clock does the same. Nothing can prevent that, because
+//// absence is never proved. Such an attacker still needs a certificate for
+//// the name's domain to supply a record of its own, and the result then says
+//// `WebOrigin`. An origin, or an attacker with a certificate for it, can
+//// always withhold `.dnssec`.
+////
+//// Every stream has a circuit of its own (ADR-001, "one circuit for each
+//// exit stream"). Each resolver attempt and each fetch opens its own stream,
+//// so one hostile exit blocks only the stream it carries. Arti may still
+//// pick the same relay for two circuits.
 ////
 //// A signed RRset can also be replayed until its signatures expire, which
 //// is often a week or two. A resolver or an origin can therefore hold a
 //// name at an earlier record for that long.
-////
-//// ## Names that are not looked up
-////
-//// `.onion` names must never reach the DNS (RFC 7686). A query for one
-//// would show the onion address to the exit relay and the resolver, and the
-//// root does not delegate the name. So a name whose domain ends in `.onion`
-//// is refused before any stream opens. The web origin must also be a DNS
-//// name, because a domain such as `1.1.1.1` fits the name grammar and some
-//// public certificates cover addresses (`tor/exit/tls`).
 ////
 //// ## Deadlines and cleanup
 ////
@@ -99,7 +124,10 @@ import core/dnssec/anchors.{type Anchor}
 import core/dnssec/chain.{type ChainError, type Verifier}
 import core/dnssec/wire
 import core/limits
-import core/name_record.{type Name, type Record, type RecordError}
+import core/name_record.{
+  type Finding, type Name, type Record, type RecordError, DnssecVouched, Finding,
+  WebOriginVouched,
+}
 import core/time.{type Instant}
 import daemon/resolver/dial.{type Dialer}
 import daemon/resolver/dns
@@ -118,13 +146,13 @@ import tor/exit/tls.{type TrustStore}
 import weft
 import weft/timer
 
-/// The recursive resolvers asked when the operator names none, in order,
-/// as text. ADR-017 fixes them.
+/// The recursive resolvers to give `new` when the operator names none, in
+/// order. ADR-017 fixes them.
 pub const default_resolvers = ["1.1.1.1", "9.9.9.9"]
 
 /// How long one resolver has for its whole conversation, in milliseconds.
-/// The sidecar gives an exit stream 30 seconds to open. A chain for a
-/// name with three zones then takes six round trips over Tor, and the most
+/// The sidecar gives an exit stream 30 seconds to open, which includes
+/// building a circuit for that stream alone. A chain for a name with three zones then takes six round trips over Tor, and the most
 /// any name can take is sixteen.
 pub const dns_attempt_ms = 45_000
 
@@ -133,8 +161,8 @@ pub const dns_attempt_ms = 45_000
 pub const web_fetch_ms = 45_000
 
 /// How long a whole lookup has, in milliseconds. It is the sum of the
-/// attempts in a default configuration (two resolvers and two fetches), so
-/// each one can use its full time. An operator who adds resolvers does not
+/// attempts in a default configuration (two resolvers, and two fetches when
+/// the web origin is allowed), so each one can use its full time. An operator who adds resolvers does not
 /// extend it.
 pub const lookup_ms = 180_000
 
@@ -169,19 +197,47 @@ pub type Config {
     /// the sidecar with `tor.with_exit_streams`. Under
     /// `ExitStreamsRefused`, `resolve` opens nothing.
     exit_streams: tor.ExitStreams,
-    /// The recursive resolvers, asked in order. With none, a lookup uses
-    /// only the web origin.
-    resolvers: List(ExitHost),
+    /// The recursive resolvers, asked in order.
+    resolvers: Resolvers,
     /// A PEM file of the certificates a web origin is verified against, or
     /// `None`. There is no default, and the host's own store is never used.
     /// Without a file the web path fails as `NoRootsConfigured` and the
-    /// DNS path is unaffected.
+    /// DNS path is unaffected. Naming a file here does not allow the
+    /// fallback, and the file is read only when the fallback is allowed and
+    /// needed.
     web_roots: Option(String),
     /// Where transaction ids come from: that many random bytes.
     random: fn(Int) -> BitArray,
     /// Where every deadline of a lookup is armed.
     timer: timer.Source,
   )
+}
+
+/// At least one recursive resolver. A lookup without one would leave only
+/// the web origin, so a configuration cannot hold none.
+pub type Resolvers {
+  Resolvers(first: ExitHost, rest: List(ExitHost))
+}
+
+/// Why a configuration could not be built.
+pub type ConfigError {
+  /// The list of resolvers is empty.
+  NoResolvers
+
+  /// The resolver at this place in the list, counting from zero, is neither
+  /// an IPv4 address nor a DNS name an exit accepts.
+  BadResolver(position: Int)
+}
+
+/// Whether one lookup may contact the name's web origin. The operator
+/// decides this for each request.
+pub type OriginPolicy {
+  /// Only DNSSEC may vouch for the record. The origin is never contacted.
+  DnssecOnly
+
+  /// If DNSSEC gives no answer, the origin may be asked for its `.dnssec`
+  /// file and then for its document. This does not accept a pin change.
+  WebOriginAllowed
 }
 
 /// A resolved record and who vouched for it.
@@ -274,8 +330,10 @@ pub type OriginFailure {
   /// No web stream was opened.
   RootsRefused(error: tls.TrustStoreError)
 
-  /// The name's domain cannot be a web origin, because it is one label or
-  /// an IPv4 address. No web stream was opened.
+  /// An exit does not accept the name's domain as a host, because its last
+  /// label has no letter in it. `name_record.parse_name` refuses a last
+  /// label that is all digits, but not one such as `1-2`. No web stream was
+  /// opened.
   NotAnOrigin
 
   /// No chain verified, and the document could not be fetched.
@@ -293,10 +351,6 @@ pub type ResolveError {
   /// obtained some other way still works, through `from_chain`.
   ExitStreamsOff
 
-  /// The name's domain ends in `.onion`, which must never be looked up in
-  /// the DNS. Nothing was opened.
-  OnionDomain
-
   /// A chain verified and its TXT RRset has no usable record: none, several,
   /// or a malformed one. This is the zone's own answer, so nothing else was
   /// asked after it.
@@ -306,7 +360,14 @@ pub type ResolveError {
   /// tried.
   SuppliedChainRefused(error: ChainError)
 
-  /// No source resolved the name. There is one failure for each configured
+  /// No resolver gave a chain that verifies, and this lookup was
+  /// `DnssecOnly`, so the web origin was not asked. There is one failure for
+  /// each configured resolver, in order. This does not prove that the name
+  /// has no record.
+  FallbackNotAllowed(dns: List(ResolverFailure))
+
+  /// No resolver gave a chain that verifies, and the web origin did not
+  /// resolve the name either. There is one failure for each configured
   /// resolver, in order, and then the web origin's. This does not prove that
   /// the name has no record.
   NotResolved(dns: List(ResolverFailure), origin: OriginFailure)
@@ -349,10 +410,14 @@ type Origin {
 }
 
 /// A production configuration. It has the release's anchors and verifier,
-/// the default resolvers, the operating system's randomness, real timers,
-/// and a dialer that reaches everything through a Tor exit. `sidecar` gives
-/// the running sidecar and is asked on every dial. There is no argument for
-/// another dialer, so nothing this function makes can reach clearnet.
+/// the operating system's randomness, real timers, and a dialer that reaches
+/// everything through a Tor exit. `sidecar` gives the running sidecar and is
+/// asked on every dial. There is no argument for another dialer, so nothing
+/// this function makes can reach clearnet.
+///
+/// `resolvers` is what the operator configured, or `default_resolvers`. An
+/// empty list is an error. It never means the defaults, because an operator
+/// who wrote one meant something by it.
 ///
 /// ## Examples
 ///
@@ -361,25 +426,46 @@ type Origin {
 ///   fn() { carrier.sidecar(handle) },
 ///   config.system_clock(),
 ///   tor.ExitStreamsAllowed,
+///   resolver.default_resolvers,
 ///   Some("/opt/pondline/priv/web-roots.pem"),
 /// )
-/// // -> Config(..)
+/// // -> Ok(Config(..))
 /// ```
 pub fn new(
   sidecar: fn() -> Result(tor.Tor, Nil),
   clock: fn() -> Instant,
   exit_streams: tor.ExitStreams,
+  resolvers: List(String),
   web_roots: Option(String),
-) -> Config {
+) -> Result(Config, ConfigError) {
+  use resolvers <- result.map(parse_resolvers(resolvers))
+
   Config(
     trust: production_trust(clock),
     dialer: dial.over_tor(sidecar),
     exit_streams:,
-    resolvers: list.filter_map(default_resolvers, exit.parse_host),
+    resolvers:,
     web_roots:,
     random: primitives.random_bytes,
     timer: timer.WallClock,
   )
+}
+
+/// Reads the configured resolvers. Each must be a host an exit accepts, and
+/// there must be at least one.
+fn parse_resolvers(texts: List(String)) -> Result(Resolvers, ConfigError) {
+  let indexed = list.index_map(texts, fn(text, position) { #(text, position) })
+  use hosts <- result.try(
+    list.try_map(indexed, fn(entry) {
+      exit.parse_host(entry.0) |> result.replace_error(BadResolver(entry.1))
+    }),
+  )
+
+  // Only a list with a first resolver makes a configuration.
+  case hosts {
+    [first, ..rest] -> Ok(Resolvers(first:, rest:))
+    [] -> Error(NoResolvers)
+  }
 }
 
 /// What production verifies chains against: OpenSSL, the anchors the
@@ -398,7 +484,9 @@ pub fn production_trust(clock: fn() -> Instant) -> Trust {
 // ------------------------------------------------------------------ lookups
 
 /// Resolves a name over the network. It blocks the calling process for at
-/// most `lookup_ms` on the configured timers.
+/// most `lookup_ms` on the configured timers. `policy` is the operator's
+/// choice for this request alone. It decides whether the web origin may be
+/// contacted, and nothing else does.
 ///
 /// On return, the worker that did the lookup has exited and every DNS
 /// stream it opened is closed. If the calling process dies first, the
@@ -407,22 +495,44 @@ pub fn production_trust(clock: fn() -> Instant) -> Trust {
 /// ## Examples
 ///
 /// ```gleam
-/// resolver.resolve(config, name)
+/// resolver.resolve(config, name, resolver.DnssecOnly)
 /// // -> Ok(Dnssec(record, FromResolver))
 /// ```
-pub fn resolve(config: Config, name: Name) -> Result(Resolution, ResolveError) {
+pub fn resolve(
+  config: Config,
+  name: Name,
+  policy: OriginPolicy,
+) -> Result(Resolution, ResolveError) {
   use <- bool.guard(
     config.exit_streams == tor.ExitStreamsRefused,
     Error(ExitStreamsOff),
   )
-  use <- bool.guard(is_onion(name), Error(OnionDomain))
 
   // The lookup's own result is what its work returned. Only a run that was
   // lost has another.
-  case bounded(config, lookup_ms, fn() { Ok(look_up(config, name)) }) {
+  case bounded(config, lookup_ms, fn() { Ok(look_up(config, name, policy)) }) {
     Ok(outcome) -> outcome
     Error(Gone(OutOfTime)) -> Error(LookupTimedOut)
     Error(Gone(Crashed)) | Error(Returned(Nil)) -> Error(LookupCrashed)
+  }
+}
+
+/// What a resolution found, for `name_record.check_pin`. The variant alone
+/// decides who vouched. A chain counts as DNSSEC wherever it came from, and
+/// a document never does. `name` is the one that was resolved.
+///
+/// ## Examples
+///
+/// ```gleam
+/// resolver.finding(name, Dnssec(record, FromOrigin))
+/// // -> Finding(name, record, DnssecVouched)
+/// ```
+pub fn finding(name: Name, resolution: Resolution) -> Finding {
+  case resolution {
+    Dnssec(record:, source: _) ->
+      Finding(name:, record:, vouched_by: DnssecVouched)
+    WebOrigin(without: _, record:) ->
+      Finding(name:, record:, vouched_by: WebOriginVouched)
   }
 }
 
@@ -452,12 +562,22 @@ pub fn from_chain(
   }
 }
 
-/// Runs the two paths in order. The web origin is asked only when no
-/// resolver settled the name.
-fn look_up(config: Config, name: Name) -> Result(Resolution, ResolveError) {
-  case ask_resolvers(config, name, config.resolvers, []) {
-    Settled(outcome:) -> outcome
-    Unsettled(reason: failures) -> ask_origin(config, name, failures)
+/// Runs the two paths in order. This is the only call of `ask_origin`, so
+/// the policy is applied before anything of the web path is prepared.
+fn look_up(
+  config: Config,
+  name: Name,
+  policy: OriginPolicy,
+) -> Result(Resolution, ResolveError) {
+  let resolvers = [config.resolvers.first, ..config.resolvers.rest]
+
+  // The resolvers' failures are kept whatever the policy decides. They may
+  // be what shows that this machine's clock is wrong.
+  case ask_resolvers(config, name, resolvers, []), policy {
+    Settled(outcome:), DnssecOnly | Settled(outcome:), WebOriginAllowed ->
+      outcome
+    Unsettled(reason: dns), DnssecOnly -> Error(FallbackNotAllowed(dns:))
+    Unsettled(reason: dns), WebOriginAllowed -> ask_origin(config, name, dns)
   }
 }
 
@@ -563,8 +683,8 @@ fn ask_resolver(
 
 // ----------------------------------------------------------------- web path
 
-/// Asks the web origin, after every resolver has failed: its `.dnssec` file
-/// first, and its document only if that did not settle the name.
+/// Asks the web origin, after every resolver has failed and when the policy
+/// allows it: its `.dnssec` file first, and its document only if that did not settle the name.
 fn ask_origin(
   config: Config,
   name: Name,
@@ -629,17 +749,16 @@ fn ask_document(
 }
 
 /// Finds everything the web path needs before it opens a stream: an origin
-/// that is a DNS name, and a trust store that is not empty. The file is read
+/// an exit accepts, and a trust store that is not empty. The file is read
 /// here, and not when the daemon starts, so a bad one cannot stop the DNS
 /// path from working.
+///
+/// A parsed name's domain is never an address. `tor/exit/tls` would refuse
+/// one anyway.
 fn prepare_origin(config: Config, name: Name) -> Result(Origin, OriginFailure) {
   let #(domain, path) = split_url(name)
   use host <- result.try(
     exit.parse_host(domain) |> result.replace_error(NotAnOrigin),
-  )
-  use <- bool.guard(
-    exit.host_kind(host) == exit.Ipv4Literal,
-    Error(NotAnOrigin),
   )
 
   // There is no default file, so a configuration without one stops here.
@@ -680,14 +799,6 @@ fn fetch(
       Gone(Crashed) -> FetchCrashed
     }
   })
-}
-
-// --------------------------------------------------------------------- names
-
-/// Whether a name's domain is `onion` or ends in `.onion`.
-fn is_onion(name: Name) -> Bool {
-  let domain = split_url(name).0
-  domain == "onion" || string.ends_with(domain, ".onion")
 }
 
 /// The domain and the path of a name's well-known URL. Both come from

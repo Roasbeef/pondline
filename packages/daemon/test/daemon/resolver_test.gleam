@@ -15,12 +15,13 @@ import core/limits
 import core/name_record
 import core/time.{Instant}
 import daemon/resolver.{
-  ChainNotFetched, ChainRefused, Dnssec, DocumentNotFetched, DocumentRefused,
-  ExitStreamsOff, FetchCrashed, FetchFailed, FetchTimedOut, FromOperator,
-  FromOrigin, FromResolver, LookupTimedOut, NoChain, NoChainFetched,
-  NoRootsConfigured, NotAnOrigin, NotResolved, OnionDomain, OriginChainRefused,
-  ResolverCrashed, ResolverTimedOut, RootsRefused, RootsUnreadable,
-  SignedRecordUnusable, SuppliedChainRefused, WebOrigin,
+  BadResolver, ChainNotFetched, ChainRefused, Dnssec, DnssecOnly,
+  DocumentNotFetched, DocumentRefused, ExitStreamsOff, FallbackNotAllowed,
+  FetchCrashed, FetchFailed, FetchTimedOut, FromOperator, FromOrigin,
+  FromResolver, LookupCrashed, LookupTimedOut, NoChain, NoChainFetched,
+  NoResolvers, NoRootsConfigured, NotAnOrigin, NotResolved, OriginChainRefused,
+  ResolverCrashed, ResolverTimedOut, Resolvers, RootsRefused, RootsUnreadable,
+  SignedRecordUnusable, SuppliedChainRefused, WebOrigin, WebOriginAllowed,
 }
 import daemon/resolver/dial.{NoSidecar}
 import daemon/resolver/dns
@@ -86,7 +87,7 @@ pub fn the_first_resolver_settles_the_name_test() {
       ),
     )
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Ok(Dnssec(support.record(1), FromResolver))
   assert support.calls(log) == support.whole_walk(first)
 }
@@ -97,7 +98,7 @@ pub fn a_trickling_resolver_is_still_read_test() {
   let #(config, log) =
     support.config(Trickles(records), down(), support.empty_origin())
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Ok(Dnssec(support.record(1), FromResolver))
   assert support.calls(log) == support.whole_walk(first)
 }
@@ -112,7 +113,7 @@ pub fn other_strings_at_the_name_are_ignored_test() {
       support.empty_origin(),
     )
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Ok(Dnssec(support.record(1), FromResolver))
 }
 
@@ -231,7 +232,7 @@ pub fn every_resolver_failure_moves_to_the_next_resolver_test() {
         support.origin(support.not_found(), document()),
       )
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Ok(Dnssec(support.record(1), FromResolver))
     assert support.calls(log) == list.append(made, support.whole_walk(second))
   })
@@ -249,7 +250,7 @@ pub fn every_resolver_failure_can_end_at_the_web_origin_test() {
         support.origin(support.not_found(), document()),
       )
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Ok(WebOrigin(
         NoChain(
           [failure, down_failure()],
@@ -295,10 +296,148 @@ pub fn a_verified_unusable_record_is_final_test() {
         ),
       )
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Error(SignedRecordUnusable(FromResolver, error))
     assert support.calls(log) == support.whole_walk(first)
   })
+}
+
+// ------------------------------------------------------------- DNSSEC only
+
+@external(erlang, "daemon_trace_ffi", "files_read_during")
+fn files_read_during(run: fn() -> a) -> List(String)
+
+/// An origin that would resolve the name at once, by its chain or by its
+/// document, and a certificate file that is good.
+fn willing_origin() -> fn(String) -> support.Reply {
+  support.origin(support.ok(support.chain_with([support.line(3)])), document())
+}
+
+/// With DNSSEC alone, every failure of a resolver ends the lookup with each
+/// resolver's failure. The origin is never contacted, not even for its
+/// chain, which would have settled the name.
+pub fn dnssec_only_never_contacts_the_origin_test() {
+  list.each(resolver_failures(), fn(row) {
+    let #(behaviour, failure, made) = row
+    let #(config, log) = support.config(behaviour, down(), willing_origin())
+
+    assert resolver.resolve(config, support.name(), DnssecOnly)
+      == Error(FallbackNotAllowed([failure, down_failure()]))
+    assert support.calls(log) == list.append(made, [OpenDns(second)])
+  })
+}
+
+/// An expired chain from every resolver stays visible, in order, because it
+/// is what shows that this machine's clock may be wrong.
+pub fn dnssec_only_reports_expired_signatures_test() {
+  let late = support.zone_at([support.line(1)], support.now - 100_000)
+  let early = support.zone_at([support.line(1)], support.now + 100_000)
+  let #(config, log) =
+    support.config(Answers(late), Answers(early), willing_origin())
+
+  let assert Error(FallbackNotAllowed([
+    ChainRefused(chain.Rejected(_, chain.Expired)),
+    ChainRefused(chain.Rejected(_, chain.NotYetValid)),
+  ])) = resolver.resolve(config, support.name(), DnssecOnly)
+  assert support.calls(log)
+    == list.append(support.whole_walk(first), support.whole_walk(second))
+}
+
+/// The policy changes nothing when DNSSEC settles the name, whichever
+/// resolver does it and whether or not the record is usable.
+pub fn dnssec_only_accepts_what_dnssec_settles_test() {
+  let #(config, _) = support.config(down(), good(), willing_origin())
+  assert resolver.resolve(config, support.name(), DnssecOnly)
+    == Ok(Dnssec(support.record(1), FromResolver))
+
+  list.each(unusable_sets(), fn(entry) {
+    let #(strings, error) = entry
+    let #(config, log) =
+      support.config(
+        Answers(support.zone_with(strings)),
+        good(),
+        willing_origin(),
+      )
+
+    assert resolver.resolve(config, support.name(), DnssecOnly)
+      == Error(SignedRecordUnusable(FromResolver, error))
+    assert support.calls(log) == support.whole_walk(first)
+  })
+}
+
+/// With DNSSEC alone the certificate file is not read, even when its result
+/// would not matter. With the fallback allowed it is read, which shows that
+/// the trace would have seen it, and only after the resolvers fail.
+pub fn the_certificate_file_is_read_only_for_the_fallback_test() {
+  let reads = fn(resolver_one, policy) {
+    let #(config, _) = support.config(resolver_one, down(), willing_origin())
+    files_read_during(fn() { resolver.resolve(config, support.name(), policy) })
+    |> list.filter(string.ends_with(_, support.roots_file))
+  }
+
+  assert reads(down(), DnssecOnly) == []
+  assert reads(good(), DnssecOnly) == []
+  assert reads(good(), WebOriginAllowed) == []
+  assert reads(down(), WebOriginAllowed) != []
+}
+
+/// A file that is missing or not configured makes no difference under
+/// DNSSEC alone. The error is about the resolvers, and not about a file that
+/// was not needed.
+pub fn dnssec_only_ignores_the_certificate_file_test() {
+  list.each([None, Some("test/daemon/fixtures/absent.pem")], fn(web_roots) {
+    let #(config, _) = support.config(down(), down(), willing_origin())
+    let config = resolver.Config(..config, web_roots:)
+
+    assert resolver.resolve(config, support.name(), DnssecOnly)
+      == Error(FallbackNotAllowed(both_down()))
+  })
+}
+
+/// Permission is for one lookup. The same configuration allows the fallback
+/// for one and not for the next.
+pub fn permission_is_for_one_lookup_test() {
+  let #(config, log) = support.config(down(), down(), willing_origin())
+  let resolve = resolver.resolve(config, support.name(), _)
+
+  assert resolve(WebOriginAllowed) == Ok(Dnssec(support.record(3), FromOrigin))
+  assert list.contains(support.calls(log), OpenWeb("example.com"))
+
+  assert resolve(DnssecOnly) == Error(FallbackNotAllowed(both_down()))
+  assert support.calls(log) == both_opened()
+}
+
+/// A single resolver is enough for a configuration, and the rule holds
+/// for it.
+pub fn dnssec_only_holds_with_one_resolver_test() {
+  let #(config, log) = support.config(down(), good(), willing_origin())
+  let Resolvers(first: only, rest: _) = config.resolvers
+  let config =
+    resolver.Config(..config, resolvers: Resolvers(first: only, rest: []))
+
+  assert resolver.resolve(config, support.name(), DnssecOnly)
+    == Error(FallbackNotAllowed([down_failure()]))
+  assert support.calls(log) == [OpenDns(first)]
+}
+
+// ---------------------------------------------------------------- findings
+
+/// Who vouched for a finding follows from the variant alone. Every source
+/// of a chain is DNSSEC, the origin's `.dnssec` file included, and only a
+/// document is the web origin's.
+pub fn a_finding_says_who_vouched_test() {
+  let record = support.record(1)
+  let found = fn(resolution) { resolver.finding(support.name(), resolution) }
+
+  list.each([FromResolver, FromOrigin, FromOperator], fn(source) {
+    assert found(Dnssec(record, source))
+      == name_record.Finding(support.name(), record, name_record.DnssecVouched)
+  })
+
+  let without =
+    NoChain(both_down(), ChainNotFetched(FetchFailed(web.NotOk(404))))
+  assert found(WebOrigin(without, record))
+    == name_record.Finding(support.name(), record, name_record.WebOriginVouched)
 }
 
 // ---------------------------------------------------------------- web path
@@ -311,7 +450,7 @@ pub fn a_verified_origin_chain_outranks_the_document_test() {
   let #(config, log) =
     support.config(down(), down(), support.origin(chain, document()))
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Ok(Dnssec(support.record(3), FromOrigin))
   assert support.calls(log)
     == list.append(
@@ -328,7 +467,7 @@ pub fn a_verified_unusable_origin_chain_is_final_test() {
     let #(config, log) =
       support.config(down(), down(), support.origin(chain, document()))
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Error(SignedRecordUnusable(FromOrigin, error))
     assert support.calls(log)
       == list.append(
@@ -372,7 +511,7 @@ pub fn an_unverified_origin_chain_falls_back_to_the_document_test() {
     let #(config, log) =
       support.config(down(), down(), support.origin(chain, document()))
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Ok(WebOrigin(NoChain(both_down(), failure), support.record(2)))
     assert support.calls(log)
       == list.flatten([
@@ -442,7 +581,7 @@ pub fn a_document_that_cannot_be_used_ends_the_lookup_test() {
     let #(config, log) =
       support.config(down(), down(), support.origin(support.not_found(), reply))
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Error(NotResolved(both_down(), failure))
     assert support.calls(log)
       == list.flatten([
@@ -461,7 +600,7 @@ pub fn a_refused_certificate_ends_the_lookup_test() {
     support.config(down(), down(), fn(_) { Refuses(refusal) })
   let failure = FetchFailed(web.DialFailed(refusal))
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Error(NotResolved(
       both_down(),
       DocumentNotFetched(ChainNotFetched(failure), failure),
@@ -520,7 +659,7 @@ pub fn no_certificate_file_is_its_own_error_test() {
     )
   let config = resolver.Config(..config, web_roots: None)
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Error(NotResolved(both_down(), NoRootsConfigured))
   assert support.calls(log) == both_opened()
 }
@@ -545,7 +684,7 @@ pub fn a_bad_certificate_file_opens_nothing_test() {
       )
     let config = resolver.Config(..config, web_roots: Some(file))
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Error(NotResolved(both_down(), failure))
     assert support.calls(log) == both_opened()
   })
@@ -557,7 +696,7 @@ pub fn the_dns_path_needs_no_certificate_file_test() {
     let #(config, log) = support.config(good(), down(), support.empty_origin())
     let config = resolver.Config(..config, web_roots:)
 
-    assert resolver.resolve(config, support.name())
+    assert resolver.resolve(config, support.name(), WebOriginAllowed)
       == Ok(Dnssec(support.record(1), FromResolver))
     assert support.calls(log) == support.whole_walk(first)
   })
@@ -568,23 +707,9 @@ pub fn exit_streams_off_opens_nothing_test() {
   let #(config, log) = support.config(good(), good(), support.empty_origin())
   let config = resolver.Config(..config, exit_streams: tor.ExitStreamsRefused)
 
-  assert resolver.resolve(config, support.name()) == Error(ExitStreamsOff)
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
+    == Error(ExitStreamsOff)
   assert support.calls(log) == []
-}
-
-/// An onion name is never put in a query (RFC 7686).
-pub fn an_onion_domain_opens_nothing_test() {
-  list.each(
-    ["agents@example.onion", "agents@a.b.onion", "agents@onion"],
-    fn(text) {
-      let #(config, log) =
-        support.config(good(), good(), support.empty_origin())
-
-      assert resolver.resolve(config, support.parsed(text))
-        == Error(OnionDomain)
-      assert support.calls(log) == []
-    },
-  )
 }
 
 /// Only a name that ends in the label `onion` is an onion name.
@@ -592,16 +717,16 @@ pub fn a_domain_that_only_contains_onion_is_looked_up_test() {
   list.each(["agents@onion.example", "agents@notonion.com"], fn(text) {
     let #(config, log) = support.config(down(), down(), support.empty_origin())
     let assert Error(NotResolved(..)) =
-      resolver.resolve(config, support.parsed(text))
+      resolver.resolve(config, support.parsed(text), WebOriginAllowed)
 
     assert list.take(support.calls(log), 2) == both_opened()
   })
 }
 
-/// The name grammar allows an address or a single label as a domain, and
-/// neither is a web origin. Some certificates do cover an address.
+/// The name grammar allows a last label with digits and hyphens but no
+/// letter. An exit does not accept one, so it is never fetched from.
 pub fn a_domain_that_is_no_origin_is_not_fetched_test() {
-  list.each(["agents@1.1.1.1", "agents@localhost", "agents@1.2"], fn(text) {
+  list.each(["agents@example.1-2", "agents@1.1.1.1-1"], fn(text) {
     let #(config, log) =
       support.config(
         down(),
@@ -609,7 +734,7 @@ pub fn a_domain_that_is_no_origin_is_not_fetched_test() {
         support.origin(support.not_found(), document()),
       )
 
-    assert resolver.resolve(config, support.parsed(text))
+    assert resolver.resolve(config, support.parsed(text), WebOriginAllowed)
       == Error(NotResolved(both_down(), NotAnOrigin))
     assert support.calls(log) == both_opened()
   })
@@ -692,13 +817,39 @@ pub fn the_defaults_are_the_ones_the_record_names_test() {
       fn() { Error(Nil) },
       fn() { Instant(support.now) },
       tor.ExitStreamsAllowed,
+      resolver.default_resolvers,
       None,
     )
+  let assert Ok(config) = config
+  let Resolvers(first: one, rest:) = config.resolvers
 
-  assert list.map(config.resolvers, exit.host_text) == ["1.1.1.1", "9.9.9.9"]
+  assert list.map([one, ..rest], exit.host_text) == ["1.1.1.1", "9.9.9.9"]
   assert config.trust.anchors == anchors.root()
   assert config.timer == timer.WallClock
   assert config.web_roots == None
+}
+
+/// A configuration needs a resolver, and each one must be a host. The empty
+/// list never means the defaults.
+pub fn a_configuration_needs_resolvers_test() {
+  let build = fn(resolvers) {
+    resolver.new(
+      fn() { Error(Nil) },
+      fn() { Instant(support.now) },
+      tor.ExitStreamsAllowed,
+      resolvers,
+      Some(support.roots_file),
+    )
+  }
+
+  assert build([]) == Error(NoResolvers)
+  assert build([""]) == Error(BadResolver(0))
+  assert build(["1.1.1.1", "1.1.1.1:53"]) == Error(BadResolver(1))
+  assert build(["1.1.1.1", "dns.example", "x.onion"]) == Error(BadResolver(2))
+
+  let assert Ok(config) = build(["dns.example", "8.8.8.8"])
+  let Resolvers(first: one, rest:) = config.resolvers
+  assert list.map([one, ..rest], exit.host_text) == ["dns.example", "8.8.8.8"]
 }
 
 /// The production dialer with no sidecar opens nothing, and the failure
@@ -714,11 +865,13 @@ pub fn without_a_sidecar_every_dial_fails_test() {
       sidecar,
       fn() { Instant(support.now) },
       tor.ExitStreamsAllowed,
+      resolver.default_resolvers,
       Some(support.roots_file),
     )
+  let assert Ok(config) = config
   let failure = FetchFailed(web.DialFailed(NoSidecar))
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Error(NotResolved(
       both_down(),
       DocumentNotFetched(ChainNotFetched(failure), failure),
@@ -767,7 +920,8 @@ pub fn query_ids_come_from_the_injected_source_test() {
     })
   let config = resolver.Config(..config, random:, dialer: watching)
 
-  let assert Ok(Dnssec(..)) = resolver.resolve(config, support.name())
+  let assert Ok(Dnssec(..)) =
+    resolver.resolve(config, support.name(), WebOriginAllowed)
   assert drain(ids) == [0xabcd, 0xabcd, 0xabcd, 0xabcd]
 
   // One before the first query, and one with each of the four responses.
@@ -781,7 +935,7 @@ pub fn a_broken_randomness_source_opens_nothing_test() {
     resolver.Config(..config, web_roots: None, random: fn(_) { <<1>> })
   let failure = NoChainFetched(dns.NoRandomness)
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Error(NotResolved([failure, failure], NoRootsConfigured))
   assert support.calls(log) == []
 }
@@ -851,7 +1005,10 @@ fn start_lookup(
   let done = process.new_subject()
   let pid =
     process.spawn_unlinked(fn() {
-      process.send(done, resolver.resolve(config, support.name()))
+      process.send(
+        done,
+        resolver.resolve(config, support.name(), WebOriginAllowed),
+      )
     })
 
   #(pid, done, armed)
@@ -1001,7 +1158,7 @@ pub fn a_crash_is_one_resolvers_failure_test() {
     support.config(Crashes, down(), support.origin(Hangs, document()))
   let config = resolver.Config(..config, web_roots: None)
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Error(NotResolved([ResolverCrashed, down_failure()], NoRootsConfigured))
   assert support.calls(log) == both_opened()
 }
@@ -1016,9 +1173,39 @@ pub fn a_crash_in_a_fetch_is_that_fetches_failure_test() {
     })
   let config = resolver.Config(..config, dialer: crashing)
 
-  assert resolver.resolve(config, support.name())
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
     == Error(NotResolved(
       both_down(),
       DocumentNotFetched(ChainNotFetched(FetchCrashed), FetchCrashed),
     ))
+}
+
+/// The process that runs the whole lookup dies, and the caller gets an error
+/// and lives. The origin's chain is judged in that process, outside any
+/// attempt's own run, so a clock that kills its reader there kills the
+/// lookup. The clock is an ordinary injected one.
+pub fn a_crash_of_the_whole_lookup_is_its_own_error_test() {
+  let #(config, log) =
+    support.config(
+      down(),
+      down(),
+      support.origin(
+        support.ok(support.chain_with([support.line(3)])),
+        document(),
+      ),
+    )
+  let clock = fn() {
+    process.kill(process.self())
+    Instant(support.now)
+  }
+  let trust = resolver.Trust(..config.trust, clock:)
+  let config = resolver.Config(..config, trust:)
+
+  assert resolver.resolve(config, support.name(), WebOriginAllowed)
+    == Error(LookupCrashed)
+  assert support.calls(log)
+    == list.append(
+      both_opened(),
+      support.one_get(support.document_path <> ".dnssec"),
+    )
 }
