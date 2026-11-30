@@ -432,7 +432,7 @@ prints `157 passed, no failures`.
 
 The three misses are harness gaps, each for a different reason.
 
-- **Processed id and digest.** The arm (`engine.gleam:1068`) needs one envelope
+- **Processed id and digest.** The arm (`engine.gleam:1120`) needs one envelope
   id to arrive with different bytes after a `Processed` row exists. The only
   source is a `Corrupt` lie on a `Batch` followed by the intact copy being
   fetched again, so the mailbox must keep the envelope past a corrupted round.

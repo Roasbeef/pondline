@@ -67,7 +67,7 @@
 ////    `invite_code` (`check_failures`, `open_slot`, `ledger`), `await_code`
 ////    and `accept_code` (`claim_slot`), both through `rendezvous_call`.
 //// 3. Relationships: `contacts`, `approve`, `decline`, `close`,
-////    `raise_budget`.
+////    `raise_budget`, `rename`.
 //// 4. Messages: `send` and `send_with_key`, `receive`, `acknowledge`,
 ////    `status`; the operator's trail: `audit` and `incidents`.
 //// 5. `subscribe` and `health` for adapters and monitoring.
@@ -1426,6 +1426,23 @@ pub fn raise_budget(
   by: Int,
 ) -> Result(Nil, ApiError) {
   engine.raise_budget(daemon.engine, contact, by)
+  |> result.map_error(from_failure)
+}
+
+/// Gives a contact a new description, the name `--contact` finds it by.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.rename(daemon, contact, "kevin")
+/// // -> Ok(Nil)
+/// ```
+pub fn rename(
+  daemon: Daemon,
+  contact: Id(Contact),
+  description: String,
+) -> Result(Nil, ApiError) {
+  engine.rename(daemon.engine, contact, description)
   |> result.map_error(from_failure)
 }
 
