@@ -173,3 +173,19 @@ checked for.
 `tor` may import `tor/internal`, and only `daemon/resolver` may import
 its own dialer. Tests and the simulation are exempt. The rule cannot see
 a new dialer that opens an ordinary socket.
+
+**The isolation preferences are now tested.** The first exit-stream
+addendum says that no test can read Arti's `StreamPrefs`. The tests now
+check the token and the onion-service setting through its `Debug` text,
+and fail if they cannot find exactly one token. An Arti upgrade can
+change that text, and the tests must then be fixed, not removed.
+
+**A live exit can fail to open.** On 2026-11-29, one of three live DNS
+runs failed when an exit stream could not be opened. In a separate
+probe, 38 of 40 streams opened, and the other two timed out at 30
+seconds. Most took a few seconds, and one took 19. The earlier build
+with one shared token was not measured, so this does not show whether
+the new tokens cause failures. The resolver's limits stay at 45 seconds
+for each attempt and 180 seconds for a lookup. A lookup tries the second
+resolver when the first fails. The live test checks each resolver on its
+own, so it fails if either one does, and it does not retry.

@@ -618,13 +618,12 @@ Fetching and acknowledging an intro queue are the ordinary `Fetch` and
 | `pondline name show [--name N]` | `name_show` | The names this daemon holds, each key's hash and age, and the live record as resolved, flagged when it differs. |
 | `pondline name rotate --name N` | `name_rotate` | A new key; prints the new record. The old key is kept `intro_key_overlap_seconds`. |
 | `pondline name remove --name N` | `name_remove` | Stop fetching; delete the keys after the overlap. |
-| `pondline intro request USER@DOMAIN --description T --budget N [--chain-file F] [--accept-key-change]` | `intro_request` | Resolve, pin, mint the ticket, seal, solve the proof and append. |
+| `pondline intro request USER@DOMAIN --description T --budget N [--chain-file F] [--allow-web-origin] [--accept-change ID]` | `intro_request` | Resolve, pin, mint the ticket, seal, solve the proof and append. |
 | `pondline intro list` | `intro_list` | Pending requests: an identifier, the description, the deadline and the name it came to. |
 | `pondline intro approve --request ID [--description TEXT] [--budget N]` / `intro decline --request ID` | `intro_approve` / `intro_decline` | Redeem the ticket as joiner, or drop the request. |
 
-`--accept-key-change` is a flag, accepted only when the resolved hash
-differs from the pin, and names nothing; the operator is shown both hashes
-and the date of the pin before it is needed. A ticket never reaches argv:
+`--accept-change` and `--allow-web-origin` are explained under "Rulings
+after building the resolver", below. A ticket never reaches argv:
 the requester's is minted inside the daemon, and the named party's
 arrives sealed.
 
@@ -814,19 +813,36 @@ slot still applies.
   another mailbox. Whoever controls that mailbox cannot read the
   requests, but can drop them and see when they arrive. A pin therefore
   holds the mailbox, the queue, the key hash and whether DNSSEC or the
-  web origin vouched for them. These changes need
-  `--accept-key-change`, which applies only to the change that was
-  shown:
-  - a different key hash, whoever vouches for it;
-  - a move from DNSSEC to the web origin, even when the record is the
-    same;
-  - a different mailbox or queue vouched for by the web origin.
+  web origin vouched for them. **Any change to the record, and any move
+  from DNSSEC to the web origin, needs approval, whoever vouches for
+  it.** Only a move from the web origin to DNSSEC with the same record is
+  accepted without asking, and it updates the pin. A DNSSEC signature
+  shows that the zone's owner signed the record, not that the record is
+  current. An older one can be replayed until its signatures expire. If
+  its changes were accepted automatically, it could return a requester
+  to a mailbox the owner had left. An owner who really moves has to ask
+  its requesters to approve the change.
 
-  A different mailbox or queue that DNSSEC vouches for, with the same
-  key, is accepted and updates the pin, because the zone's owner signed
-  it. A move from the web origin to DNSSEC with the same key is also
-  accepted and updates the pin. Accepting a pin change does not allow
-  the web fallback, and allowing the fallback does not accept a pin
+  **An approval names one exact change.** `--accept-change ID` replaces
+  `--accept-key-change`. A flag without a value cannot say which change
+  the operator saw. The identifier is the whole SHA-256, in hex, of the
+  change's canonical text. That text holds the old pin with its date and
+  the new record with who vouched for it. When approval is needed,
+  nothing is sent, and the command shows both records, every cause and
+  the identifier. To approve, the operator repeats the request with the
+  identifier. The daemon looks the name up again, and the identifier
+  must match the change that lookup finds. Otherwise nothing is sent,
+  and the new change is shown with its own identifier. No pending
+  approval is stored, so no other request can replace what the operator
+  saw. The pin is replaced only if it is still the one in the change. An
+  identifier given when no change needs approval is an error, and
+  nothing is sent. The operator should confirm a change with the name's
+  owner some other way. Going back from a mistaken approval is another
+  change, and it is shown with both records.
+
+  The pin's date is when the whole pin was last accepted. It does not
+  say how long the key has been in use. Approving a change does not
+  allow the web fallback, and allowing the fallback does not approve a
   change. A chain the operator supplies counts as DNSSEC. The first
   contact is still not protected.
 - **A signed answer is final.** An answer with no valid chain is still
@@ -835,16 +851,16 @@ slot still applies.
   the name does not resolve, and no other resolver or web document is
   asked. An old signed answer can be replayed until its signatures
   expire, so it can block the name until then. It can also return an
-  older valid record. The pin shows a changed key, but a requester with
-  no pin cannot tell.
+  older valid record. A requester with a pin is asked about the change,
+  but one with no pin cannot tell.
 - **An unproven alias is no answer.** The assembler never follows CNAME
   or DNAME. An alias sent by a resolver proves nothing, so it does not
   end the lookup. It allows the web origin only if the requester did.
 - **Some domains are refused before any lookup.** They are `onion` and
   every name under it, which must not be sent to DNS (RFC 7686), IPv4
   addresses, and names with one label. Any domain whose last label is
-  all digits is refused as well, because a program might read it as an
-  IPv4 address.
+  all digits, or is `0x` followed by zero or more hex digits, is refused
+  as well, because a program might read it as an IPv4 address.
 - **A supplied chain holds only the records.** This applies to `.dnssec`
   and `--chain-file`. RFC 9102's TLS extension puts a two-byte lifetime
   before the chain, and these files leave it out.
