@@ -450,9 +450,9 @@ queue"), and a queue holding a zombie is never quiet. On the mailbox side:
   `limits.fetch_batch_envelopes` (16) live envelopes `ORDER BY seq`, so
   sixteen zombies at the head (a restored backup puts them back at their
   old positions) hide everything behind them.
-- `mailbox/service.gleam:596` (`append_to`) answers a repeat from the
+- `mailbox/service.gleam:598` (`append_to`) answers a repeat from the
   stored envelope or the tombstone, and otherwise inserts;
-  `mailbox/store.gleam:1656` (`sweep`) deletes tombstones past their
+  `mailbox/store.gleam:1680` (`sweep`) deletes tombstones past their
   deadline (`DeleteStaleTombstones`).
 - The pure simulation does not show this: `core/world.gleam:1036` (`ack`)
   acknowledges every stored envelope whose processed record matches, with
