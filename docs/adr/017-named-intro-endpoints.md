@@ -795,3 +795,68 @@ onion service is not TLS. The ADR must either use a protected HTTP
 endpoint or define Pondline's own binding and not call it MPP. Until a
 paid method is built, the warning above about one sender taking every
 slot still applies.
+
+**Rulings after building the resolver.** The resolver is
+`daemon/resolver`. Some of these rules replace text above.
+
+- **The web origin is used only when the requester allows it.** The
+  decision above accepts the fallback and shows it to the operator.
+  Anyone who can block DNS, such as an exit relay, can force the
+  fallback, and so can a wrong clock on the requester's machine. A
+  warning does not protect a script. By default a requester accepts only
+  a record vouched for by DNSSEC, and it never contacts the web origin.
+  `--allow-web-origin` permits the fallback for one request. That
+  includes fetching the origin's `.dnssec` file, because the request
+  tells the origin which user was looked up. If DNSSEC fails without the
+  flag, the error gives the reason and says that the flag exists.
+- **The pin covers the whole record and who vouched for it.** A pin of
+  the key hash alone misses a web record that keeps the key but names
+  another mailbox. Whoever controls that mailbox cannot read the
+  requests, but can drop them and see when they arrive. A pin therefore
+  holds the mailbox, the queue, the key hash and whether DNSSEC or the
+  web origin vouched for them. These changes need
+  `--accept-key-change`, which applies only to the change that was
+  shown:
+  - a different key hash, whoever vouches for it;
+  - a move from DNSSEC to the web origin, even when the record is the
+    same;
+  - a different mailbox or queue vouched for by the web origin.
+
+  A different mailbox or queue that DNSSEC vouches for, with the same
+  key, is accepted and updates the pin, because the zone's owner signed
+  it. A move from the web origin to DNSSEC with the same key is also
+  accepted and updates the pin. Accepting a pin change does not allow
+  the web fallback, and allowing the fallback does not accept a pin
+  change. A chain the operator supplies counts as DNSSEC. The first
+  contact is still not protected.
+- **A signed answer is final.** An answer with no valid chain is still
+  no answer. Once the TXT RRset verifies, it is the zone's own answer.
+  If it has no `pondline:` record, several of them or a malformed one,
+  the name does not resolve, and no other resolver or web document is
+  asked. An old signed answer can be replayed until its signatures
+  expire, so it can block the name until then. It can also return an
+  older valid record. The pin shows a changed key, but a requester with
+  no pin cannot tell.
+- **An unproven alias is no answer.** The assembler never follows CNAME
+  or DNAME. An alias sent by a resolver proves nothing, so it does not
+  end the lookup. It allows the web origin only if the requester did.
+- **Some domains are refused before any lookup.** They are `onion` and
+  every name under it, which must not be sent to DNS (RFC 7686), IPv4
+  addresses, and names with one label. Any domain whose last label is
+  all digits is refused as well, because a program might read it as an
+  IPv4 address.
+- **A supplied chain holds only the records.** This applies to `.dnssec`
+  and `--chain-file`. RFC 9102's TLS extension puts a two-byte lifetime
+  before the chain, and these files leave it out.
+- **The web document needs a plain response.** The status must be 200,
+  and the body must have a `Content-Length` and not be chunked. Nothing
+  is followed. Some content delivery networks send chunked responses, so
+  the setup guide must say this.
+- **TLS does not check for revoked certificates.** There is no CRL or
+  OCSP check. An authority that revokes a certificate does not stop it
+  from vouching for a record until it expires.
+- **The daemon's switch for exit streams sets both the sidecar and the
+  resolver.** If only the resolver were switched off, the sidecar would
+  still open exit streams. A configuration with no DNS resolvers is
+  refused, because it would leave only the web origin. The daemon limits
+  how many lookups run at once.

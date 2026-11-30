@@ -141,3 +141,35 @@ The new codes are `onion-host`, `bad-host`, `bad-port`, `exit-disabled` and `for
 **Implemented, tested, assumed.** Implemented: the verb, the policy switch, the Gleam module, and the changes to `Config`, the port arguments and `tor_ffi`. Tested without network, against the real sidecar binary: every refusal on the wire (onion host, other ports, malformed hosts, a group field, other verbs), `CONNECT`'s refusal of exit targets, `exit-disabled` and its survival of a restart, Tor's refusal of local addresses, and `not-bootstrapped` for a valid request. Unit tests cover the grammar, the isolation token and the wire codes. Tested on the live Tor network, opt-in with `PONDLINE_TOR_NETWORK=1` and so not in CI: `exit_network_test`, which bootstraps, sends one DNS query over TCP to `1.1.1.1:53` through an exit, and checks that the reply carries the query's id and the response bit. It passed on 2026-11-29 on macOS arm64. No HTTPS stream has been opened through an exit. Not tested by any test: that the exit stream's Arti preferences name the exit token and switch onion services off, since Arti's `StreamPrefs` cannot be read back; they are two lines in `open_exit`, visible in review.
 
 **The spike: TLS over the stream, and the certificate store.** The HTTPS fallback needs `ssl` to run over the stream the sidecar hands back. It can. The socket is an ordinary `gen_tcp` socket in passive mode, connected through a unix-domain address and switched to `{packet, raw}` after the handshake, and a probe on OTP 29 showed `ssl:connect(Socket, Opts)` completing a TLS 1.3 handshake over exactly that, with `verify_peer`, `server_name_indication` and `public_key:pkix_verify_hostname_match_fun(https)`, followed by `ssl:send` and `ssl:recv` round trips. No `cb_info` or custom transport is needed, the stream stays passive, so backpressure is unchanged, and the calling process must own the socket, as it already does. The probe ran against a local `ssl` server on a unix-domain socket with a test CA, not through Tor and an exit, so a handshake through the sidecar to a real origin is unproven. The code is not kept: wiring it means one more external in `tor_ffi.erl` and a TLS stream type in `tor/exit`, and its test needs either a network or a test hook that builds an `ExitStream` from a socket, so it belongs with the resolver slice that will call it. As for trust anchors, `public_key:cacerts_get/0` in OTP 29 reads the host's store: on macOS by running `/usr/bin/security`, on Linux by trying the files `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem` and `/etc/ssl/cert.pem` among others, and it returns `{error, no_cacerts_found}` when none exists. On the development machine it returned 156 certificates. That is not usable as the release's only store under ADR-003. That release promises to run on a machine with none of the build toolchain, and a minimal container has no `ca-certificates` package, so the fallback would fail at first use on exactly the hosts the self-contained release targets. It also makes what the daemon trusts a property of the host and not of the release, the opposite of the root-zone trust anchor the release ships for DNSSEC. The release should carry a pinned Mozilla root bundle as a PEM file under its `priv`, load it at startup with `public_key:cacerts_load/1` (checked here: it replaces the store, and `cacerts_get/0` then returns the bundle's 128 certificates), and pass `public_key:cacerts_get()` as the `cacerts` option. A bundle goes stale, so a revoked root needs a release, the same cost as a root-key rollover, and the release script should record the bundle's source and hash. An operator-controlled setting that selects the host store instead is a reasonable later addition and is not needed first. The `ssl`, `public_key` and `asn1` applications already ship in the release (ADR-003, finding 3), so this adds one data file and no code dependency. The Linux half of this paragraph is read from the OTP source, not run.
+
+## Addendum: 2026-11-30, one circuit for each exit stream, and TLS
+
+This replaces "one fixed isolation group" in the exit-stream addendum.
+
+**Every exit stream gets its own isolation token.** With one token, both
+DNS resolvers and the web request could use the same circuit. One
+hostile exit could then block both resolvers, which forces the web
+origin when the requester has allowed it. It could also link a daemon's
+lookups by their circuit. The sidecar now makes a new token for each
+`RESOLVE-CONNECT`. No `CONNECT` line can name a token, and the sidecar
+never uses one again, so Arti cannot put an exit stream on the same
+circuit as any other stream. The request line does not change. Each
+resolver attempt and each web fetch needs its own circuit, so a lookup
+takes longer. A hostile exit can still block the stream it carries, and
+Arti may choose the same relay for two circuits. The risk is lower, not
+gone.
+
+**TLS is built and was tested through a live exit.** On 2026-11-29, on
+macOS arm64, a verified HTTPS request to `example.com` got an HTTP
+response. The same request with an unrelated root certificate was
+refused. CI does not run this test. The certificates are passed to each
+connection. The advice above to load them with `cacerts_load/1` and pass
+`cacerts_get/0` is withdrawn, because `cacerts_get/0` loads the host's
+certificates when OTP's own store is empty. Revoked certificates are not
+checked for.
+
+**Lint R23 now enforces who may import exit streams.** Only `tor` and
+`daemon/resolver` may import `tor/exit` and the modules below it. Only
+`tor` may import `tor/internal`, and only `daemon/resolver` may import
+its own dialer. Tests and the simulation are exempt. The rule cannot see
+a new dialer that opens an ordinary socket.
