@@ -178,7 +178,7 @@ define
     NudgeQueued == \E i \in 1..Len(mq) : mq[i].type = "nudge"
 
     \* `record_send`'s answer: Ok, Error before the write, or Error after it
-    \* (engine.gleam:427 `answer`, ApplyThenFail).
+    \* (engine.gleam:429 `answer`, ApplyThenFail).
     Fates == IF recFails < MaxRecordFails
              THEN {"apply", "before", "after"} ELSE {"apply"}
 

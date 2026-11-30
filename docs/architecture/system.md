@@ -235,7 +235,7 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    credential and the scope, in that order, before it decodes arguments. The
    send payload becomes a `Secret` at `local_api.parse_send` and stays one
    until the engine seals it.
-2. **Plan.** `engine.send` (`daemon/engine.gleam:801`) runs the job inside
+2. **Plan.** `engine.send` (`daemon/engine.gleam:853`) runs the job inside
    the engine actor: it loads the relationship, calls the pure
    `relationship.send` with the real `Suite` and the injected clock, and
    receives a `Plan` of records. The ciphertext in the plan is final; no
@@ -244,7 +244,7 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    relationship state with a version check, the `Outbound` record as an
    `outbox` row with status `queued`, and the `sent_messages` row in one
    `BEGIN IMMEDIATE` transaction. `engine.commit_change`
-   (`daemon/engine.gleam:1632`) calls `notify` only after the commit
+   (`daemon/engine.gleam:1684`) calls `notify` only after the commit
    returned. An idempotency key (`KeyedSend`, ADR-011) commits its
    `send_keys` row in the same transaction, so a retry after a lost answer
    queues nothing new.
@@ -305,7 +305,7 @@ sequenceDiagram
    a 240_000 ms deadline (`ack_deadline_ms`, `poll_deadline_ms`). A failure
    enters `BackingOff` with `backoff_ms` between 500 and 30_000.
 9. **Process.** `process_batch` hands each envelope to `engine.process`
-   (`daemon/engine.gleam:1037`). `handle_envelope` treats an envelope as a
+   (`daemon/engine.gleam:1089`). `handle_envelope` treats an envelope as a
    repeat only when its identifier and digest both match its `Processed`
    row; a repeat marks the row unacknowledged and delivers nothing. Any
    other envelope is counted (`store.count_attempt`), quarantined if the
