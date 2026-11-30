@@ -475,3 +475,146 @@ at the mailbox operator's node, and whether anonymous payment credentials
 
 **The well-known document's exact schema**, and whether it may also
 carry the record's RFC 9102 chain, so that one fetch serves both paths.
+
+## Addendum: 2026-11-29, what implementation needs settled first
+
+The decision above is unchanged. This addendum settles the open questions
+that block code (the limits, the proof of work, the well-known document)
+and the names the wire, the local API and the CLI will use. Name to
+rendezvous and payer privacy stay open.
+
+**Limits** (`core/limits`):
+
+| Limit | Name | Value | Why |
+| --- | --- | --- | --- |
+| Pending requests per intro queue | `max_pending_intro_requests` | 256 | At the padded size below this is 1 MiB per name at the mailbox and at the named daemon. An operator reviewing daily who sees more than 256 in a day is being flooded, and the rate below cannot reach it in under four hours. |
+| Admitted appends per hour per name | `max_intro_appends_per_hour` | 60 | One a minute sustained. Postage prices each append; this caps what any amount of postage can buy. Counted at the mailbox over a sliding hour per intro queue, and an append past it is `QuotaExceeded` before any postage is checked. |
+| Intro request on the wire | `max_intro_request_bytes` | 4 096 | The smallest padding bucket. The request is 2 169 bytes (below), so every request is one bucket and its size says nothing. |
+| Sealed plaintext, padded | `intro_plaintext_bytes` | 512 | Ticket (length byte and at most `max_ticket_bytes`), deadline (8), description (2-byte length and at most `max_description_bytes`) is at most 459 bytes, padded to one fixed length. |
+| Intro key document | `intro_key_bytes` | 1 601 | Version, X25519 public key, ML-KEM-1024 encapsulation key. |
+| Intro key documents held per queue | `max_intro_keys` | 2 | The current key and, during a rotation, its predecessor. |
+| Name record | `max_name_record_bytes` | 255 | One TXT character-string. |
+| Name record TTL the daemon prints | `name_record_ttl_seconds` | 3 600 | What `name create` writes into the record it prints. |
+| Largest TTL a rotation allows for | `max_name_record_ttl_seconds` | 86 400 | The overlap below assumes no resolver caches the old record longer. `name show` warns when the live record's TTL exceeds it. |
+| Rotation overlap floor | `intro_key_overlap_seconds` | 172 800 | `max_name_record_ttl_seconds` plus `invitation_window_seconds`: a request sealed against a record cached just before the switch, with the longest deadline, can still be opened. |
+| DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | A chain from a TXT record to the root, with RSA-2048 keys at the root and a TLD, measured at 4 to 9 KiB for second-level names; four times that leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
+| Chain depth | `max_dnssec_zones` | 8 | Zone cuts from the name to the root, root included. |
+| Proof-of-work difficulty | `min_intro_pow_bits`, `max_intro_pow_bits` | 16, 28 | The mailbox picks a difficulty in this range per intro queue; a requester refuses a challenge above the maximum, so a mailbox cannot demand unbounded work. 28 bits is about four minutes of SHA-256 on one core of the BEAM's `crypto`; 16 is a second's fraction. |
+| Proof-of-work challenge epoch | `intro_challenge_seconds` | 600 | The mailbox accepts the current and the previous epoch's challenge, so work must be spent within twenty minutes of the fetch. |
+| Well-known document | `max_well_known_bytes` | 1 024 | The record line and a newline, with headroom. |
+
+**The proof of work is hashcash over SHA-256, not a memory-hard function.**
+The per-name rate above is what bounds a flood; postage only prices a
+slot. A memory-hard function (Argon2id, scrypt) would resist hardware
+better, but OTP's `crypto` has neither, a pure-BEAM implementation is
+slow enough that a modest difficulty costs a requester minutes, and a
+native helper is a new dependency the rate limit makes unnecessary. A
+proof is an 8-byte nonce such that
+
+```text
+SHA-256("Pondline_IntroPow_v1" || queue id (16) || challenge (32)
+        || SHA-256(request) || nonce (8))
+```
+
+has at least `difficulty` leading zero bits. It binds the queue, a
+mailbox-issued challenge and the request's exact bytes, so work cannot be
+precomputed before the challenge exists, moved to another queue, or
+reused for another request. A retried append sends the same request and
+the same nonce under the same envelope identifier, so it is the same
+append and is admitted once (§6.4).
+
+**The challenge is stateless and arrives with the key.** `GetIntroKey`
+answers the queue's key documents, the current challenge and the
+difficulty in one response:
+
+```text
+challenge = HMAC-SHA-256(mailbox_secret, "Pondline_IntroChallenge_v1"
+                         || queue id || epoch (8, big-endian))
+epoch     = floor(unix time / intro_challenge_seconds)
+```
+
+The mailbox keeps no per-challenge state, so fetching challenges costs it
+one HMAC and cannot fill a table. The response is a fixed size whatever
+is asked, the request carries nothing the mailbox echoes, and every
+operation reaches it over an onion service where no source address can be
+forged, so nothing here can be turned on a third party. `mailbox_secret`
+is 32 bytes from the CSPRNG, kept in the mailbox's store and rotated
+with it.
+
+**L402 is specified, not built, in the first release.** The daemon has no
+connection to a Lightning node today, and adding one is its own change
+with its own ADR. The first release admits intro appends by proof of
+work only. The wire leaves room: `IntroAppend` carries an admission field
+whose only v1 variant is the proof, a mailbox that wants payment answers
+`PaymentRequired` with the L402 challenge, and a daemon that cannot pay
+reports that to its operator. Postage by L402 lands when the daemon can
+pay, at the integration point Appendix A.1 already fixes.
+
+**The well-known document is the record line.** The fallback serves
+`https://<domain>/.well-known/pondline/<user>` as `text/plain`, its body
+exactly the TXT string (`pondline:v=1;...`) and an optional final
+newline, so one decoder reads both paths and nothing can be said in one
+that cannot be said in the other. An optional
+`https://<domain>/.well-known/pondline/<user>.dnssec` holds an RFC 9102
+chain as `application/octet-stream`. When it is present and verifies, the
+name is treated as vouched by DNSSEC, because the chain carries its own
+proof and the web origin is only where it was fetched; when it is absent
+or does not verify, the document alone is vouched by WebPKI and shown as
+such. This lets an operator whose exit traffic reaches no resolver pair
+by DNSSEC through one HTTPS fetch.
+
+**Resolution queries DNS over TCP.** Because the chain verifies itself,
+the requester does not need a trusted resolver or an encrypted channel to
+one. It asks a configured recursive resolver (default `1.1.1.1:53`, then
+`9.9.9.9:53`) over TCP (RFC 7766) on an exit circuit, with the DO bit
+set, for the TXT RRset and then, zone by zone up to the root, each
+DNSKEY and DS RRset with their RRSIGs, and assembles the chain itself.
+Only the well-known fallback needs TLS. CNAME and DNAME are refused in v1:
+a name whose `_pondline` record is an alias does not resolve, so the
+chain is always the record's own. Nonexistence is never proved: a missing
+record and an unprovable one both fall back.
+
+**The verifier's algorithms.** Signatures: RSA/SHA-256 (8), ECDSA
+P-256/SHA-256 (13) and Ed25519 (15); anything else in the chain makes that
+RRset unverifiable, as RFC 4035 §5.2 treats an unsupported algorithm. DS
+digests: SHA-256 (2) and SHA-384 (4). The release ships the root's KSKs
+by key tag and DS (20326 and 38696), and a rollover past them needs a
+release.
+
+**Wire names** (spec §6.2 when amended):
+
+| Operation | Authority | Purpose |
+| --- | --- | --- |
+| `CreateQueue` with `mode = intro` | provisioning grant | An intro queue: no append capability is issued. |
+| `PutIntroKey` | the queue's admin capability | Store the key documents (one or two). |
+| `GetIntroKey` | none | The key documents, the current challenge and the difficulty. |
+| `IntroAppend` | admission (a proof of work in v1) | Append one request, bounded by the limits above, with a retention deadline no later than the request's own and within `invitation_window_seconds`. |
+
+Fetching and acknowledging an intro queue are the ordinary `Fetch` and
+`Ack` under its read capability.
+
+**Local API and CLI names.** All operator scope.
+
+| CLI | Local API op | What it does |
+| --- | --- | --- |
+| `pondline name create --name USER@DOMAIN [--auto-approve]` | `name_create` | Make the intro queue and key, print the TXT record (owner name, TTL, string) and the well-known document. |
+| `pondline name show [--name N]` | `name_show` | The names this daemon holds, each key's hash and age, and the live record as resolved, flagged when it differs. |
+| `pondline name rotate --name N` | `name_rotate` | A new key; prints the new record. The old key is kept `intro_key_overlap_seconds`. |
+| `pondline name remove --name N` | `name_remove` | Stop fetching; delete the keys after the overlap. |
+| `pondline intro request USER@DOMAIN --description T --budget N [--chain-file F] [--accept-key-change]` | `intro_request` | Resolve, pin, mint the ticket, seal, solve the proof and append. |
+| `pondline intro list` | `intro_list` | Pending requests: an identifier, the description, the deadline and the name it came to. |
+| `pondline intro approve --request ID` / `intro decline --request ID` | `intro_approve` / `intro_decline` | Redeem the ticket as joiner, or drop and acknowledge. |
+
+`--accept-key-change` is a flag, accepted only when the resolved hash
+differs from the pin, and names nothing; the operator is shown both hashes
+and the date of the pin before it is needed. A ticket never reaches argv:
+the requester's is minted inside the daemon, and the named party's
+arrives sealed.
+
+**The named daemon's states.** A pending request is `Pending` from the
+commit that stores it until it is `Approved` (the redemption has begun),
+`Redeemed` (the relationship exists), `Declined` or `Expired`. The store
+is keyed by the ticket's locator, so a request that arrives twice is one
+request, and the move from `Pending` to `Approved` commits before the
+first `GetBlob`, so a crash during redemption resumes it rather than
+asking the operator again.
