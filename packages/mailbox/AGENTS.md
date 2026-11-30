@@ -65,8 +65,8 @@ process.
   `IntroState` wraps the secret in a `Secret`, `intro_time` is the time that
   epochs and the window read, and `purge_intro_admissions` is the only
   deletion of admission rows besides the queue's cascade.
-  `intro_window_seconds` (3600) is the window. In `mailbox/service`,
-  `intro_difficulty` (22) is what new intro queues get, and `open_queue`
+  `limits.intro_window_seconds` (3600) is the window. In `mailbox/service`,
+  `limits.intro_pow_bits` (22) is what new intro queues get, and `open_queue`
   finds the queue for both public operations. Nothing changes a stored
   difficulty. `SweepReport` does not count admission rows.
 - `mailbox/coordinator`: the storage coordinator, a `weft/actor`, the one
@@ -228,7 +228,7 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
 - Only the append that stores a request wakes the long poll. A retry needs
   no credential, so if it did, anyone could end the owner's polls for free.
 - An admission row outlives its envelope. It goes once its age reaches
-  `intro_window_seconds`, which must be longer than two challenge epochs
+  `limits.intro_window_seconds`, which must be longer than two challenge epochs
   (`intro_test` checks it), so a spent proof has expired by then. Reads
   ignore a row outside the window, each admitted append purges all such
   rows first, and the sweep purges them too, so nothing waits for the

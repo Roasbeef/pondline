@@ -89,6 +89,7 @@
 import core/envelope.{type StoredEnvelope, StoredEnvelope}
 import core/id.{type Blob, type Envelope, type Id, type Queue, type Rendezvous}
 import core/intro_key
+import core/limits
 import core/mailbox/protocol.{
   type IntroKeys, type RendezvousMessage, IntroKeys, RendezvousMessage,
 }
@@ -115,14 +116,6 @@ pub const schema_version = schema.version
 /// outside process (a backup tool, a stray `sqlite3` shell) can contend with
 /// the coordinator, so this is a courtesy, not a queue.
 pub const busy_timeout_ms = 5000
-
-/// How long an admitted intro append counts towards its queue's hourly rate
-/// and its admission row is kept: one hour, the period
-/// `limits.max_intro_appends_per_hour` names. A row is in the window while
-/// its age is less than this and out of it at exactly this age. It must be
-/// longer than the two challenge epochs a proof can be spent in
-/// (`intro_test` checks it), or a deleted row's proof could be spent again.
-pub const intro_window_seconds = 3600
 
 /// An open mailbox database.
 pub opaque type Store {
@@ -1631,7 +1624,7 @@ fn purge_before(store: Store, cutoff: Int) -> Result(Nil, Error) {
       use _ <- result.try(write(
         store,
         sql.raise_intro_floor(
-          time_floor: newest.admitted_at + intro_window_seconds,
+          time_floor: newest.admitted_at + limits.intro_window_seconds,
         ),
       ))
 
@@ -1642,7 +1635,7 @@ fn purge_before(store: Store, cutoff: Int) -> Result(Nil, Error) {
 
 /// The newest admission time that is outside the window at `at`.
 fn window_cutoff(at: Instant) -> Int {
-  at.unix_seconds - intro_window_seconds
+  at.unix_seconds - limits.intro_window_seconds
 }
 
 // ------------------------------------------------------------ maintenance

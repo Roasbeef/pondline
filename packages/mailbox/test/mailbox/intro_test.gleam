@@ -55,14 +55,14 @@ fn later(seconds: Int) -> time.Instant {
 /// same proof could be spent again once its row had gone. A challenge is
 /// accepted for two epochs.
 pub fn the_window_outlives_the_challenge_test() {
-  assert store.intro_window_seconds > 2 * limits.intro_challenge_seconds
+  assert limits.intro_window_seconds > 2 * limits.intro_challenge_seconds
 }
 
 /// The difficulty this build sets is one that `intro_pow` accepts, and a
 /// full queue of pending requests fits in a queue's byte quota.
 pub fn the_default_difficulty_and_the_pending_bound_fit_test() {
-  assert service.intro_difficulty >= limits.min_intro_pow_bits
-  assert service.intro_difficulty <= limits.max_intro_pow_bits
+  assert limits.intro_pow_bits >= limits.min_intro_pow_bits
+  assert limits.intro_pow_bits <= limits.max_intro_pow_bits
   assert limits.max_pending_intro_requests * limits.max_intro_request_bytes
     <= limits.queue_capacity_bytes
 }
@@ -116,12 +116,12 @@ pub fn creating_an_intro_queue_is_idempotent_test() {
 pub fn the_difficulty_is_stored_with_the_queue_test() {
   use db, path, provision <- bare_queue
   let assert Ok(Some(record)) = store.queue_by_id(db, qa())
-  assert record.kind == store.Intro(service.intro_difficulty)
+  assert record.kind == store.Intro(limits.intro_pow_bits)
 
   let _ = intro_support.put_keys(db, qa(), IntroKeys(key(1), None))
   let assert protocol.IntroKeyServed(difficulty:, ..) =
     serve(db, protocol.GetIntroKey(qa()))
-  assert difficulty == service.intro_difficulty
+  assert difficulty == limits.intro_pow_bits
 
   intro_support.set_difficulty(path, qa(), 17)
   let assert protocol.IntroKeyServed(difficulty:, ..) =
@@ -600,7 +600,7 @@ pub fn sixty_appends_are_admitted_in_an_hour_test() {
 /// counts as well.
 pub fn the_hour_slides_test() {
   use db, path <- with_intro
-  let hour_ago = Instant(now.unix_seconds - store.intro_window_seconds)
+  let hour_ago = Instant(now.unix_seconds - limits.intro_window_seconds)
   let inside = time.add(hour_ago, 1)
 
   intro_support.admitted_rows(db, qa(), inside, 60)
@@ -881,7 +881,7 @@ pub fn the_secret_is_drawn_from_the_source_test() {
   }
   let first = drawn()
 
-  assert bit_array.byte_size(first) == service.mailbox_secret_bytes
+  assert bit_array.byte_size(first) == limits.mailbox_secret_bytes
   assert first != drawn()
 }
 

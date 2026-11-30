@@ -80,7 +80,7 @@ pub fn a_failure_partway_leaves_neither_row_test() {
 /// append, so no failure can delete a row and keep the old floor.
 pub fn a_failed_append_undoes_its_purge_test() {
   use db, path <- with_intro
-  let late = later(store.intro_window_seconds)
+  let late = later(limits.intro_window_seconds)
   intro_support.admitted_rows(db, qa(), now, 2)
   let asked =
     request(1, time.add(late, 60), intro_support.prove(db, late, qa(), 1))

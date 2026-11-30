@@ -50,7 +50,7 @@
 //// A seal draws a fresh ephemeral key and fresh encapsulation randomness,
 //// so sealing twice gives two different requests. The requester must seal
 //// once, store the bytes, and resend exactly those on a retry: a second
-//// seal would be a different request under the same envelope identifier
+//// seal would be a different request under another envelope identifier
 //// and a `Conflict` at the mailbox (ADR-017, spec §6.4).
 
 import core/crypto/hkdf

@@ -226,8 +226,9 @@ pub const max_pending_intro_requests = 256
 /// of postage can buy, and is checked before the postage is.
 pub const max_intro_appends_per_hour = 60
 
-/// The padded size of every intro request on the wire: the smallest
-/// padding bucket (ADR-017). A request is `intro_request_bytes`.
+/// The padded size a mailbox stores and charges for every intro request:
+/// the smallest padding bucket (ADR-017). On the wire a request is exactly
+/// `intro_request_bytes`.
 pub const max_intro_request_bytes = 4096
 
 /// The exact length of a sealed intro request (crypto profile §13):
@@ -288,6 +289,31 @@ pub const max_intro_pow_bits = 28
 /// How long one proof-of-work challenge epoch lasts (10 minutes). The
 /// mailbox accepts the current epoch's challenge and the previous one's.
 pub const intro_challenge_seconds = 600
+
+/// How long an admitted intro append counts towards its queue's hourly rate
+/// and its admission row is kept: one hour, the period
+/// `max_intro_appends_per_hour` names. A row is in the window while
+/// its age is less than this and out of it at exactly this age. It must be
+/// longer than the two challenge epochs a proof can be spent in
+/// (the mailbox's `intro_test` checks it), or a deleted row's proof could be spent again.
+pub const intro_window_seconds = 3600
+
+/// The difficulty, in leading zero bits, of every intro queue this build
+/// creates (ADR-017). The mailbox sets it and stores it with the queue, so a
+/// later build with another default changes only the queues it creates.
+///
+/// A proof takes about four million hashes on average. On one core of the
+/// laptop this was measured on, the BEAM does three million a second, so
+/// that is 1.3 seconds, and one proof in ten thousand takes over 12. A
+/// machine ten times slower still finds all but that one in ten thousand
+/// within about two minutes, well inside the ten that a challenge is always
+/// good for. Two more bits would take that to eight minutes. Fewer bits
+/// would lower the price of a slot, and little else, because the hourly
+/// rate is what stops a flood.
+pub const intro_pow_bits = 22
+
+/// The length of the secret that keys the proof-of-work challenges.
+pub const mailbox_secret_bytes = 32
 
 /// The largest well-known name document read over HTTPS.
 pub const max_well_known_bytes = 1024

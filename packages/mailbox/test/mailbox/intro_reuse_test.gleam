@@ -204,7 +204,7 @@ pub fn another_digest_under_the_identifier_is_a_conflict_test() {
 /// same request again takes a fresh one.
 pub fn a_row_goes_only_after_its_window_and_without_a_sweep_test() {
   use db, path <- with_intro
-  let window = store.intro_window_seconds
+  let window = limits.intro_window_seconds
   let nonce = intro_support.prove(db, now, qa(), 1)
   let first = append(db, now, request(1, later(1), nonce))
 
@@ -229,7 +229,7 @@ pub fn a_row_goes_only_after_its_window_and_without_a_sweep_test() {
 /// keeps those inside, and at the window's end it removes them.
 pub fn a_sweep_removes_rows_outside_the_window_test() {
   use db, path <- with_intro
-  let window = store.intro_window_seconds
+  let window = limits.intro_window_seconds
   intro_support.admitted_rows(db, qa(), now, 3)
   intro_support.admitted_rows(db, intro_support.qb(), later(1), 2)
   let rows = fn() { count(path, "SELECT count(*) FROM intro_admissions") }
@@ -247,7 +247,7 @@ pub fn a_sweep_removes_rows_outside_the_window_test() {
 /// to a fresh proof as well.
 pub fn a_tombstone_answers_after_the_window_test() {
   use db, path <- with_intro
-  let late = later(store.intro_window_seconds + 10)
+  let late = later(limits.intro_window_seconds + 10)
   let first = admit(db, now, qa(), 1, later(86_400))
   assert ack(db, now, qa(), [named(1)]) == protocol.Acked
   sweep(db, late)
@@ -280,7 +280,7 @@ pub fn a_clock_set_back_does_not_respend_a_proof_test() {
 /// is admitted.
 pub fn a_clock_that_jumps_and_returns_does_not_respend_a_proof_test() {
   use db, path <- with_intro
-  let window = store.intro_window_seconds
+  let window = limits.intro_window_seconds
   let nonce = intro_support.prove(db, now, qa(), 1)
   let unspent = intro_support.prove(db, now, qa(), 2)
   let first = append(db, now, request(1, later(1), nonce))
@@ -327,7 +327,7 @@ pub fn an_append_during_the_jump_sets_the_floor_too_test() {
   let _ = admit(db, ahead, intro_support.qb(), 5, time.add(ahead, 60))
   sweep(db, later(2))
   let assert Ok(Some(state)) = store.intro_state(db)
-  assert state.time_floor == later(store.intro_window_seconds)
+  assert state.time_floor == later(limits.intro_window_seconds)
 
   assert append(db, later(2), request(1, later(60), nonce)) == bad_admission
   assert inserted(path) == 2
@@ -347,7 +347,7 @@ pub fn a_clock_set_back_does_not_lift_the_rate_test() {
 
   // The rows left the window an hour on, so they do not count there. Back
   // before that, they do again, because nothing deleted them.
-  let hour = store.intro_window_seconds
+  let hour = limits.intro_window_seconds
   assert store.intro_admissions(db, qa(), later(hour)) == Ok(0)
   assert at(0, 1) == quota
 
@@ -637,7 +637,7 @@ fn take(run: Run, step: Step) -> Run {
     SetClock(seconds:) -> Run(..run, at: later(seconds))
 
     Excursion(back:) -> {
-      sweep(run.db, time.add(run.at, 2 * store.intro_window_seconds))
+      sweep(run.db, time.add(run.at, 2 * limits.intro_window_seconds))
       Run(..run, at: later(back))
     }
 

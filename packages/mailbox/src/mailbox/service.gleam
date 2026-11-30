@@ -177,23 +177,6 @@ pub type Served {
 /// is broken, not unlucky.
 pub const nameplate_draws = 32
 
-/// The difficulty, in leading zero bits, of every intro queue this build
-/// creates (ADR-017). The mailbox sets it and stores it with the queue, so a
-/// later build with another default changes only the queues it creates.
-///
-/// A proof takes about four million hashes on average. On one core of the
-/// laptop this was measured on, the BEAM does three million a second, so
-/// that is 1.3 seconds, and one proof in ten thousand takes over 12. A
-/// machine ten times slower still finds all but that one in ten thousand
-/// within about two minutes, well inside the ten that a challenge is always
-/// good for. Two more bits would take that to eight minutes. Fewer bits
-/// would lower the price of a slot, and little else, because the hourly
-/// rate is what stops a flood.
-pub const intro_difficulty = 22
-
-/// The length of the secret that keys the proof-of-work challenges.
-pub const mailbox_secret_bytes = 32
-
 /// Answers one request against the store with the system CSPRNG as the
 /// randomness source: `serve` without the wake-ups. Never waits and never
 /// raises: a storage fault is `Refused(Unavailable)`, and no answer carries
@@ -349,7 +332,7 @@ pub fn serve(
         store,
         random,
         provision,
-        new_queue(now, queue, Intro(intro_difficulty), read, admin),
+        new_queue(now, queue, Intro(limits.intro_pow_bits), read, admin),
       )
       |> result.map(unwoken)
 
@@ -1643,7 +1626,10 @@ fn ensure_intro_state(
   case existing {
     Some(_) -> Ok(Nil)
     None ->
-      store.put_intro_state(store, secret.new(random(mailbox_secret_bytes)))
+      store.put_intro_state(
+        store,
+        secret.new(random(limits.mailbox_secret_bytes)),
+      )
   }
 }
 
