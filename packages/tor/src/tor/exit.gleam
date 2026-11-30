@@ -33,6 +33,10 @@
 //// path to clearnet. It can be told to refuse exit streams outright
 //// (`tor.with_exit_streams`), in which case every `open` is
 //// `Refused(ExitDisabled)`.
+////
+//// A stream opened here carries whatever is written to it in the clear, so
+//// it suits DNS alone. HTTPS goes through `tor/exit/tls`, which opens its
+//// own stream with `connect` and verifies the origin before it returns.
 
 import gleam/int
 import gleam/list
@@ -167,6 +171,31 @@ pub fn host_text(host: ExitHost) -> String {
   host.text
 }
 
+/// What kind of address an `ExitHost` is.
+pub type HostKind {
+  /// A dotted-quad IPv4 literal.
+  Ipv4Literal
+
+  /// A DNS name.
+  DnsName
+}
+
+/// Whether the host is an IPv4 literal or a DNS name. The two cannot be
+/// confused, because the last label of a DNS name has a letter in it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let assert Ok(host) = exit.parse_host("1.1.1.1")
+/// assert exit.host_kind(host) == exit.Ipv4Literal
+/// ```
+pub fn host_kind(host: ExitHost) -> HostKind {
+  case is_ipv4(host.text) {
+    True -> Ipv4Literal
+    False -> DnsName
+  }
+}
+
 /// The port's number: 53 or 443.
 ///
 /// ## Examples
@@ -271,6 +300,27 @@ pub fn open_at(
   port: ExitPort,
   timeout: Int,
 ) -> Result(ExitStream, ExitError) {
+  connect(socket_path, host, port, timeout) |> result.map(ExitStream)
+}
+
+/// Opens an exit stream and returns its bare socket, which the calling
+/// process owns. It exists for `tor/exit/tls`, which takes the socket over
+/// for TLS. Everything else uses `open`, whose stream type keeps exit
+/// traffic apart from mailbox traffic.
+///
+/// ## Examples
+///
+/// ```gleam
+/// exit.connect("/tmp/pl/connect.sock", host, exit.Https, 40_000)
+/// // -> Ok(socket)
+/// ```
+@internal
+pub fn connect(
+  socket_path: String,
+  host: ExitHost,
+  port: ExitPort,
+  timeout: Int,
+) -> Result(Socket, ExitError) {
   let line =
     "RESOLVE-CONNECT "
     <> host.text
@@ -279,7 +329,6 @@ pub fn open_at(
     <> "\n"
 
   handshake.exchange(socket_path, line, timeout)
-  |> result.map(ExitStream)
   |> result.map_error(open_error)
 }
 

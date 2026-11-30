@@ -15,6 +15,9 @@ pub fn write_script(path: String, body: String) -> Nil
 @external(erlang, "tor_test_ffi", "getenv")
 pub fn getenv(name: String) -> Result(String, Nil)
 
+@external(erlang, "tor_test_ffi", "read_file")
+pub fn read_file(path: String) -> Result(BitArray, Nil)
+
 @external(erlang, "tor_test_ffi", "make_scratch_dir")
 pub fn make_scratch_dir() -> String
 

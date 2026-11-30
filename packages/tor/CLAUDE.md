@@ -25,7 +25,15 @@ builds no read-credit machinery (spec §10.4).
   `ExitHost` (an IPv4 literal or a strict DNS name, never onion), `ExitPort`
   (`DnsOverTcp` 53 or `Https` 443, nothing else representable), `open`, and
   an `ExitStream` that is not a `tor/stream.Stream`. Only name-resolution
-  code may import it; mailbox and delivery code must not.
+  code may import it; mailbox and delivery code must not, and lint R23 fails
+  the build if any does. `connect` is `@internal` and exists for
+  `tor/exit/tls`.
+- `tor/exit/tls`: verified TLS over an exit stream, for the HTTPS fallback.
+  `open` takes one `ExitHost`, which is where the exit connects, the SNI and
+  the name that is checked. An IPv4 literal is refused before a stream
+  opens. A `TrustStore` comes only from `trust_store(pem)`, which refuses a
+  bundle that has no certificate, or any entry it cannot decode. A
+  `TlsStream` has `send`, `recv` and `close`.
 - `tor/address`: `OnionAddress` and `Port`, mirroring `core/endpoint`
   because `tor` must not depend on `core`. There is no constructor for a
   clearnet host.
@@ -34,15 +42,16 @@ builds no read-credit machinery (spec §10.4).
   in `native/pondline-tor/src/frame.rs`.
 - `tor/internal/handshake`: the one-line `OK` or `ERR <code>` exchange both
   verbs share. It builds no request line, so it cannot widen either verb.
-- `tor/internal/ffi_port`, `tor/internal/ffi_socket`, `src/tor_ffi.erl`:
-  the externals and the one Erlang shim; every function catches every
-  exception.
+- `tor/internal/ffi_port`, `tor/internal/ffi_socket`,
+  `tor/internal/ffi_tls`, `src/tor_ffi.erl`: the externals and the one
+  Erlang shim; every function catches every exception.
 
 ## Relationships
 
 Depends on `gleam_stdlib`, `gleam_erlang`, `gleam_otp` and `weft`
-(pinned `== 0.4.6`; `docs/weft.md`). Does not depend on
-`core` or any other Pondline package. Consumed later by the mailbox
+(pinned `== 0.4.6`; `docs/weft.md`), and on OTP's `ssl` and `public_key`,
+which the release already carries (ADR-003) and which the shim starts on
+first use. Does not depend on `core` or any other Pondline package. Consumed later by the mailbox
 (hosting) and the delivery path (outbound streams). The binary it drives is
 `native/pondline-tor` (`make sidecar`); the tests find it through
 `PONDLINE_TOR_BIN`, defaulting to the release build in the repository.
@@ -119,6 +128,20 @@ same `backoff_ms` the machine arms (`lifecycle_test`).
 - With `ExitStreamsRefused` every exit request is `Refused(ExitDisabled)`,
   and a respawned sidecar keeps the choice
   (`exit_refusal_survives_a_restart_test`).
+- No TLS connection is opened without verification, and no function or
+  option turns it off. The peer, its chain and its host name are checked
+  against the certificates the caller passes. The versions are 1.2 and 1.3.
+  The host's certificate store is never read, and neither is OTP's store for
+  the whole VM, because `public_key:cacerts_get/0` reads the host's when that
+  one is empty. Session resumption is off, so an origin cannot use it to link
+  two lookups. `log_level` is off, because OTP logs a refused certificate
+  with the host name beside it. Revocation is not checked, and certificate
+  dates are judged by the host's clock.
+- A failed handshake closes its socket. A caller killed during a handshake
+  or a read leaves nothing open, although OTP may wait up to five seconds
+  for the peer to close first. `exit_tls_test` runs all of this with a real
+  TLS server on a real unix socket, through the same `open_at` production
+  uses, with certificates made for each test.
 - Decoding is total on both sides; an undecodable control frame closes the
   sidecar rather than being guessed at.
 - Streams are passive. A reader that stops calling `recv` stops the

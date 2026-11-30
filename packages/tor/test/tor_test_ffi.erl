@@ -3,7 +3,7 @@
 %% `src` has its own shim.
 -module(tor_test_ffi).
 
--export([write_script/2, getenv/1, make_scratch_dir/0, remove_dir/1, pid_alive/1, kill_nine/1,
+-export([write_script/2, getenv/1, read_file/1, make_scratch_dir/0, remove_dir/1, pid_alive/1, kill_nine/1,
          monotonic_ms/0, rss_kb/1, file_size/1, start_echo/0, start_sink/0,
          drain_sink/1]).
 
@@ -19,6 +19,12 @@ getenv(Name) ->
     case os:getenv(binary_to_list(Name)) of
         false -> {error, nil};
         Value -> {ok, list_to_binary(Value)}
+    end.
+
+read_file(Path) ->
+    case file:read_file(binary_to_list(Path)) of
+        {ok, Bytes} -> {ok, Bytes};
+        {error, _} -> {error, nil}
     end.
 
 %% A short path under /tmp: a unix socket path is limited to about 100
