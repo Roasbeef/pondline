@@ -520,9 +520,16 @@ SHA-256("Pondline_IntroPow_v1" || queue id (16) || challenge (32)
 has at least `difficulty` leading zero bits. It binds the queue, a
 mailbox-issued challenge and the request's exact bytes, so work cannot be
 precomputed before the challenge exists, moved to another queue, or
-reused for another request. A retried append sends the same request
-under the same envelope identifier. The mailbox looks for a stored
-envelope before it checks the rate or the proof, so a retry whose first
+reused for another request. `IntroAppend` carries no envelope
+identifier. A proof does not bind one, so a chosen identifier would let
+one proof admit the same request many times. The mailbox uses the first
+16 bytes of the request's SHA-256 instead. A short deadline would allow
+the same reuse once the envelope was swept, so the row that the hourly
+rate counts also holds the full digest and outlives the envelope. Its
+window, one hour, is longer than the two epochs (20 minutes) in which a
+proof can be spent. A retried append sends the same request. The mailbox
+looks for a stored envelope or such a row before it checks the rate or
+the proof, so a retry whose first
 answer was lost is answered as before even after its challenge expired,
 and it is admitted once (§6.4). If nothing was stored and the challenge
 has expired, the requester solves a new one for the same request bytes;
