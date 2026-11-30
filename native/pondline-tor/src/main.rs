@@ -11,8 +11,9 @@
 //! - Control frames on stdin and stdout (`frame`): bootstrap, host an onion
 //!   service, shut down, and the replies and status events.
 //! - A Unix socket, `<state-dir>/connect.sock`, for outbound onion streams
-//!   (`connect`), and loopback TCP to a local port for inbound ones
-//!   (`host`).
+//!   (`connect`) and, unless `--no-exit-streams` is given, exit streams for
+//!   name resolution (`exit`), and loopback TCP to a local port for inbound
+//!   onion streams (`host`).
 //!
 //! Stdout belongs to the frame channel, so every diagnostic goes to stderr,
 //! and none of them includes a key, an onion address or a stream payload.
@@ -23,6 +24,7 @@
 //! directory, which is built to be restarted from.
 
 mod connect;
+mod exit;
 mod frame;
 mod host;
 
@@ -36,6 +38,7 @@ use tokio::io::{stdin, stdout};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
+use exit::ExitPolicy;
 use frame::{read_frame, write_frame, Event, FailCode, FrameError, Request};
 
 /// How many events may wait for the stdout writer. Events beyond this wait
@@ -60,12 +63,26 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Parses `--state-dir <dir>`, the only option. Secrets never come from the
-/// command line, which other users can read in the process table.
-fn state_dir_arg() -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next(), args.next()) {
-        (Some("--state-dir"), Some(dir), None) => Some(PathBuf::from(dir)),
+/// What the command line asked for.
+struct Args {
+    state_dir: PathBuf,
+    exit: ExitPolicy,
+}
+
+/// Parses `--state-dir <dir>` and the optional `--no-exit-streams`. Secrets
+/// never come from the command line, which other users can read in the
+/// process table, and neither option is one.
+fn parse_args() -> Option<Args> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [flag, dir] if flag == "--state-dir" => Some(Args {
+            state_dir: PathBuf::from(dir),
+            exit: ExitPolicy::Allowed,
+        }),
+        [flag, dir, off] if flag == "--state-dir" && off == "--no-exit-streams" => Some(Args {
+            state_dir: PathBuf::from(dir),
+            exit: ExitPolicy::Refused,
+        }),
         _ => None,
     }
 }
@@ -187,8 +204,8 @@ async fn main() -> ExitCode {
     // error is that a provider is already installed, which is fine.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let Some(state_dir) = state_dir_arg() else {
-        eprintln!("usage: pondline-tor --state-dir <dir>");
+    let Some(Args { state_dir, exit }) = parse_args() else {
+        eprintln!("usage: pondline-tor --state-dir <dir> [--no-exit-streams]");
         return ExitCode::from(EXIT_SETUP);
     };
     if let Err(e) = private_dir(&state_dir) {
@@ -214,7 +231,7 @@ async fn main() -> ExitCode {
     let (events, receiver) = mpsc::channel(EVENT_QUEUE);
     tokio::spawn(write_events(receiver));
     tokio::spawn(connect::accept_loop(
-        connect::Outbound::new(client.clone()),
+        connect::Outbound::new(client.clone(), exit),
         listener,
     ));
 
