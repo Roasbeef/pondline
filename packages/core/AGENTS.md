@@ -57,6 +57,9 @@ cryptographer has reviewed this code.
   ADR-017's named daemon adds `max_published_names` (8),
   `max_auto_approvals` (16 for each name in `auto_approval_seconds`,
   86 400) and `auto_approval_budget` (10 messages).
+  ADR-017's requester adds `intro_request_seconds` (the invitation window
+  less `retention_slack_seconds`) and `max_intro_proofs` (8 for each
+  request).
 - `core/tlv`: a BOLT #1 TLV codec (BigSize, `parse`/`Stream`, a `use`-style
   `Decoder` with `required`/`optional`/`run`, field codecs, `Builder`).
   Canonical by construction.

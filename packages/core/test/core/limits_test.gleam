@@ -73,3 +73,11 @@ pub fn the_key_overlap_covers_the_latest_deadline_test() {
   assert limits.intro_key_overlap_seconds
     >= limits.max_name_record_ttl_seconds + latest_deadline
 }
+
+/// An outgoing request leaves exactly the clock slack below the window, so
+/// its longest deadline is still inside what a named daemon accepts.
+pub fn an_outgoing_request_leaves_room_for_a_fast_clock_test() {
+  assert limits.intro_request_seconds
+    == limits.invitation_window_seconds - limits.retention_slack_seconds
+  assert limits.max_intro_proofs > 1
+}

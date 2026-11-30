@@ -340,6 +340,23 @@ pub const max_intro_pow_bits = 28
 /// mailbox accepts the current epoch's challenge and the previous one's.
 pub const intro_challenge_seconds = 600
 
+/// How long an outgoing intro request lives (23 hours): the invitation
+/// window less `retention_slack_seconds`. Its invitation, the deadline
+/// sealed inside it and the retention it asks for all end then, by the
+/// requester's clock. The intro mailbox allows no deadline more than the
+/// invitation window ahead of its own clock, so the missing hour is how far
+/// ahead a requester's clock may be (ADR-008, ADR-017). The named daemon
+/// allows an hour more than the window.
+pub const intro_request_seconds = 82_800
+
+/// How many proofs of work one outgoing intro request may have solved for
+/// it (8), counted durably before each one starts. A mailbox that refuses
+/// every proof therefore costs a bounded amount of work, however often the
+/// daemon restarts: at the highest difficulty, 8 proofs are 2^31 hashes on
+/// average. An honest mailbox needs one, and another only if its first
+/// challenge expired before the request arrived.
+pub const max_intro_proofs = 8
+
 /// How many postage offers one intro queue makes, at most one of each kind
 /// (ADR-017). Proof of work is the only kind there is. L402, MPP charges
 /// and MPP sessions may each need one, which would make four, and the other
