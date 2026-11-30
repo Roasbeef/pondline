@@ -826,15 +826,39 @@ slot still applies.
   **An approval names one exact change.** `--accept-change ID` replaces
   `--accept-key-change`. A flag without a value cannot say which change
   the operator saw. The identifier is the whole SHA-256, in hex, of the
-  change's canonical text. That text holds the old pin with its date and
-  the new record with who vouched for it. When approval is needed,
+  change's canonical text. That text has eight lines, joined by line
+  feeds with none at the end: `pin-change-v1`, the name, the old record,
+  who vouched for it, the old pin's date in Unix seconds, its revision,
+  the new record, and who vouches for that. No field can contain a line
+  feed, so the text has only one reading. When approval is needed,
   nothing is sent, and the command shows both records, every cause and
   the identifier. To approve, the operator repeats the request with the
   identifier. The daemon looks the name up again, and the identifier
   must match the change that lookup finds. Otherwise nothing is sent,
   and the new change is shown with its own identifier. No pending
   approval is stored, so no other request can replace what the operator
-  saw. The pin is replaced only if it is still the one in the change. An
+  saw. The pin is replaced only if it is still the one in the change.
+
+  **A pin has a revision.** It starts at 1 and goes up by one each time
+  the pin is replaced. Dates are whole seconds and a clock can be set
+  back, so a pin that moves away and back can have its old contents and
+  date again. Without a revision, an old identifier would match again
+  and an old write would pass the comparison. The store compares the
+  whole pin, revision included. It writes the new pin in the transaction
+  that commits the request to be sealed to it. When the record has not
+  changed, the same transaction still compares the stored pin. Deleting
+  a pin starts again at revision 1, and restoring a backup brings back
+  an old one. After either, an old identifier can match only if every
+  field in its text, including the date, is the same again. This is
+  accepted.
+
+  **An approved request can be lost between its commit and its send.**
+  The pin has then changed, so repeating the command with the same
+  identifier is the error for an identifier that is not needed. That
+  error must tell the operator to look for the existing request first,
+  so that it is not sent twice. The identifier must come only from what
+  the operator typed, and never from the change that a lookup found. An
+  end-to-end test must show that a first lookup cannot approve itself. An
   identifier given when no change needs approval is an error, and
   nothing is sent. The operator should confirm a change with the name's
   owner some other way. Going back from a mistaken approval is another
