@@ -621,7 +621,13 @@ commit that stores it until it is `Approved` (the redemption has begun),
 is keyed by the ticket's locator, so a request that arrives twice is one
 request, and the move from `Pending` to `Approved` commits before the
 first `GetBlob`, so a crash during redemption resumes it rather than
-asking the operator again.
+asking the operator again. Only a `Pending` request expires by the
+clock. Once `Approved`, a request ends only by redemption's own outcome:
+the relationship may already exist when the deadline passes, and a sweep
+that expired it would contradict a live contact. An expired ticket is
+still refused by the accept path's own deadline check. A permanent
+failure of redemption ends the request, and a retryable one leaves it
+`Approved`.
 
 **What the ProVerif model established** (`formal/crypto/intro.pv.in`,
 `docs/formal/crypto.md`, "Named intro requests"). The claim that a

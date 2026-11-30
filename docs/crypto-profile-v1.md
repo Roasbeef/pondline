@@ -693,8 +693,10 @@ prefix    = key_hash[0:8]
 ```
 
 The named daemon draws both key pairs from the CSPRNG and holds the
-private halves; one key serves one name. The encapsulation key is checked
-as FIPS 203 §7.2 requires before the document is published or used.
+private halves; one key serves one name. Decoding a document checks its
+length and version only. FIPS 203 §7.2's check of the encapsulation key is
+made by the encapsulation itself (OpenSSL's, through OTP), so a key that
+fails it makes the seal fail and no request is produced.
 
 ### Seal
 
@@ -751,7 +753,10 @@ plaintext = len(ticket) (1) || ticket || deadline (8, big-endian unix seconds)
 The ticket is at most `max_ticket_bytes` (192) and the description at
 most `max_description_bytes` (256), so the plaintext before padding is at
 most 459 bytes and always pads to 512. Every request is one length, which
-keeps the description's length from the mailbox.
+keeps the description's length from the mailbox. The description is
+bytes with no required encoding, and the opener does not check that it
+is UTF-8. It is a stranger's text, so whatever shows it to an operator
+must escape it.
 
 ### Open
 
