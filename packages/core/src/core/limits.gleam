@@ -277,6 +277,27 @@ pub const max_dnssec_zones = 8
 /// signatures and make the verifier try them all (CVE-2023-50387).
 pub const max_dnssec_verifications = 64
 
+/// The largest DNS response the resolver client reads (16 KiB, ADR-017).
+/// DNS over TCP allows 64 KiB. A response that is any use holds one RRset of
+/// one chain, and the largest whole chain captured on 2026-11-29 is 4 KiB,
+/// so this is four times a whole chain. A length prefix above it is refused
+/// before any of the message is read.
+pub const max_dns_message_bytes = 16_384
+
+/// The most records the resolver client decodes from one DNS answer (64).
+/// An answer is one RRset and its signatures. The largest captured one has
+/// 5 records, so 64 leaves room for a key rollover. Every record decoded
+/// costs at most one name expansion of 255 bytes and one signer, and a
+/// count above this is refused before the first record is read.
+pub const max_dns_answer_records = 64
+
+/// The most compression pointers followed in reading one DNS name (10).
+/// Each pointer must also point strictly before the part of the name it
+/// was reached from, so a loop is impossible; this bounds the cost of a
+/// long chain of pointers that all point backwards. Real servers use one
+/// pointer, or two, for a name.
+pub const max_dns_name_pointers = 10
+
 /// The least proof-of-work difficulty a mailbox may ask of an intro
 /// append, in leading zero bits (ADR-017).
 pub const min_intro_pow_bits = 16

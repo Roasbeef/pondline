@@ -242,6 +242,18 @@ cryptographer has reviewed this code.
   than `limits.max_dnssec_zones` zones, and a DS signed by its own zone.
   Its tests use chains captured from live DNS
   (`fixtures/capture_chain.py`) and chains signed with fresh Ed25519 keys.
+- `core/dns` (ADR-017): the pure half of the resolver client, in two
+  modules. `message` encodes a query (RD and DO set, under a `QueryId` made
+  from two random bytes), frames it for TCP (`frame`, `new_framer`, `feed`)
+  and decodes a response to one question. It follows compression pointers,
+  which `core/dnssec/wire` refuses. Only an answer's owner name is ever
+  expanded. Each record is then rebuilt without compression and read by
+  `wire.decode`, which refuses a compressed RRSIG signer. `assembly` is the
+  conversation as a step function: `start`, then `feed(assembly, response,
+  next_id)`, which returns `Ask(assembly, query)`, `Assembled(chain)` or a
+  `Stop`. Nothing it returns has been verified, and no `Stop` proves
+  anything about the name. Both are tested against raw responses from
+  1.1.1.1 and 9.9.9.9 (`test/core/dns/fixtures/capture_responses.py`).
 
 ## Relationships
 
@@ -268,6 +280,20 @@ None. `core` sends no messages and owns no processes.
   (`test/core/mailbox/codec_test.gleam`).
 - Every `core/http1` bound is exact, and any chunking of a response parses
   identically (`test/core/http1_test.gleam`).
+- A DNS name cannot loop. A compression pointer must target an offset
+  before the start of the run of labels it was reached from, and not merely
+  before itself, so the targets strictly decrease.
+  `limits.max_dns_name_pointers`, `limits.max_dns_answer_records` and
+  `limits.max_dns_message_bytes` bound the rest. The authority and
+  additional sections are walked without following a pointer, and the OPT
+  record's extended response code counts (`test/core/dns/message_test.gleam`,
+  which also bounds the worst response by reductions).
+- A hostile resolver cannot keep `core/dns/assembly` asking. A signer only
+  ever chooses a suffix of the owner name the caller gave, every step goes
+  to a shorter name, and the last zone allowed must be the root. That makes
+  16 queries at most, and no resolver bytes are ever sent back. The chain's
+  size is checked after every answer. Each hostile case in
+  `test/core/dns/assembly_test.gleam` asserts its exact number of queries.
 - A ratchet state is never changed by `encrypt` or `decrypt`; a failed
   decrypt consumes nothing, and a key is spent exactly when the caller
   keeps the returned state (spec §5.3). Encryption is deterministic in the
