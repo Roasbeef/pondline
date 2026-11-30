@@ -547,8 +547,8 @@ epoch     = floor(unix time / intro_challenge_seconds)
 ```
 
 The mailbox keeps no per-challenge state, so fetching challenges costs it
-one HMAC and cannot fill a table. The response is a fixed size whatever
-is asked, the request carries nothing the mailbox echoes, and every
+one HMAC and cannot fill a table. For one set of offers, a successful response is
+the same size whether there are one or two documents, the request carries nothing the mailbox echoes, and every
 operation reaches it over an onion service where no source address can be
 forged, so nothing here can be turned on a third party. `mailbox_secret`
 is 32 bytes from the CSPRNG, kept in the mailbox's store and rotated
@@ -729,11 +729,13 @@ open, and the first replaces part of it.
   and budget are stored with `Approved`, so a redemption resumed after a
   crash uses what the operator chose.
 
-**Postage is an interface, and L402 is an optional method added later.**
-Proof of work is the only method built now. A mailbox will be able to
-offer L402 as well, or instead, and neither a mailbox nor a requester
-needs a Lightning node unless its operator turns that on. These rules let
-L402 be added without changing the intro messages again:
+**Postage is an interface, and L402 and MPP are optional methods.**
+Proof of work is built first. A mailbox will be able to offer L402, or
+MPP (the Machine Payments Protocol), as well as proof of work or instead
+of it. Neither a mailbox nor a requester needs a Lightning node unless
+its operator turns a paid method on. The protocol code will come from
+Stoa, a separate library. These rules let both be added without changing
+the intro messages again:
 
 - **The mailbox lists what it accepts.** `GetIntroKey` answers a list of
   *offers*, each with a kind, a length and a body. The proof-of-work offer
@@ -742,9 +744,29 @@ L402 be added without changing the intro messages again:
   and reports an error if there is none. An unknown offer grants nothing.
 - **Each offer has a matching admission.** `IntroAppend` carries one
   admission of one kind, and a mailbox accepts only the kinds that the
-  queue offers. Any valid one admits the request. A kind the mailbox does
-  not know, or that the queue does not offer, is `BadAdmission`. It is not
-  `Malformed`, because the message itself is well formed.
+  queue offers. Any valid one admits the request. A well-formed admission
+  of a kind the mailbox does not know, or that the queue does not offer,
+  is `BadAdmission`. It is not `Malformed`, because the message itself is
+  well formed. A known kind with a malformed body is `Malformed`, even if
+  the queue does not offer that kind.
+- **The list has at least one offer and at most one of each kind.** An
+  empty list could admit nothing, and nothing says which of two offers of
+  one kind to use. A method with several prices puts them in one body.
+  The order of the list means nothing. Kind 0 is never assigned, and
+  kind 1 is proof of work. A v1 decoder drops the body of a kind that it
+  does not know. For an admission it drops the kind as well, so a paid
+  credential that it cannot use never reaches a log or the database.
+- **The limits are hard to raise.** A requester refuses the whole answer
+  if it has too many offers or one that is too long, even if it could
+  have used another. The limits therefore leave room now
+  (`max_intro_offers`, `max_intro_offer_bytes` and
+  `max_intro_admission_bytes`). There may be four kinds already: proof of
+  work, L402, and MPP charges and sessions. MPP requires servers to
+  handle credentials of at least 4 KB. The paid admission ADR must check
+  its real formats against these limits.
+- **A queue's kind does not depend on its postage.** A queue that offers
+  only a paid method has no difficulty to store, so the schema does not
+  require one.
 - **Each method is a variant, in one module on each side.** A mailbox
   module makes the offers and judges the admissions. A daemon module turns
   an offer and the operator's policy into an admission. Nothing else names
@@ -763,8 +785,13 @@ L402 be added without changing the intro messages again:
   names the methods it may use, and for a paid method the most it may
   spend on one request. The default allows proof of work alone.
 
-Adding L402 needs its own ADR. That ADR covers the Lightning connection,
-the invoice request, what a credential binds, how a spent payment is
-remembered, what happens to a payment that arrives after a limit is
-reached, and payer privacy, which is still open. Until L402 is built, the
-warning above about one sender taking every slot still applies.
+Adding the paid methods needs its own ADR. That ADR covers the Lightning
+connection, the invoice request, what a credential binds, how a spent
+payment is remembered and for how long, what happens to a payment that
+arrives after a limit is reached, and payer privacy, which is still open.
+Once a kind is known, its credential is no longer dropped on decoding, so
+it must be a `Secret` from the decoder onwards. MPP requires TLS, and an
+onion service is not TLS. The ADR must either use a protected HTTP
+endpoint or define Pondline's own binding and not call it MPP. Until a
+paid method is built, the warning above about one sender taking every
+slot still applies.

@@ -13,6 +13,7 @@ import core/envelope
 import core/id
 import core/intro_pow
 import core/limits
+import core/mailbox/codec
 import core/mailbox/protocol.{IntroKeys}
 import core/secret
 import core/time.{Instant}
@@ -22,14 +23,15 @@ import gleam/option.{None, Some}
 import gleam/string
 import mailbox.{StatusHuman, StatusJson}
 import mailbox/intro_support.{
-  append, bare_queue, bytes_of, count, execute, key, qa, qb, request, with_intro,
+  append, bare_queue, bytes_of, count, execute, key, qa, qb, request, unfamiliar,
+  with_intro,
 }
+import mailbox/postage
 import mailbox/schema
 import mailbox/service
 import mailbox/store
 import mailbox/support.{cap, eid, now, padded, qid}
 import primitives
-import sqlight
 
 const unauthorized = protocol.Refused(protocol.Unauthorized)
 
@@ -116,17 +118,15 @@ pub fn creating_an_intro_queue_is_idempotent_test() {
 pub fn the_difficulty_is_stored_with_the_queue_test() {
   use db, path, provision <- bare_queue
   let assert Ok(Some(record)) = store.queue_by_id(db, qa())
-  assert record.kind == store.Intro(limits.intro_pow_bits)
+  assert record.kind == store.Intro(postage.default_policy())
+  assert postage.to_stored(postage.default_policy())
+    == Some(limits.intro_pow_bits)
 
   let _ = intro_support.put_keys(db, qa(), IntroKeys(key(1), None))
-  let assert protocol.IntroKeyServed(difficulty:, ..) =
-    serve(db, protocol.GetIntroKey(qa()))
-  assert difficulty == limits.intro_pow_bits
+  assert intro_support.offered(db, now, qa()).1 == limits.intro_pow_bits
 
   intro_support.set_difficulty(path, qa(), 17)
-  let assert protocol.IntroKeyServed(difficulty:, ..) =
-    serve(db, protocol.GetIntroKey(qa()))
-  assert difficulty == 17
+  assert intro_support.offered(db, now, qa()).1 == 17
   assert intro_support.create(db, provision, qa())
     == protocol.QueueCreated(qa())
 }
@@ -176,26 +176,160 @@ pub fn a_short_secret_rolls_the_creation_back_test() {
   assert serve(db, asked) == protocol.QueueCreated(qa())
 }
 
-/// The schema itself refuses an intro queue with an append hash, and an
-/// ordinary queue without one.
-pub fn the_schema_ties_the_kind_to_the_append_hash_test() {
-  use _, path, _ <- bare_queue
-  let assert Ok(other) = sqlight.open(path)
-  let try = fn(append_hash, difficulty) {
-    sqlight.exec(
-      "INSERT INTO queues VALUES (x'01', x'02', "
-        <> append_hash
-        <> ", x'04', 0, 0, 0, "
-        <> difficulty
-        <> ")",
-      on: other,
-    )
-  }
+/// Whether the schema accepts a new queue with these columns.
+fn accepts_queue(
+  path: String,
+  kind: String,
+  append_hash: String,
+  difficulty: String,
+) -> Bool {
+  intro_support.accepts(
+    path,
+    "BEGIN; INSERT INTO queues (queue_id, read_hash, append_hash, admin_hash, created_at, bytes_used, capacity, kind, intro_difficulty) VALUES (x'01', x'02', "
+      <> append_hash
+      <> ", x'04', 0, 0, 0, "
+      <> kind
+      <> ", "
+      <> difficulty
+      <> "); ROLLBACK",
+  )
+}
 
-  let assert Error(_) = try("x'03'", "20")
-  let assert Error(_) = try("x''", "NULL")
-  assert try("x''", "20") == Ok(Nil)
-  let assert Ok(Nil) = sqlight.close(other)
+/// The schema knows two kinds of queue, 0 and 1, and every row has one. Only
+/// the kind's own checks can refuse the rows here.
+pub fn the_schema_knows_two_kinds_test() {
+  use _, path, _ <- bare_queue
+
+  assert accepts_queue(path, "0", "x'03'", "NULL")
+  assert accepts_queue(path, "1", "x''", "NULL")
+  assert !accepts_queue(path, "2", "x'03'", "NULL")
+  assert !accepts_queue(path, "-1", "x'03'", "NULL")
+  assert !accepts_queue(path, "NULL", "x'03'", "NULL")
+}
+
+/// The schema refuses an ordinary queue without an append hash and an intro
+/// queue with one, when it is inserted or changed. An intro queue that does
+/// not offer proof of work is stored with no difficulty, and it cannot be
+/// given a hash, or an ordinary queue made one by losing its own.
+pub fn the_schema_ties_the_kind_to_the_append_hash_test() {
+  use _, path, _ <- intro_support.with_ordinary
+  let change = intro_support.accepts(path, _)
+
+  assert !accepts_queue(path, "0", "x''", "NULL")
+  assert !accepts_queue(path, "1", "x'03'", "NULL")
+  assert !accepts_queue(path, "1", "x'03'", "20")
+
+  assert change("UPDATE queues SET intro_difficulty = NULL WHERE kind = 1")
+  assert !change("UPDATE queues SET append_hash = x'03' WHERE kind = 1")
+  assert !change("UPDATE queues SET append_hash = x'' WHERE kind = 0")
+  assert !change("UPDATE queues SET kind = 0 WHERE kind = 1")
+  assert !change("UPDATE queues SET kind = 1 WHERE kind = 0")
+}
+
+/// The schema refuses a postage setting on an ordinary queue, when it is
+/// inserted or changed. An intro queue may have one or not.
+pub fn the_schema_keeps_postage_off_ordinary_queues_test() {
+  use _, path, _ <- intro_support.with_ordinary
+  let change = intro_support.accepts(path, _)
+
+  assert accepts_queue(path, "1", "x''", "20")
+  assert accepts_queue(path, "1", "x''", "NULL")
+  assert accepts_queue(path, "0", "x'03'", "NULL")
+  assert !accepts_queue(path, "0", "x'03'", "20")
+  assert !change("UPDATE queues SET intro_difficulty = 20 WHERE kind = 0")
+}
+
+/// Every request that names queue A, each authorized as far as it can be.
+fn requests_to_a() -> List(protocol.Request) {
+  let assert Ok(blob) = id.from_bytes(<<5:128>>)
+
+  [
+    protocol.GetIntroKey(qa()),
+    intro_support.intro_append(unfamiliar(1, later(60))),
+    protocol.PutIntroKey(qa(), admin: cap(73), keys: IntroKeys(key(9), None)),
+    protocol.Append(
+      queue: qa(),
+      append: cap(73),
+      envelope: eid(1),
+      retention_deadline: later(60),
+      ciphertext: padded(1),
+    ),
+    protocol.PutBlob(
+      queue: qa(),
+      admin: cap(73),
+      blob:,
+      retrieve: cap(6),
+      retention_deadline: later(60),
+      sealed: <<1>>,
+    ),
+    protocol.Fetch(
+      queue: qa(),
+      read: cap(71),
+      wait_seconds: 0,
+      max_envelopes: 1,
+    ),
+    protocol.Ack(queue: qa(), read: cap(71), envelopes: [eid(1)]),
+    protocol.DeleteQueue(queue: qa(), admin: cap(73)),
+  ]
+}
+
+/// Checks that queue A is damage: the store says so, every request to it is
+/// `Unavailable`, a repeated creation included, and nothing is written. The
+/// other queues are not affected.
+fn is_corrupt(db: store.Store, path: String, provision) -> Nil {
+  let unavailable = protocol.Refused(protocol.Unavailable)
+  let assert Error(store.Corrupt(_)) = store.queue_by_id(db, qa())
+
+  list.each(requests_to_a(), fn(asked) {
+    assert serve(db, asked) == unavailable
+  })
+  assert intro_support.create(db, provision, qa()) == unavailable
+  assert count(path, "SELECT count(*) FROM queues WHERE kind = 1") == 2
+  assert intro_support.inserted(path) == 0
+
+  let assert protocol.IntroKeyServed(..) = serve(db, protocol.GetIntroKey(qb()))
+  assert support.batch_ids(support.fetch(db, 1)) == []
+}
+
+/// An intro queue stored with no postage is damage, because this build
+/// always stores a difficulty. It is never an ordinary queue, a free one or
+/// one at the default difficulty: a proof that meets the difficulty the
+/// queue had before is `Unavailable` as well. Storing the difficulty again repairs it.
+pub fn an_intro_queue_with_no_policy_is_corrupt_test() {
+  use db, path, provision <- intro_support.with_ordinary
+  let asked = request(1, later(60), intro_support.prove(db, now, qa(), 1))
+  execute(
+    path,
+    "UPDATE queues SET intro_difficulty = NULL WHERE kind = 1 AND queue_id = "
+      <> intro_support.sql_id(qa()),
+  )
+
+  assert postage.from_stored(None) == Error(Nil)
+  is_corrupt(db, path, provision)
+  assert append(db, now, asked) == protocol.Refused(protocol.Unavailable)
+
+  intro_support.set_difficulty(path, qa(), limits.min_intro_pow_bits)
+  let assert protocol.Appended(_) = append(db, now, asked)
+}
+
+/// A stored difficulty just outside the range `intro_pow` accepts, or far
+/// outside it, is damage too, and its queue is never offered. Both ends of
+/// the range are served.
+pub fn a_stored_difficulty_out_of_range_is_corrupt_test() {
+  use db, path, provision <- intro_support.with_ordinary
+  let least = limits.min_intro_pow_bits
+  let most = limits.max_intro_pow_bits
+
+  list.each([least - 1, most + 1, 0, -1, 256], fn(bits) {
+    intro_support.set_difficulty(path, qa(), bits)
+    assert postage.from_stored(Some(bits)) == Error(Nil)
+    is_corrupt(db, path, provision)
+  })
+
+  list.each([least, most], fn(bits) {
+    intro_support.set_difficulty(path, qa(), bits)
+    assert intro_support.offered(db, now, qa()).1 == bits
+  })
 }
 
 // -------------------------------------------------------------------- keys
@@ -376,10 +510,6 @@ pub fn a_proof_must_meet_the_queues_difficulty_test() {
   intro_support.set_difficulty(path, qa(), limits.max_intro_pow_bits)
   assert append(db, now, asked) == bad_admission
 
-  // A stored difficulty out of range admits nothing, not everything.
-  intro_support.set_difficulty(path, qa(), 0)
-  assert append(db, now, asked) == bad_admission
-
   intro_support.set_difficulty(path, qa(), limits.min_intro_pow_bits)
   let assert protocol.Appended(_) = append(db, now, asked)
 }
@@ -463,8 +593,17 @@ type Broken {
     known: Fault,
     room: Fault,
     deadline: Fault,
-    proof: Fault,
+    postage: Postage,
   )
+}
+
+/// What the append's admission is.
+type Postage {
+  Valid
+  Invalid
+
+  /// Of a kind this build does not know.
+  Unfamiliar
 }
 
 /// Whether a rule holds. For `known`, `Held` means the request is new and
@@ -477,7 +616,9 @@ type Fault {
 /// The answer is always for the first rule broken, over every combination
 /// of broken rules: the length, then whether the queue is open, then
 /// whether the request is already known, which answers the first receipt,
-/// then room, then the deadline, then the proof.
+/// then room, then the deadline, then the postage. An admission of an
+/// unknown kind is judged in the same place as an invalid proof, so it
+/// never hides an earlier answer.
 pub fn the_first_broken_rule_answers_test() {
   use db, path <- with_intro
 
@@ -496,10 +637,10 @@ pub fn the_first_broken_rule_answers_test() {
     use known <- list.flat_map([Held, Failed])
     use room <- list.flat_map([Held, Failed])
     use deadline <- list.flat_map([Failed, Held])
-    use proof <- list.map([Failed, Held])
-    Broken(size:, queue:, known:, room:, deadline:, proof:)
+    use postage <- list.map([Unfamiliar, Invalid, Valid])
+    Broken(size:, queue:, known:, room:, deadline:, postage:)
   }
-  assert list.length(cases) == 64
+  assert list.length(cases) == 96
 
   list.each(cases, fn(broken) {
     let queue = case broken.queue, broken.room {
@@ -519,10 +660,11 @@ pub fn the_first_broken_rule_answers_test() {
       Failed -> now
       Held -> later(60)
     }
-    let nonce = case broken.proof, broken.room {
-      Failed, _ -> <<0:64>>
-      Held, Failed -> good_b
-      Held, Held -> good_a
+    let admission = case broken.postage, broken.room {
+      Unfamiliar, _ -> protocol.UnknownAdmission
+      Invalid, _ -> protocol.ProofOfWork(<<0:64>>)
+      Valid, Failed -> protocol.ProofOfWork(good_b)
+      Valid, Held -> protocol.ProofOfWork(good_a)
     }
 
     let expected = case broken {
@@ -532,8 +674,9 @@ pub fn the_first_broken_rule_answers_test() {
       Broken(known: Failed, room: Held, ..) -> known_a
       Broken(room: Failed, ..) -> quota
       Broken(deadline: Failed, ..) -> bad_deadline
-      Broken(proof: Failed, ..) -> bad_admission
-      Broken(proof: Held, ..) -> {
+      Broken(postage: Unfamiliar, ..) | Broken(postage: Invalid, ..) ->
+        bad_admission
+      Broken(postage: Valid, ..) -> {
         // Nothing is broken, so this one request is stored.
         intro_support.receipt(queue, 2, deadline)
       }
@@ -542,7 +685,11 @@ pub fn the_first_broken_rule_answers_test() {
     // The one case that stores a request is undone, so that every other
     // case finds the fixture as it was.
     let answer =
-      append(db, now, intro_support.Request(queue:, bytes:, deadline:, nonce:))
+      append(
+        db,
+        now,
+        intro_support.Request(queue:, bytes:, deadline:, admission:),
+      )
     assert answer == expected
 
     let is_stored =
@@ -553,7 +700,7 @@ pub fn the_first_broken_rule_answers_test() {
         known: Held,
         room: Held,
         deadline: Held,
-        proof: Held,
+        postage: Valid,
       )
     case is_stored {
       True -> {
@@ -574,6 +721,88 @@ pub fn a_full_queue_is_told_before_its_deadline_and_proof_are_judged_test() {
   intro_support.pending(db, qa(), 256, later(60))
 
   assert append(db, now, request(1, now, <<0:64>>)) == quota
+  assert append(db, now, unfamiliar(1, now)) == quota
+}
+
+// ----------------------------------------------------------------- postage
+
+/// An admission of a kind this build does not know admits nothing, stores
+/// nothing and never counts against the rate, however often it is sent. The
+/// request it came with can still be admitted by a proof.
+pub fn an_unknown_admission_stores_and_counts_nothing_test() {
+  use db, path <- with_intro
+  intro_support.admitted_rows(db, qa(), now, 59)
+
+  list.each(support.upto(1, 100), fn(_) {
+    assert append(db, now, unfamiliar(1, later(60))) == bad_admission
+  })
+  assert count(path, "SELECT count(*) FROM intro_admissions") == 59
+  assert intro_support.inserted(path) == 0
+  let assert Ok(Some(record)) = store.queue_by_id(db, qa())
+  assert record.bytes_used == 0
+
+  let assert protocol.Appended(_) =
+    intro_support.admit(db, now, qa(), 1, later(60))
+}
+
+/// Only step 6 pays for postage. A new request with a bad proof costs two
+/// HMACs and two proof hashes beside the one hash of the request. With an
+/// admission of an unknown kind it costs only the hash of the request, and
+/// so does a known request, a full queue and a bad deadline, even with a
+/// proof to check.
+pub fn postage_costs_nothing_before_its_turn_test() {
+  use db, _ <- with_intro
+  let first = intro_support.admit(db, now, qa(), 1, later(60))
+  intro_support.admitted_rows(db, qb(), now, 60)
+  let cost = fn(asked) {
+    intro_support.crypto_calls(fn() { append(db, now, asked) })
+  }
+  let bad = request(2, later(60), <<0:64>>)
+
+  assert cost(bad) == #(bad_admission, 3, 2)
+  assert cost(unfamiliar(2, later(60))) == #(bad_admission, 1, 0)
+
+  assert cost(request(1, later(60), <<0:64>>)) == #(first, 1, 0)
+  assert cost(unfamiliar(1, later(60))) == #(first, 1, 0)
+  assert cost(intro_support.Request(..bad, queue: qb())) == #(quota, 1, 0)
+  assert cost(request(2, now, <<0:64>>)) == #(bad_deadline, 1, 0)
+  assert cost(intro_support.Request(..bad, queue: qid(404)))
+    == #(unauthorized, 1, 0)
+}
+
+/// The policy that judges an admission is read in the append's own
+/// transaction. The fault hook runs just before that transaction begins, so
+/// it stands in for another writer: it raises the difficulty there, and a
+/// proof that met the old one is refused.
+pub fn postage_is_judged_inside_the_transaction_test() {
+  use db, path <- with_intro
+  let asked = request(1, later(60), intro_support.prove(db, now, qa(), 1))
+  let raise = fn() {
+    intro_support.set_difficulty(path, qa(), limits.max_intro_pow_bits)
+    store.Proceed
+  }
+  let assert Ok(raced) = store.open_with(path, Some(raise))
+
+  assert append(raced, now, asked) == bad_admission
+  let assert Ok(Nil) = store.close(raced)
+
+  // The same proof is good under the difficulty it was made for.
+  intro_support.set_difficulty(path, qa(), limits.min_intro_pow_bits)
+  let assert protocol.Appended(_) = append(db, now, asked)
+}
+
+/// The answer to `GetIntroKey` is one size for one document and for two.
+pub fn the_answer_is_one_size_test() {
+  use db, _ <- with_intro
+  let size = fn() {
+    serve(db, protocol.GetIntroKey(qa()))
+    |> codec.encode_response
+    |> bit_array.byte_size
+  }
+  let one = size()
+
+  let _ = intro_support.put_keys(db, qa(), IntroKeys(key(2), Some(key(1))))
+  assert size() == one
 }
 
 // ------------------------------------------------------------------ bounds
@@ -989,6 +1218,12 @@ pub fn a_schema_three_database_is_upgraded_with_its_data_test() {
   assert settings.user_version == 4
 
   // Each row is still there, by what the mailbox answers from it.
+  // The old queue was given the ordinary kind, and no postage.
+  assert count(
+      path,
+      "SELECT count(*) FROM queues WHERE kind = 0 AND intro_difficulty IS NULL",
+    )
+    == 1
   let assert Ok(Some(record)) = store.queue_by_id(db, qid(1))
   assert record
     == store.QueueRecord(
@@ -1018,6 +1253,17 @@ pub fn a_schema_three_database_is_upgraded_with_its_data_test() {
   let assert protocol.Appended(_) =
     intro_support.admit(db, now, qa(), 1, later(60))
   assert count(path, "SELECT count(*) FROM pragma_foreign_key_check") == 0
+  assert count(path, "SELECT count(*) FROM queues WHERE kind = 1") == 1
+
+  // The checks hold for the upgraded row as for a new one.
+  assert !intro_support.accepts(
+    path,
+    "UPDATE queues SET append_hash = x'' WHERE kind = 0",
+  )
+  assert !intro_support.accepts(
+    path,
+    "UPDATE queues SET intro_difficulty = 20 WHERE kind = 0",
+  )
 
   let assert Ok(Nil) = store.close(db)
   support.remove_files(path)

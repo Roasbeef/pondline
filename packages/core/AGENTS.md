@@ -75,14 +75,25 @@ cryptographer has reviewed this code.
   `QuotaExceeded` rather than refused as malformed. ADR-017 added intro
   queues: `CreateIntroQueue`, `PutIntroKey`, `GetIntroKey` and `IntroAppend`
   (request kinds 13 to 16), `IntroKeyStored` and `IntroKeyServed` (response
-  kinds 14 and 15), field types 56 to 64, and the refusal `BadAdmission`
+  kinds 14 and 15), field types 56 to 62, and the refusal `BadAdmission`
   (code 9). `CreateIntroQueue` is its own request and reads no append
   capability, so no request can ask for an intro queue with one. It is
   answered with `QueueCreated`, and `IntroAppend` with `Appended`, whose
   digest is of the unpadded request. `IntroAppend` names no envelope, its
-  request is exactly `intro_request_bytes`, and its `Admission` is a kind
-  byte and a body (v1: `ProofOfWork(nonce)`). `IntroKeys` is one or two
-  documents, sent as two fixed slots with zeros for an absent second, so
+  request is exactly `intro_request_bytes`. `IntroKeyServed(keys, offers)`
+  lists the queue's postage as `Offer`s: `ProofOfWorkOffer(challenge,
+  difficulty)`, or `UnknownOffer(kind)` for a kind this build does not
+  know. An `IntroAppend` carries one `Admission`: `ProofOfWork(nonce)` or
+  `UnknownAdmission`. The codec alone knows the kind numbers (0 is
+  reserved, 1 is proof of work). A known kind with a wrong body is
+  malformed. An unknown kind decodes and its body is dropped, so a
+  requester can skip the offer, and a mailbox answers the admission with
+  `BadAdmission` while nothing can record its body. That makes these two
+  fields the exception to decoded messages encoding back to the same
+  bytes. A list has 1 to `max_intro_offers` offers of different kinds,
+  each body at most `max_intro_offer_bytes`. An admission's body is at most
+  `max_intro_admission_bytes`. `IntroKeys` is one or two documents, sent as
+  two fixed slots with zeros for an absent second, so for one set of offers
   `GetIntroKey` answers one size. The difficulty is not bounded in the
   codec, because `intro_pow.solve` refuses one out of range with an error
   of its own. A digest pins the bytes of every earlier message

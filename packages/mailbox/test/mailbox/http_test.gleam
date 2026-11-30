@@ -1,4 +1,5 @@
 import core/envelope
+import core/id
 import core/intro_key
 import core/intro_pow
 import core/intro_seal
@@ -296,8 +297,10 @@ pub fn a_stranger_asks_over_http_and_the_owner_opens_it_test() {
   intro_support.set_difficulty(path, qid(7), limits.min_intro_pow_bits)
 
   // From here to the append, only what a stranger has is used.
-  let assert protocol.IntroKeyServed(keys: served, challenge:, difficulty:) =
-    send(port, protocol.GetIntroKey(qid(7)))
+  let assert protocol.IntroKeyServed(
+    keys: served,
+    offers: [protocol.ProofOfWorkOffer(challenge:, difficulty:)],
+  ) = send(port, protocol.GetIntroKey(qid(7)))
   assert served == keys
   assert difficulty == limits.min_intro_pow_bits
 
@@ -418,6 +421,77 @@ pub fn the_log_of_an_intro_exchange_has_no_secret_test() {
     },
   )
 }
+
+/// An admission of an unknown kind is `BadAdmission` over HTTP, and one past
+/// its bound is `Malformed`. Either may be a paid credential, so its bytes
+/// must not reach the log or the database's files. They are all 0xb9, which
+/// is 185, or b9b9 in hex.
+pub fn an_unknown_admission_is_refused_and_never_recorded_test() {
+  let assert Ok(Nil) = handler.install(level.Info)
+  let #(port, provision, path) = start_at()
+  let keys = protocol.IntroKeys(current: intro_support.key(1), previous: None)
+  let assert protocol.QueueCreated(_) =
+    send(
+      port,
+      protocol.CreateIntroQueue(
+        provision:,
+        queue: qid(7),
+        read: cap(71),
+        admin: cap(73),
+      ),
+    )
+  let assert protocol.IntroKeyStored =
+    send(port, protocol.PutIntroKey(qid(7), admin: cap(73), keys:))
+
+  // The request is encoded with no admission body, so its last record is
+  // `60, 1, 0`, and the credential takes that record's place.
+  let bytes =
+    codec.encode_request(
+      intro_support.intro_append(intro_support.unfamiliar(1, time.add(now, 60))),
+    )
+  let kept = bit_array.byte_size(bytes) - 3
+  let assert <<head:bytes-size(kept), 60, 1, 0>> = bytes
+  let credential = fn(size) { bit_array.concat(list.repeat(<<0xb9>>, size)) }
+  let ask = fn(size) {
+    let length = size + 1
+    let body = <<
+      head:bits,
+      60,
+      0xfd,
+      length:16,
+      200,
+      credential(size):bits,
+    >>
+    #(bit_array.byte_size(body), call(port, body))
+  }
+
+  capture_start()
+  let refused = ask(4096)
+  let malformed = ask(4097)
+  let captured = string.lowercase(flattened(capture_stop()))
+
+  // The first is the largest `IntroAppend` there can be.
+  assert refused == #(6309, protocol.Refused(protocol.BadAdmission))
+  assert malformed == #(6310, protocol.Refused(protocol.Malformed))
+
+  assert string.contains(captured, "response=refused")
+  assert !string.contains(captured, "185,185")
+  assert !string.contains(captured, "b9b9")
+
+  // The queue's identifier is in the files, so the search does find what
+  // is there.
+  let files =
+    list.map([path, path <> "-wal"], fn(file) {
+      let assert Ok(held) = simplifile.read_bits(file)
+      held
+    })
+    |> bit_array.concat
+  assert occurs(files, id.to_bytes(qid(7)))
+  assert !occurs(files, credential(8))
+}
+
+@external(erlang, "support_ffi", "occurs")
+fn occurs(whole: BitArray, part: BitArray) -> Bool
 
 /// Captured output without spaces or newlines, so a value is found however
 /// it was wrapped.

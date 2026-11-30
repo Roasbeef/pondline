@@ -32,6 +32,14 @@
 //// mailbox derives the identifier from the request
 //// (`intro_pow.envelope_id`), so one proof cannot admit the same bytes
 //// twice. Its owner reads it with the ordinary `Fetch` and `Ack`.
+////
+//// Postage is an interface with one method built, proof of work. A queue
+//// lists what it accepts as `Offer`s and a request carries one
+//// `Admission`, each with a kind. A kind this build does not know still
+//// decodes, as a variant of its own, so a requester can use the offer
+//// beside it and a mailbox can refuse the admission as it would any other
+//// that does not admit. Neither grants anything, and neither keeps the
+//// body.
 
 import core/capability.{
   type Admin, type Append, type Capability, type Provision, type Read,
@@ -171,8 +179,8 @@ pub type Request {
   /// closed: `GetIntroKey` and `IntroAppend` answer as if it did not exist.
   PutIntroKey(queue: Id(Queue), admin: Capability(Admin), keys: IntroKeys)
 
-  /// Return an intro queue's key documents with what a proof of work for it
-  /// needs. Anyone may ask, so it carries no capability.
+  /// Return an intro queue's key documents and its postage offers. Anyone
+  /// may ask, so it carries no capability.
   GetIntroKey(queue: Id(Queue))
 
   /// Append one sealed request to an intro queue. `request` is exactly
@@ -197,14 +205,43 @@ pub type IntroKeys {
   IntroKeys(current: IntroKey, previous: Option(IntroKey))
 }
 
+/// One kind of postage an intro queue accepts. A queue makes at least one
+/// offer, at most `limits.max_intro_offers`, and at most one of each kind.
+/// Their order means nothing. A requester uses one that it supports and its
+/// operator allows.
+pub type Offer {
+  /// A proof of work (`core/intro_pow`) over this challenge, with at least
+  /// `difficulty` leading zero bits. The difficulty is as the mailbox sent
+  /// it: `intro_pow.solve` refuses one out of range, with an error of its
+  /// own that a decoding failure would hide.
+  ProofOfWorkOffer(challenge: BitArray, difficulty: Int)
+
+  /// An offer of a kind this build does not know, which a requester skips.
+  /// The kind is kept for two uses: the decoder refuses two offers of one
+  /// kind, and a requester with nothing it can use can report what the
+  /// mailbox asked for. Nothing could read the body, so it is dropped when
+  /// decoded. A mailbox never makes one. It encodes with an empty body, and
+  /// its kind must not be one this build knows.
+  UnknownOffer(kind: Int)
+}
+
 /// The postage that admits an `IntroAppend`. It grants nothing else. A
-/// later kind of postage is another variant.
+/// later kind of postage is another variant, matching one of `Offer`.
 pub type Admission {
   /// A proof of work (`core/intro_pow`): the nonce, of
   /// `intro_pow.nonce_bytes`. It names no challenge, because the mailbox
   /// tries both that it accepts, the current epoch's and the previous
   /// one's.
   ProofOfWork(nonce: BitArray)
+
+  /// An admission of a kind this build does not know. It never admits
+  /// anything, and it is judged in its turn like any other, so every
+  /// earlier check is answered first. The refusal is the same whatever the
+  /// kind, so the kind is dropped when decoded. The body is dropped too,
+  /// because it may be a paid credential, and what is not kept cannot reach
+  /// a log, an error or the database. It encodes as the reserved kind 0
+  /// with no body.
+  UnknownAdmission
 }
 
 /// The mailbox's evidence that it accepted an envelope (spec §6.4). It
@@ -268,12 +305,10 @@ pub type Response {
   /// The intro queue now serves the key documents sent.
   IntroKeyStored
 
-  /// An intro queue's key documents, the current proof-of-work challenge
-  /// and the queue's difficulty in leading zero bits. The answer encodes to
-  /// one size whether the queue holds one document or two. The difficulty
-  /// is as the mailbox sent it: `intro_pow.solve` refuses one out of range,
-  /// with an error of its own that a decoding failure would hide.
-  IntroKeyServed(keys: IntroKeys, challenge: BitArray, difficulty: Int)
+  /// An intro queue's key documents and its postage offers. For one set of
+  /// offers, the answer encodes to one size whether the queue holds one
+  /// document or two.
+  IntroKeyServed(keys: IntroKeys, offers: List(Offer))
 
   /// The request was not carried out.
   Refused(reason: Refusal)
@@ -293,7 +328,7 @@ pub type Refusal {
   Conflict
 
   /// Byte, envelope or operation quota exhausted. For an `IntroAppend`, the
-  /// hourly rate or the pending bound: a fresh proof does not help.
+  /// hourly rate or the pending bound: new postage does not help.
   QuotaExceeded
 
   /// A body or batch larger than `core/limits` allows.
@@ -311,10 +346,11 @@ pub type Refusal {
   /// The mailbox is temporarily unable to serve; retry later.
   Unavailable
 
-  /// The admission of an `IntroAppend` does not admit it: its proof of work
-  /// is missing the difficulty, or was made for another queue, request or
-  /// challenge, perhaps one that has expired. Nothing was stored and
-  /// nothing counted. The requester fetches the challenge again and solves
-  /// it for the same request bytes.
+  /// The admission of an `IntroAppend` does not admit it. The queue does not
+  /// offer its kind, or it is not valid: a proof of work may not meet the
+  /// difficulty, or may be for another queue, request or challenge, perhaps
+  /// one that has expired. Nothing was stored and nothing counted. The
+  /// requester fetches the offers again and makes a new admission for the
+  /// same request bytes.
   BadAdmission
 }
