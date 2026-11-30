@@ -537,8 +537,8 @@ has expired, the requester solves a new one for the same request bytes;
 the nonce is not part of the request.
 
 **The challenge is stateless and arrives with the key.** `GetIntroKey`
-answers the queue's key documents, the current challenge and the
-difficulty in one response:
+answers the queue's key documents and a list of offers in one response.
+The proof-of-work offer carries the current challenge and the difficulty:
 
 ```text
 challenge = HMAC-SHA-256(mailbox_secret, "Pondline_IntroChallenge_v1"
@@ -558,8 +558,8 @@ with it.
 connection to a Lightning node today, and adding one is its own change
 with its own ADR. The first release admits intro appends by proof of
 work only. The wire leaves room: `IntroAppend` carries an admission field
-whose only v1 variant is the proof, so a paid admission can be added as another.
-The refusal that carries an L402 challenge is added with it. Postage by L402 lands when the daemon can
+whose only v1 variant is the proof, so a paid admission can be added as another
+("Postage is an interface", below). Postage by L402 lands when the daemon can
 pay, at the integration point Appendix A.1 already fixes.
 
 **The well-known document is the record line.** The fallback serves
@@ -604,7 +604,7 @@ own rules to the set.
 | --- | --- | --- |
 | `CreateIntroQueue` | provisioning grant | An intro queue. It is a separate request with no append capability field, so nothing can give an intro queue one. |
 | `PutIntroKey` | the queue's admin capability | Store the key documents (one or two). |
-| `GetIntroKey` | none | The key documents, the current challenge and the difficulty. |
+| `GetIntroKey` | none | The key documents and the postage offers. |
 | `IntroAppend` | admission (a proof of work in v1) | Append one request, bounded by the limits above, with a retention deadline no later than the request's own and within `invitation_window_seconds`. |
 
 Fetching and acknowledging an intro queue are the ordinary `Fetch` and
@@ -728,3 +728,43 @@ open, and the first replaces part of it.
 - **Approval commits the local choices too.** The contact's description
   and budget are stored with `Approved`, so a redemption resumed after a
   crash uses what the operator chose.
+
+**Postage is an interface, and L402 is an optional method added later.**
+Proof of work is the only method built now. A mailbox will be able to
+offer L402 as well, or instead, and neither a mailbox nor a requester
+needs a Lightning node unless its operator turns that on. These rules let
+L402 be added without changing the intro messages again:
+
+- **The mailbox lists what it accepts.** `GetIntroKey` answers a list of
+  *offers*, each with a kind, a length and a body. The proof-of-work offer
+  holds the challenge and the difficulty. A requester skips a kind it does
+  not know. It uses one offer that it supports and its operator allows,
+  and reports an error if there is none. An unknown offer grants nothing.
+- **Each offer has a matching admission.** `IntroAppend` carries one
+  admission of one kind, and a mailbox accepts only the kinds that the
+  queue offers. Any valid one admits the request. A kind the mailbox does
+  not know, or that the queue does not offer, is `BadAdmission`. It is not
+  `Malformed`, because the message itself is well formed.
+- **Each method is a variant, in one module on each side.** A mailbox
+  module makes the offers and judges the admissions. A daemon module turns
+  an offer and the operator's policy into an admission. Nothing else names
+  a method. The variants are the interface, so the compiler finds every
+  place a new method must be handled, and no plugin mechanism is needed.
+- **Judging an admission makes no network call.** It runs inside the
+  append's transaction, under the mailbox's one write lock, and a method
+  that needs to remember what was spent writes it in that transaction.
+  Making an invoice needs a Lightning node, so it must happen elsewhere,
+  through a request of its own. It must not happen in `GetIntroKey`, where
+  anyone could make the node create invoices at no cost.
+- **The limits stay in front.** Every method is judged after the rate,
+  the pending bound and the deadline, so none of them can buy its way past
+  the limits.
+- **Nothing is spent without the operator's policy.** The daemon's policy
+  names the methods it may use, and for a paid method the most it may
+  spend on one request. The default allows proof of work alone.
+
+Adding L402 needs its own ADR. That ADR covers the Lightning connection,
+the invoice request, what a credential binds, how a spent payment is
+remembered, what happens to a payment that arrives after a limit is
+reached, and payer privacy, which is still open. Until L402 is built, the
+warning above about one sender taking every slot still applies.

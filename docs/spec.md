@@ -387,7 +387,7 @@ Unknown required features fail closed. Unknown optional fields must not grant au
 | `CloseRendezvous` | *Added by ADR-016.* Delete the slot and its messages; either side may. |
 | `CreateIntroQueue` | *Added by ADR-017.* Allocate an intro queue within a provisioning allowance, with read and admin capabilities only. |
 | `PutIntroKey` | *Added by ADR-017.* Store an intro queue's key documents (the current one and, during a rotation, its predecessor) under the queue's admin capability. |
-| `GetIntroKey` | *Added by ADR-017.* Unauthenticated: return an intro queue's key documents, the current proof-of-work challenge and the queue's difficulty. |
+| `GetIntroKey` | *Added by ADR-017.* Unauthenticated: return an intro queue's key documents and its postage offers, which in v1 are one proof-of-work challenge and its difficulty. |
 | `IntroAppend` | *Added by ADR-017.* Append one sealed request to an intro queue, admitted by postage instead of a capability. |
 
 *Added by ADR-016.* A rendezvous is the one mailbox structure with two parties, and the mailbox tells them apart only by which stored capability hash a presented capability matches. It stores per slot the identifier, the nameplate, the expiry, the requested lifetime, the grant the slot is charged to, the SHA-256 of each of the four capabilities, and each message body with its digest; never the code's words, a key or an identity. A slot charges no queue's quota. A missing slot, an expired slot and a capability of neither side all answer the same `Unauthorized`, so the mailbox is no oracle for which slots or nameplates exist, and a slot is invisible from the instant it expires, whether or not it has been swept.
@@ -404,16 +404,16 @@ Unknown required features fail closed. Unknown optional fields must not grant au
 
 *Added by ADR-017.* An **intro queue** is created by `CreateIntroQueue` under a provisioning allowance. The request has no append capability to give, and `Append` and `PutBlob` on an intro queue are `Unauthorized`. `Fetch`, `Ack` and `DeleteQueue` are unchanged; deleting the queue deletes its keys and admission rows. The mailbox sets the queue's difficulty when it creates the queue (§11.3).
 
-`GetIntroKey` answers the key documents, the current challenge and the difficulty. A successful answer has one size whether there are one or two documents, and the mailbox stores nothing per challenge. A missing queue, an ordinary queue and an intro queue that has no key yet all answer `Unauthorized`.
+`GetIntroKey` answers the key documents and the queue's postage offers. Each offer has a kind, a length and a body, and the list is bounded. The proof-of-work offer holds the current challenge and the queue's difficulty. A requester skips an offer whose kind it does not know, and such an offer grants nothing. For one set of offers, a successful answer has one size whether there are one or two documents. The mailbox stores nothing per challenge. A missing queue, an ordinary queue and an intro queue that has no key yet all answer `Unauthorized`.
 
-`IntroAppend` carries the queue identifier, the request, a retention deadline and an admission, and no envelope identifier. The mailbox derives that as the first 16 bytes of the request's SHA-256, so one proof cannot admit the same bytes under many identifiers. In v1 the only admission is a proof of work, a nonce. The mailbox tries it against the current and the previous epoch's challenge. Payment by L402 (Appendix A.1) is not built and has no wire form yet. The first check that fails is the answer:
+`IntroAppend` carries the queue identifier, the request, a retention deadline and an admission, and no envelope identifier. The mailbox derives that as the first 16 bytes of the request's SHA-256, so one proof cannot admit the same bytes under many identifiers. The admission has a kind and a body, and its kind must be one the queue offers. In v1 the only kind is a proof of work, a nonce. The mailbox tries it against the current and the previous epoch's challenge. Any other kind, known or not, decodes and is `BadAdmission` at step 6. L402 (Appendix A.1) will be another kind, optional for both the mailbox and the requester. The first check that fails is the answer:
 
 1. The request is exactly `intro_request_bytes` long, or `Malformed`. This depends on the request alone, so it reveals nothing about a queue.
 2. The queue is an intro queue that has a key, or `Unauthorized`.
 3. If the mailbox already knows the request from its envelope, a tombstone or an admission row in the window, it answers with the first receipt and the first deadline. It stores nothing, counts nothing and wakes no waiting fetch, and it needs no valid proof. A different full digest under the same identifier is a `Conflict`.
 4. The queue has room under the hourly rate, the pending bound (§11.3) and its byte quota, or `QuotaExceeded`.
 5. The deadline is after now and at most `invitation_window_seconds` away, or `BadDeadline`.
-6. The proof is valid, or `BadAdmission`. The requester then fetches a new challenge and solves it for the same bytes.
+6. The admission is of an offered kind and is valid, or `BadAdmission`. Checking it makes no network call. The requester then fetches the offers again and makes a new admission for the same bytes.
 
 Steps 2 to 6, the admission row and the stored envelope are one transaction. The request is padded to its bucket only when it is stored; the receipt's digest covers the bytes before padding, and whoever fetches the request removes the padding before opening it. The mailbox cannot open a request. It cannot compare the retention deadline with the one sealed inside either, so the requester must keep it no later than that one.
 
@@ -1008,7 +1008,7 @@ Usage limits require durable accounting even when payment authorization can be c
 
 Longer retention must remain compatible with recipient policy and key-retention horizons.
 
-*Added by ADR-017.* An `IntroAppend` is the one mailbox operation admitted by postage with no capability at all: the first step of the flow above is empty, and the entitlement is the postage itself. The rate and pending limits of the intro queue are checked before the postage, so a payment can buy a slot but never more slots than the limits allow, and never the named party's approval. A retried append presents the same request, with any nonce, and is not charged again. In v1 the admission is a proof of work. L402 is not built until the daemon can pay, and its wire form comes with it.
+*Added by ADR-017.* An `IntroAppend` is the one mailbox operation admitted by postage with no capability at all: the first step of the flow above is empty, and the entitlement is the postage itself. The rate and pending limits of the intro queue are checked before the postage, so a payment can buy a slot but never more slots than the limits allow, and never the named party's approval. A retried append presents the same request, with any nonce, and is not charged again. In v1 the admission is a proof of work. L402 will be an optional second kind of offer and admission (ADR-017, "Postage is an interface").
 
 ## A.2 Lightning onion messages: non-Tor ingress
 
