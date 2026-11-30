@@ -837,7 +837,7 @@ These are engineering starting points, not measured optimal values.
 | Intro queue | At most 256 pending requests (`max_pending_intro_requests`) and 60 admitted appends per sliding hour (`max_intro_appends_per_hour`) per intro queue; every request is 2169 bytes (`intro_request_bytes`) padded to the 4 KiB bucket (ADR-017) |
 | Intro key | 1601-byte documents (`intro_key_bytes`), at most 2 per queue (`max_intro_keys`); a rotated-out key is kept 48 hours (`intro_key_overlap_seconds`) (ADR-017) |
 | Name record | At most 255 bytes (`max_name_record_bytes`), printed with a 1-hour TTL (`name_record_ttl_seconds`), TTLs over 24 hours flagged (`max_name_record_ttl_seconds`); the well-known document at most 1024 bytes (`max_well_known_bytes`) (ADR-017) |
-| DNSSEC chain | At most 32 KiB (`max_dnssec_chain_bytes`) across at most 8 zones, the root included (`max_dnssec_zones`) (ADR-017) |
+| DNSSEC chain | At most 32 KiB (`max_dnssec_chain_bytes`) across at most 8 zones, the root included (`max_dnssec_zones`), costing at most 64 signature verifications in all (`max_dnssec_verifications`) (ADR-017) |
 | Intro proof of work | 16 to 28 leading zero bits (`min_intro_pow_bits`, `max_intro_pow_bits`), challenges good for the current and previous 10-minute epoch (`intro_challenge_seconds`) (ADR-017) |
 | Initial queue capacity | 64 MiB, with separate message/rate limits |
 | Ratchet work limits | Fixed by the crypto profile; never unbounded |

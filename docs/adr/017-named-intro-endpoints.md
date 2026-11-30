@@ -497,8 +497,9 @@ rendezvous and payer privacy stay open.
 | Name record TTL the daemon prints | `name_record_ttl_seconds` | 3 600 | What `name create` writes into the record it prints. |
 | Largest TTL a rotation allows for | `max_name_record_ttl_seconds` | 86 400 | The overlap below assumes no resolver caches the old record longer. `name show` warns when the live record's TTL exceeds it. |
 | Rotation overlap floor | `intro_key_overlap_seconds` | 172 800 | `max_name_record_ttl_seconds` plus `invitation_window_seconds`: a request sealed against a record cached just before the switch, with the longest deadline, can still be opened. |
-| DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | A chain from a TXT record to the root, with RSA-2048 keys at the root and a TLD, estimated at 4 to 9 KiB for second-level names (to be measured against captured chains when the verifier lands); four times that leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
+| DNSSEC chain | `max_dnssec_chain_bytes` | 32 768 | Three chains from a TXT record to the root, captured on 2026-11-29, are 2.5 to 4.0 KiB, the all-RSA one the largest; a fourth, the keys of an Ed25519 zone with no TXT record, is 2.2 KiB. Each crosses three zones. Eight times the largest leaves room for a deeper name and refuses a chain built to exhaust the verifier. |
 | Chain depth | `max_dnssec_zones` | 8 | Zone cuts from the name to the root, root included. |
+| Signature verifications per chain | `max_dnssec_verifications` | 64 | Eight zones have at most 16 RRsets, so four attempts each. Key tags can collide, and without a cap a chain can force a verification for every pair of key and signature (KeyTrap, CVE-2023-50387). Each zone's keys are authenticated once, whatever the number of signatures that name them, so the work does not multiply with depth. |
 | Proof-of-work difficulty | `min_intro_pow_bits`, `max_intro_pow_bits` | 16, 28 | The mailbox picks a difficulty in this range per intro queue; a requester refuses a challenge above the maximum, so a mailbox cannot demand unbounded work. Solve times are to be measured when the solver lands; the expected work is 2^16 to 2^28 hashes. |
 | Proof-of-work challenge epoch | `intro_challenge_seconds` | 600 | The mailbox accepts the current and the previous epoch's challenge, so work must be spent within twenty minutes of the fetch. |
 | Well-known document | `max_well_known_bytes` | 1 024 | The record line and a newline, with headroom. |
@@ -583,7 +584,12 @@ P-256/SHA-256 (13) and Ed25519 (15); anything else in the chain makes that
 RRset unverifiable, as RFC 4035 §5.2 treats an unsupported algorithm. DS
 digests: SHA-256 (2) and SHA-384 (4). The release ships the root's KSKs
 by key tag and DS (20326 and 38696), and a rollover past them needs a
-release.
+release. The root DNSKEY set captured on 2026-11-29 was signed by 38696
+alone. RSA keys must be 1024 to 4096 bits, stricter at the low end than
+RFC 5702. A chain is an unordered set of records, which the verifier
+groups itself. It returns one string per TXT record, joining that
+record's character-strings, and the name record decoder then applies its
+own rules to the set.
 
 **Wire names** (spec §6.2 when amended):
 

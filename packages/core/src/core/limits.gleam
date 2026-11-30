@@ -269,6 +269,13 @@ pub const max_dnssec_chain_bytes = 32_768
 /// The most zones a DNSSEC chain may cross, the root included.
 pub const max_dnssec_zones = 8
 
+/// The most signature verifications one DNSSEC chain may cost, across
+/// every zone (ADR-017). A chain of `max_dnssec_zones` zones has at most
+/// 16 RRsets, so this is four attempts each. Key tags are 16 bits and may
+/// collide, so without it a chain could pair many keys with many
+/// signatures and make the verifier try them all (CVE-2023-50387).
+pub const max_dnssec_verifications = 64
+
 /// The least proof-of-work difficulty a mailbox may ask of an intro
 /// append, in leading zero bits (ADR-017).
 pub const min_intro_pow_bits = 16
