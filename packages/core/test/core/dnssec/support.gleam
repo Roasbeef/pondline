@@ -69,6 +69,13 @@ pub type Capture {
   Capture(bytes: BitArray, captured: Instant)
 }
 
+/// Reads a file's bytes. A path is relative to this package, where its
+/// tests run. A file that is absent stops the test.
+pub fn file(path: String) -> BitArray {
+  let assert Ok(bytes) = read_file(path) as "the file is present"
+  bytes
+}
+
 /// Reads `fixtures/<file>`. A fixture that is absent or malformed is a
 /// broken test tree, so this stops on it rather than passing vacuously.
 pub fn capture(file: String) -> Capture {
