@@ -1085,3 +1085,35 @@ included.
   time is a whole window after the first admission, the same bytes can be
   admitted again before their first deadline. That needs a new proof,
   because a spent proof never admits a second append.
+
+### What sizing the paid credentials established
+
+- **An admission's body may be 16,384 bytes**
+  (`max_intro_admission_bytes`), up from 4096. The text above took the MPP
+  core draft's 4 KB as if it were a maximum. It is the least that a server
+  must handle, and the draft gives no maximum. An MPP credential with
+  20 route hints in its invoice was measured at 4330 bytes. The largest
+  that Stoa's L402 package accepts is 5534. Stoa's MPP package accepts at
+  most 16,384, which holds a credential with the longest invoice and realm
+  it can issue. With the same limit here, nobody pays and is then refused
+  because the credential is too long. The largest `IntroAppend` is now
+  18,597 bytes, far below what a mailbox already reads. Nothing has been
+  released with the lower limit, so no deployed mailbox enforces it.
+- **The paid admission ADR must still check this.** Stoa's MPP package is
+  not released, and its limit can change.
+
+### What release-smoke checks
+
+- **`make release-smoke` checks refusals and does not pair by name.** A
+  daemon with a loopback mailbox will neither publish a name nor send a
+  request to one. A daemon with an onion mailbox refuses a chain whose root
+  is not trusted. Each check looks for the refusal's own message and that
+  nothing was saved. The chain is valid in every other way, and core's
+  tests check that.
+- **The release has no setting to change either rule.** Pairing by name
+  over loopback would need one for each. Whoever could change the trusted
+  root could forge any name.
+- **One real pairing by name comes before the first release with names.**
+  It uses the packaged release, Tor, and a DNSSEC-signed domain that the
+  operator controls. Until then, pairing by name is tested only in process,
+  by the daemon's tests and the simulation, with a test root.
