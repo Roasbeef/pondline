@@ -95,7 +95,8 @@ cryptographer has reviewed this code.
   fields the exception to decoded messages encoding back to the same
   bytes. A list has 1 to `max_intro_offers` offers of different kinds,
   each body at most `max_intro_offer_bytes`. An admission's body is at most
-  `max_intro_admission_bytes`. `IntroKeys` is one or two documents, sent as
+  `max_intro_admission_bytes`, which is Stoa's own limit for an MPP
+  credential, so that nobody pays for one that is then refused as too long. `IntroKeys` is one or two documents, sent as
   two fixed slots with zeros for an absent second, so for one set of offers
   `GetIntroKey` answers one size. The difficulty is not bounded in the
   codec, because `intro_pow.solve` refuses one out of range with an error
