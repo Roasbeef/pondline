@@ -54,9 +54,6 @@ pub type Refusal {
   /// The sidecar has as many streams open as it allows.
   Busy
 
-  /// The sidecar remembers as many isolation groups as it allows.
-  TooManyGroups
-
   /// The Tor client has not bootstrapped.
   NotBootstrapped
 
@@ -146,7 +143,6 @@ fn refusal(code: String) -> Refusal {
     "not-onion" -> NotOnion
     "bad-request" -> BadRequest
     "busy" -> Busy
-    "too-many-groups" -> TooManyGroups
     "not-bootstrapped" -> NotBootstrapped
     "onion-invalid" -> OnionInvalid
     "onion-not-found" -> OnionNotFound

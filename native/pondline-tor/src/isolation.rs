@@ -24,12 +24,22 @@
 //! groups is the only place a token is kept, and no exit token enters it.
 //! A full table therefore has no effect on exit streams.
 //!
+//! # A full table starts again
+//!
+//! A long-running daemon uses new group names all the time, for queues,
+//! tickets and requests, and a stranger can cause some of them. The table
+//! must be bounded, but refusing a new name would stop the daemon from
+//! reaching anything new until the sidecar restarts. So a full table is
+//! emptied. Arti never repeats a token, so a forgotten name gets a new one
+//! and its next stream a new circuit. Two names still never share one. Open
+//! streams are not affected.
+//!
 //! A route also says whether Arti may treat its target as an onion service.
 //! An exit route says no, so a host that slipped past the parser still
 //! could not become an onion connection.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use arti_client::config::BoolOrAuto;
 use arti_client::{DataStream, IsolationToken, StreamPrefs, TorClient};
@@ -39,7 +49,7 @@ use crate::connect::Target;
 use crate::exit::ExitTarget;
 
 /// The most distinct isolation groups remembered at once. Each group costs
-/// one token in a map, so the map is bounded.
+/// one token in a map. A new name that finds the map full empties it first.
 pub const MAX_GROUPS: usize = 1024;
 
 /// The named groups of onion streams, and the token each has.
@@ -49,15 +59,19 @@ pub struct OnionGroups {
 }
 
 impl OnionGroups {
-    /// The route for one onion stream in a group. The same name always gives
-    /// the same token and a different name a different one. With
-    /// [`MAX_GROUPS`] names already known, a new name gets `None`.
-    pub fn route(&self, group: &str) -> Option<OnionRoute> {
-        let mut tokens = self.tokens.lock().ok()?;
+    /// The route for one onion stream in a group. A name keeps its token
+    /// until the table fills and is emptied, and then gets a new one. Two
+    /// names never have the same token. This cannot fail, because the map
+    /// is usable even if a thread panicked while it held the lock.
+    pub fn route(&self, group: &str) -> OnionRoute {
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         let token = match tokens.get(group) {
             Some(token) => *token,
-            None if tokens.len() >= MAX_GROUPS => return None,
             None => {
+                if tokens.len() >= MAX_GROUPS {
+                    tokens.clear();
+                }
+
                 let token = IsolationToken::new();
                 tokens.insert(group.to_owned(), token);
                 token
@@ -67,7 +81,7 @@ impl OnionGroups {
         let mut prefs = StreamPrefs::new();
         prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
         prefs.set_isolation(token);
-        Some(OnionRoute(prefs))
+        OnionRoute(prefs)
     }
 }
 
@@ -131,7 +145,7 @@ mod tests {
     }
 
     fn onion(groups: &OnionGroups, name: &str) -> String {
-        token(&groups.route(name).expect("room for the group").0)
+        token(&groups.route(name).0)
     }
 
     fn exit() -> String {
@@ -145,6 +159,32 @@ mod tests {
         assert_eq!(onion(&groups, "a"), a);
         assert_ne!(onion(&groups, "b"), a);
         assert_eq!(onion(&groups, "a"), a);
+    }
+
+    /// A full table never refuses a name. Through several refills, every
+    /// new name gets a token that no other name has had. A name used again
+    /// keeps its token while it is remembered. Once forgotten, it gets a
+    /// token that nothing has had, never one of another name's.
+    #[test]
+    fn a_full_table_starts_again_and_never_reuses_a_token() {
+        let groups = OnionGroups::default();
+        let mut seen = HashSet::new();
+        let first = onion(&groups, "first");
+        assert!(seen.insert(first.clone()));
+
+        for n in 0..3 * MAX_GROUPS {
+            let name = format!("group-{n}");
+            let token = onion(&groups, &name);
+            assert!(seen.insert(token.clone()), "{name} has an old token");
+            assert_eq!(onion(&groups, &name), token);
+        }
+
+        let again = onion(&groups, "first");
+        assert!(
+            seen.insert(again.clone()),
+            "a forgotten name's token is new"
+        );
+        assert_eq!(onion(&groups, "first"), again);
     }
 
     /// Every exit stream has its own token, and it is no group's. That
@@ -165,14 +205,17 @@ mod tests {
         }
         assert_eq!(onions.len(), MAX_GROUPS);
 
-        // The table is full: a new name is refused, a known one still works,
-        // and exit streams are unaffected.
-        assert!(groups.route("one-more").is_none());
+        // The table is full. A known name keeps its token, a new name
+        // empties the table, and exit streams are unaffected by either.
         assert!(onions.contains(&onion(&groups, "exit")));
-        for _ in 0..2 * MAX_GROUPS {
+        for _ in 0..MAX_GROUPS {
             exits.push(exit());
         }
-        assert!(groups.route("one-more").is_none());
+        assert!(onions.insert(onion(&groups, "one-more")));
+        assert!(onions.insert(onion(&groups, "exit")));
+        for _ in 0..MAX_GROUPS {
+            exits.push(exit());
+        }
 
         let distinct: HashSet<&String> = exits.iter().collect();
         assert_eq!(distinct.len(), exits.len());
@@ -183,7 +226,7 @@ mod tests {
     #[test]
     fn only_an_onion_route_reaches_onion_services() {
         let groups = OnionGroups::default();
-        let onion = format!("{:?}", groups.route("g").expect("room").0);
+        let onion = format!("{:?}", groups.route("g").0);
         let exit = format!("{:?}", ExitRoute::fresh().0);
 
         assert!(onion.contains("connect_to_onion_services: Explicit(true)"));

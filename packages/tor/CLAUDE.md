@@ -130,7 +130,9 @@ same `backoff_ms` the machine arms (`lifecycle_test`).
   `ExitRoute` takes no argument to make, cannot be copied, is consumed by
   its one `connect`, and opens only an `ExitTarget`. An `OnionRoute` opens
   only an onion `Target`. Only group tokens are kept, so a full group table
-  does not affect exit streams. The tests read the token from the
+  does not affect exit streams. A new group that finds the table full
+  empties it first, and none is refused. A forgotten group gets a token
+  nothing has had, so two groups still never share a circuit (ADR-001). The tests read the token from the
   preferences Arti is given, along with whether onion services are allowed.
 - With `ExitStreamsRefused` every exit request is `Refused(ExitDisabled)`,
   and a respawned sidecar keeps the choice

@@ -19,8 +19,7 @@
 //!
 //! The reply is `OK\n` followed by raw bytes in both directions, or
 //! `ERR <code>\n` and a close. The codes are `not-onion`, `bad-request`,
-//! `busy`, `too-many-groups`, `not-bootstrapped`, `onion-invalid`,
-//! `onion-not-found`,
+//! `busy`, `not-bootstrapped`, `onion-invalid`, `onion-not-found`,
 //! `onion-unreachable`, `timeout` and `connect-failed`.
 //!
 //! Every refusal that depends only on the request line happens before the
@@ -232,10 +231,7 @@ pub fn parse_request(line: &str) -> Result<Request, Refusal> {
 
 /// Opens the onion stream for a `CONNECT`, or names why it failed.
 async fn open_onion(outbound: &Outbound, target: Target) -> Result<DataStream, &'static str> {
-    let route = outbound
-        .groups
-        .route(&target.group)
-        .ok_or("too-many-groups")?;
+    let route = outbound.groups.route(&target.group);
 
     let attempt =
         tokio::time::timeout(CONNECT_TIMEOUT, route.connect(&outbound.client, &target)).await;
