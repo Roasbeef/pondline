@@ -472,9 +472,9 @@ path needs a sender that got no answer for about a week, and costs one
 zombie for at most `retention_slack_seconds`; it matters because it needs
 no operator action.
 
-**The fix** (ADR-010, addendum). `engine.gleam:1367` (`repeat`) answers
+**The fix** (ADR-010, addendum). `engine.gleam:1368` (`repeat`) answers
 a `Repeat` by marking the envelope's processed row unacknowledged
-(`daemon/store.gleam:1955`, `mark_unacked`; `MarkUnacked` in
+(`daemon/store.gleam:1974`, `mark_unacked`; `MarkUnacked` in
 `daemon/sql/inbound.sql`), so the next round's `ack_pending` names it and
 the mailbox deletes it and writes a fresh tombstone. The fetcher keeps its
 one rule, acknowledge exactly what the store says is committed and
