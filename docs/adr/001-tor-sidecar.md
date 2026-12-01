@@ -189,3 +189,24 @@ the new tokens cause failures. The resolver's limits stay at 45 seconds
 for each attempt and 180 seconds for a lookup. A lookup tries the second
 resolver when the first fails. The live test checks each resolver on its
 own, so it fails if either one does, and it does not retry.
+
+## Addendum: 2026-11-30, a full group table starts again
+
+The sidecar remembers 1024 isolation groups, and until now it refused a
+new one once it had them. It forgot none until it restarted. Each queue,
+ticket and rendezvous uses a group, and each ADR-017 request adds one
+where it is sent and one where it is redeemed. With `--auto-approve`,
+strangers cause some of those. A daemon that ran long enough could
+therefore reach nothing new until its sidecar restarted.
+
+**A new group that finds the table full now empties it first.** Arti never
+repeats a token, so a group that was forgotten gets a new one, and its
+next stream uses a new circuit. Two groups still never share a circuit.
+Open streams keep theirs, and exit streams never used the table. The cost
+is at most one new circuit for each group still in use, once in every 1024
+new groups. The `too-many-groups` refusal is gone, because nothing can
+cause it.
+
+**Forgetting only the oldest group was rejected.** It would keep more
+circuits, but needs an order to be kept as groups are used. Emptying the
+table keeps the same separation with less code.
