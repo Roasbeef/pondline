@@ -1,6 +1,6 @@
 # ADR-017 — A published name leads to a place to ask for pairing, and the stranger who asks brings its own ticket
 
-**Status**: accepted (design; not implemented) · **Date**: 2026-11-28 · **Spec ref**: §2.3, §4.1, §4.2, §4.3, §6.1, §6.2, §11.2, §11.3, Appendix A.1
+**Status**: accepted (built with proof-of-work postage; not released; not yet tried end to end over live Tor; paid postage needs its own ADR) · **Date**: 2026-11-28 · **Spec ref**: §2.3, §4.1, §4.2, §4.3, §6.1, §6.2, §11.2, §11.3, Appendix A.1
 
 Resolves Roasbeef/pondline#9. Opt-in: nothing in this record happens for an
 operator who does not publish a name.
