@@ -20,7 +20,10 @@
 #   2. `pondline --version` and `mailbox --version` report exactly BUILD's
 #      identity, and the sidecar starts;
 #   3. the bundled VM loads the bundled OpenSSL, which is >= 3.5 and runs an
-#      ML-KEM-1024 round trip (the reason it is bundled, ADR-002/003);
+#      ML-KEM-1024 round trip (the reason it is bundled, ADR-002/003). It
+#      also has every algorithm the DNSSEC verifier needs, because step 10
+#      cannot show that: a chain whose root is not trusted is refused before
+#      any signature is checked;
 #   4. `mailbox grant` twice and `mailbox serve` on loopback;
 #   5. two `pondline daemon --carrier loopback` against it, and `health`
 #      reporting the build identity;
@@ -271,12 +274,15 @@ kem=$(scrubbed OPENSSL_CONF=/dev/null OPENSSL_MODULES="$REL/lib/ossl-modules" \
   "$ERTS_BIN/erlexec" -boot "$REL/bin/no_dot_erlang" -noshell -noinput -eval '
     [{_, _, Version}] = crypto:info_lib(),
     true = lists:member(mlkem1024, proplists:get_value(kems, crypto:supports())),
+    [] = [rsa, ecdsa, eddsa] -- crypto:supports(public_keys),
+    [] = [sha256, sha384] -- crypto:supports(hashs),
+    [] = [secp256r1, ed25519] -- crypto:supports(curves),
     {Public, Secret} = crypto:generate_key(mlkem1024, []),
     {Shared, Ciphertext} = crypto:encapsulate_key(mlkem1024, Public),
     Shared = crypto:decapsulate_key(mlkem1024, Secret, Ciphertext),
     io:format("~s", [Version]),
     halt().' 2>&1) || die "ML-KEM round trip failed in the bundled VM: $kem"
-step "ok   bundled crypto: $kem, ML-KEM-1024 round trip"
+step "ok   bundled crypto: $kem, ML-KEM-1024 round trip, DNSSEC algorithms present"
 
 # ------------------------------------------------------------- 4. mailbox
 
