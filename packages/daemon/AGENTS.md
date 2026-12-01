@@ -215,7 +215,12 @@ this before changing any of them.
   `contacts`, `approve`, `decline`, `close`, `raise_budget`, `send`,
   `send_with_key`, `receive`, `acknowledge`, `status`, `audit`, `incidents`,
   `subscribe`, `health`, and ADR-016's `invite_code`, `await_code` and
-  `accept_code`; health counts incidents). `invite` waits for
+  `accept_code`; health counts incidents). A `ContactView` that still waits
+  for an answer has `trouble: Some(HelloFailed)` when its `Hello` was given
+  up on (`store.failed_hellos`). This is read from the outbox and never
+  stored. The contact is never closed for it, because a failed row may have
+  arrived: its answer may be lost and its deadline then pass. An answer
+  still makes the contact active. `invite` waits for
   its queue with `weft/poll` (a durable row landing, probed every
   `invite_poll_ms` for at most `invite_wait_ms`). `invite_ticket` and
   `accept_ticket` (ADR-009) are the only calls that reach a mailbox

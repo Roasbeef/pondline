@@ -128,12 +128,20 @@ pondline contacts list --json
         "peer_fingerprint": "...",
         "budget_granted": 25,
         "budget_used": 0,
-        "held": 0
+        "held": 0,
+        "trouble": null
       }
     ]
   }
 }
 ```
+
+`"trouble": "hello_failed"` means that your daemon gave up on sending the
+message that opens the pairing, for example because the other side's mailbox
+was down until the invitation expired. The contact stays `awaiting_accept`,
+because the message may have arrived even so. Ask the other side whether they
+see you. If they do, they can still approve. If they don't, close this
+contact and pair again with a new invitation.
 
 ---
 

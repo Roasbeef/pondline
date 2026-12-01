@@ -1550,6 +1550,22 @@ pub fn mark_failed(envelope envelope: BitArray) {
   #(sql, [dev.ParamBitArray(envelope)])
 }
 
+pub type FailedHellos {
+  FailedHellos(contact: BitArray)
+}
+
+pub fn failed_hellos() {
+  let sql =
+    "
+SELECT contact FROM outbox WHERE status = 'failed' AND kind = 'handshake'"
+  #(sql, [], failed_hellos_decoder())
+}
+
+pub fn failed_hellos_decoder() -> decode.Decoder(FailedHellos) {
+  use contact <- decode.field(0, decode.bit_array)
+  decode.success(FailedHellos(contact:))
+}
+
 pub fn reschedule(
   attempts attempts: Int,
   next_attempt_at next_attempt_at: Int,

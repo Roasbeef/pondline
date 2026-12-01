@@ -53,6 +53,13 @@ pub type PhaseName {
   Closed
 }
 
+/// What is wrong with a contact that its phase does not show.
+pub type ContactTrouble {
+  /// The message that opens the pairing was given up on. It may have
+  /// arrived even so, and an answer still makes the contact active.
+  HelloFailed
+}
+
 /// What the operator or an agent sees of one contact.
 pub type ContactView {
   ContactView(
@@ -66,6 +73,8 @@ pub type ContactView {
     budget_used: Int,
     /// Messages received and not yet acknowledged.
     held: Int,
+    /// What is wrong with the contact, if anything is known to be.
+    trouble: Option(ContactTrouble),
   )
 }
 

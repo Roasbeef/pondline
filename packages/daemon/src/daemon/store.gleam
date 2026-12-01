@@ -1379,6 +1379,25 @@ pub fn contacts(store: Store) -> Result(List(ContactRecord), Error) {
   })
 }
 
+/// The contacts whose `Hello` was given up on. A failed row is not proof
+/// that it never arrived, because the scheduler also fails a row whose
+/// deadline passed after the mailbox's answer was lost.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.failed_hellos(store)
+/// // -> Ok([contact])
+/// ```
+pub fn failed_hellos(store: Store) -> Result(List(Id(Contact)), Error) {
+  use rows <- result.try(query(store, sql.failed_hellos()))
+
+  list.try_map(rows, fn(row) {
+    id.from_bytes(row.contact)
+    |> result.map_error(fn(_) { corrupt("outbox") })
+  })
+}
+
 /// The offer whose inbox is this queue, if any.
 ///
 /// ## Examples

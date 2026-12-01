@@ -5,9 +5,11 @@ import daemon/internal/ffi_local_system
 import daemon/local_api_fixture as fixture
 import daemon/local_api_types
 import gleam/bit_array
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
+import gleam/json
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import simplifile
@@ -72,7 +74,23 @@ pub fn contacts_list_prints_one_line_per_contact_test() {
   let outcome = run(f, ["contacts", "list"])
 
   assert outcome.status == 0
-  assert stdout(outcome) == contact_hex() <> " active budget=3/10 held=1 bob\n"
+  assert stdout(outcome)
+    == contact_hex()
+    <> " active budget=3/10 held=1 bob\n"
+    <> id.to_hex(fixture.waiting())
+    <> " awaiting_accept budget=0/10 held=0 trouble=hello_failed carol\n"
+
+  // A program reads the same from `--json`: no trouble is null, not absent.
+  let answer = stdout(run(f, ["contacts", "list", "--json"]))
+  let assert Ok(troubles) =
+    json.parse(
+      answer,
+      decode.at(
+        ["result", "contacts"],
+        decode.list(decode.at(["trouble"], decode.optional(decode.string))),
+      ),
+    )
+  assert troubles == [None, Some("hello_failed")]
 }
 
 /// `name create` prints what to publish as one `field value` line each, and

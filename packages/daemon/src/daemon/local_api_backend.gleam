@@ -460,7 +460,17 @@ fn contact_view(view: api.ContactView) -> local_api_types.ContactView {
     budget_granted: view.budget_granted,
     budget_used: view.budget_used,
     held: view.held,
+    trouble: option.map(view.trouble, contact_trouble),
   )
+}
+
+/// A runtime contact's trouble as the local API's.
+fn contact_trouble(
+  trouble: api.ContactTrouble,
+) -> local_api_types.ContactTrouble {
+  case trouble {
+    api.HelloFailed -> local_api_types.HelloFailed
+  }
 }
 
 /// A runtime phase name as the local API's, which the wire format pins.

@@ -416,6 +416,7 @@ pub type JobKind {
   ExpireOffers
   Process
   Contacts
+  FailedHellos
   Deliveries
   MessageState
   Audit
@@ -1582,6 +1583,21 @@ pub fn contacts(
   name: Handle(Message),
 ) -> Result(List(store.ContactRecord), Failure) {
   run(name, Contacts, fn(state) { fault(store.contacts(state.store)) })
+}
+
+/// The contacts whose `Hello` was given up on (`store.failed_hellos`),
+/// whatever their phase is now.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.failed_hellos(name)
+/// // -> Ok([contact])
+/// ```
+pub fn failed_hellos(
+  name: Handle(Message),
+) -> Result(List(Id(Contact)), Failure) {
+  run(name, FailedHellos, fn(state) { fault(store.failed_hellos(state.store)) })
 }
 
 /// Ready deliveries, oldest first.
@@ -3563,6 +3579,7 @@ pub fn kind_label(kind: JobKind) -> String {
     ExpireOffers -> "expire_offers"
     Process -> "process"
     Contacts -> "contacts"
+    FailedHellos -> "failed_hellos"
     Deliveries -> "deliveries"
     MessageState -> "message_state"
     Audit -> "audit"

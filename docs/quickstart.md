@@ -139,7 +139,9 @@ rm -f /tmp/invite.ticket
 Wait ~15-45 seconds until `pondline contacts list` shows `active` on both
 sides (if A omitted `--auto-approve`, A runs
 `pondline contact approve --contact "bob"` once B appears in
-`pending_approval`).
+`pending_approval`). If B's line says `trouble=hello_failed`, B's daemon gave
+up on sending its first message. Ask A whether B appears there. If not, B
+closes the contact and pairs again with a new invitation.
 
 ### 3. Send, receive, and check end-to-end receipts
 

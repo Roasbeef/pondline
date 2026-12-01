@@ -5,7 +5,7 @@
 import core/id
 import daemon/cli.{
   type ContactEntry, ContactEntry, DecodeText, Encoded, KeepEncoded,
-  ReceiveMessages, ShowAudit, ShowMessages,
+  ListContacts, ReceiveMessages, ShowAudit, ShowMessages,
 }
 import daemon/cli_render
 import gleam/bit_array
@@ -123,6 +123,22 @@ pub fn contacts_are_sorted_by_latest_activity_with_a_blank_line_between_test() {
     <> "kevin  (38a2bfd3)\n"
     <> "  1970-01-01 00:00:10Z  ->  text/plain  7129a71c\n    ok\n\n"
     <> "  1970-01-01 00:00:20Z  <-  text/plain  7129a71c\n    ok\n"
+}
+
+/// A daemon from before contacts had a `trouble` leaves the field out, and
+/// its contacts are still shown.
+pub fn contacts_from_an_older_daemon_are_shown_test() {
+  let older =
+    "{\"contacts\":[{\"contact\":\""
+    <> kevin
+    <> "\",\"phase\":\"awaiting_accept\",\"description\":\"kevin\","
+    <> "\"budget_granted\":10,\"budget_used\":0,\"held\":0}]}"
+  let assert Ok(result) = json.parse(older, decode.dynamic)
+  let assert Ok(cli_render.Rendered(stdout:, ..)) =
+    cli_render.render(ListContacts, result, [])
+
+  assert stdout
+    == <<kevin:utf8, " awaiting_accept budget=0/10 held=0 kevin\n":utf8>>
 }
 
 pub fn a_multi_line_payload_is_indented_on_every_line_test() {

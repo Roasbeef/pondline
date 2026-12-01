@@ -229,6 +229,7 @@ fn state_line(result: Dynamic) -> Result(Rendered, String) {
 
 /// The contacts as one line each:
 /// `<contact> <phase> budget=<used>/<granted> held=<n> <description>`.
+/// `trouble=<name>` comes before the description of a contact that has one.
 fn contacts(result: Dynamic) -> Result(Rendered, String) {
   let row = {
     use contact <- decode.field("contact", decode.string)
@@ -238,14 +239,31 @@ fn contacts(result: Dynamic) -> Result(Rendered, String) {
     use used <- decode.field("budget_used", decode.int)
     use held <- decode.field("held", decode.int)
 
+    // A daemon from before this field was added leaves it out.
+    use trouble <- decode.optional_field(
+      "trouble",
+      None,
+      decode.optional(decode.string),
+    )
+
+    // Only a contact in trouble has the extra word, so every other line is
+    // what it always was.
+    let trouble = case trouble {
+      Some(name) -> ["trouble=" <> name]
+      None -> []
+    }
+
     decode.success(string.join(
-      [
-        contact,
-        phase,
-        "budget=" <> int.to_string(used) <> "/" <> int.to_string(granted),
-        "held=" <> int.to_string(held),
-        description,
-      ],
+      list.flatten([
+        [
+          contact,
+          phase,
+          "budget=" <> int.to_string(used) <> "/" <> int.to_string(granted),
+          "held=" <> int.to_string(held),
+        ],
+        trouble,
+        [description],
+      ]),
       " ",
     ))
   }

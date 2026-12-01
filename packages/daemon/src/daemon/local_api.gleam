@@ -1620,7 +1620,20 @@ fn contact_json(view: ContactView) -> Json {
     #("budget_granted", json.int(view.budget_granted)),
     #("budget_used", json.int(view.budget_used)),
     #("held", json.int(view.held)),
+    #(
+      "trouble",
+      json.nullable(view.trouble, fn(trouble) {
+        json.string(contact_trouble_name(trouble))
+      }),
+    ),
   ])
+}
+
+/// The wire name of a contact's trouble.
+fn contact_trouble_name(trouble: local_api_types.ContactTrouble) -> String {
+  case trouble {
+    local_api_types.HelloFailed -> "hello_failed"
+  }
 }
 
 /// The wire name of a phase.

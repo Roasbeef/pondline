@@ -324,6 +324,15 @@ pub type PhaseName {
   Closed
 }
 
+/// What is wrong with a contact that its phase does not show.
+pub type ContactTrouble {
+  /// The contact is waiting for an answer, but the message that opens the
+  /// pairing was given up on. It may have arrived even so, when only the
+  /// mailbox's answer was lost, and so the contact is not closed: an answer
+  /// still makes it active.
+  HelloFailed
+}
+
 /// One relationship as an operator or agent sees it.
 pub type ContactView {
   ContactView(
@@ -342,6 +351,8 @@ pub type ContactView {
     budget_used: Int,
     /// How many are stored over budget, waiting for `raise_budget`.
     held: Int,
+    /// What is wrong with it, if anything is known to be.
+    trouble: Option(ContactTrouble),
   )
 }
 
@@ -1625,7 +1636,15 @@ pub fn contacts(daemon: Daemon) -> Result(List(ContactView), ApiError) {
     engine.contacts(daemon.engine) |> result.map_error(from_failure),
   )
 
-  Ok(list.map(records, fn(record) { contact_view(daemon.suite, record) }))
+  // This is read second. A `Hello` that fails in between is then reported
+  // now, and an answer in between is shown by the next call.
+  use failed <- result.try(
+    engine.failed_hellos(daemon.engine) |> result.map_error(from_failure),
+  )
+
+  Ok(
+    list.map(records, fn(record) { contact_view(daemon.suite, record, failed) }),
+  )
 }
 
 /// Approves a pending relationship.
@@ -2493,7 +2512,11 @@ fn from_failure(failure: engine.Failure) -> ApiError {
 }
 
 /// A stored relationship as the contract's view of it.
-fn contact_view(suite: Suite, record: store.ContactRecord) -> ContactView {
+fn contact_view(
+  suite: Suite,
+  record: store.ContactRecord,
+  failed_hellos: List(Id(Contact)),
+) -> ContactView {
   let current = record.relationship
   let budget = current.budget
 
@@ -2505,7 +2528,29 @@ fn contact_view(suite: Suite, record: store.ContactRecord) -> ContactView {
     budget_granted: budget.granted,
     budget_used: budget.used,
     held: list.length(budget.held),
+    trouble: contact_trouble(current, failed_hellos),
   )
+}
+
+/// What is wrong with a contact. Only one that still waits for an answer
+/// can have a failed `Hello` that matters: in every later phase the answer
+/// came, or the contact is closed.
+fn contact_trouble(
+  current: relationship.Relationship,
+  failed_hellos: List(Id(Contact)),
+) -> Option(ContactTrouble) {
+  case current.phase {
+    relationship.AwaitingAccept(_) ->
+      case list.contains(failed_hellos, current.contact) {
+        True -> Some(HelloFailed)
+        False -> None
+      }
+
+    relationship.Joining(..)
+    | relationship.PendingApproval(_)
+    | relationship.Active(_)
+    | relationship.Closed(_) -> None
+  }
 }
 
 /// The relationship's phase as the contract names it, without the session.

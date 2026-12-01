@@ -71,6 +71,12 @@ pub fn contact() -> Id(Contact) {
   identifier
 }
 
+/// A contact that still waits for an answer, and whose `Hello` failed.
+pub fn waiting() -> Id(Contact) {
+  let assert Ok(identifier) = id.from_bytes(<<4:128>>)
+  identifier
+}
+
 /// A fixed message id.
 pub fn message() -> Id(Message) {
   let assert Ok(identifier) = id.from_bytes(<<2:128>>)
@@ -294,6 +300,17 @@ pub fn backend(fake: Fake) -> Backend {
           budget_granted: 10,
           budget_used: 3,
           held: 1,
+          trouble: option.None,
+        ),
+        local_api_types.ContactView(
+          contact: waiting(),
+          phase: local_api_types.AwaitingAccept,
+          description: "carol",
+          peer_fingerprint: option.Some("cd34"),
+          budget_granted: 10,
+          budget_used: 0,
+          held: 0,
+          trouble: option.Some(local_api_types.HelloFailed),
         ),
       ])
     },
