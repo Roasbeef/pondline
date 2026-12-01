@@ -375,13 +375,15 @@ pub const max_intro_offers = 8
 pub const max_intro_offer_bytes = 128
 
 /// The largest body of an intro admission. A proof of work's is 8 bytes.
-/// Any other kind is read and then refused (ADR-017). 4096 is the least
-/// credential size that the MPP core draft says servers must handle, since
-/// an MPP credential repeats its challenge, invoice included. No paid
-/// admission has been designed, so the admission ADR must check the real
-/// formats against this. A larger body is malformed. With the largest body,
-/// a whole `IntroAppend` is 6309 bytes.
-pub const max_intro_admission_bytes = 4096
+/// Any other kind is read and then refused (ADR-017). An MPP credential
+/// repeats its challenge, invoice included, and one with 20 route hints was
+/// measured at 4330 bytes. 16,384 is the most that Stoa's MPP package
+/// accepts, and it holds a credential with the longest invoice Stoa can
+/// issue. A lower limit could refuse a credential after it was paid for. No
+/// paid admission has been designed, so the admission ADR must check the
+/// real formats against this. A larger body is malformed. With the largest
+/// body, a whole `IntroAppend` is 18,597 bytes.
+pub const max_intro_admission_bytes = 16_384
 
 /// How long an admitted intro append counts towards its queue's hourly rate
 /// and its admission row is kept: one hour, the period

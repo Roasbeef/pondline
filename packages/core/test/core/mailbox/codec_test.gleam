@@ -1511,8 +1511,8 @@ pub fn the_postage_bounds_fit_the_message_bounds_test() {
     )
   let answer = with_offers(keys, largest_offers(limits.max_intro_offers))
 
-  assert limits.max_intro_admission_bytes == 4096
-  assert bit_array.byte_size(request) == 6309
+  assert limits.max_intro_admission_bytes == 16_384
+  assert bit_array.byte_size(request) == 18_597
   assert bit_array.byte_size(request) <= codec.max_request_bytes()
   let assert Ok(protocol.IntroAppend(admission: protocol.UnknownAdmission, ..)) =
     codec.decode_request(request)

@@ -466,13 +466,13 @@ pub fn an_unknown_admission_is_refused_and_never_recorded_test() {
   }
 
   capture_start()
-  let refused = ask(4096)
-  let malformed = ask(4097)
+  let refused = ask(16_384)
+  let malformed = ask(16_385)
   let captured = string.lowercase(flattened(capture_stop()))
 
   // The first is the largest `IntroAppend` there can be.
-  assert refused == #(6309, protocol.Refused(protocol.BadAdmission))
-  assert malformed == #(6310, protocol.Refused(protocol.Malformed))
+  assert refused == #(18_597, protocol.Refused(protocol.BadAdmission))
+  assert malformed == #(18_598, protocol.Refused(protocol.Malformed))
 
   assert string.contains(captured, "response=refused")
   assert !string.contains(captured, "185,185")

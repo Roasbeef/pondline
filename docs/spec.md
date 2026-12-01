@@ -852,7 +852,7 @@ These are engineering starting points, not measured optimal values.
 | Intro key | 1601-byte documents (`intro_key_bytes`), at most 2 per queue (`max_intro_keys`); a rotated-out key is kept 49 hours (`intro_key_overlap_seconds`) (ADR-017) |
 | Name record | At most 255 bytes (`max_name_record_bytes`), printed with a 1-hour TTL (`name_record_ttl_seconds`), TTLs over 24 hours flagged (`max_name_record_ttl_seconds`); the well-known document at most 1024 bytes (`max_well_known_bytes`) (ADR-017) |
 | DNSSEC chain | At most 32 KiB (`max_dnssec_chain_bytes`) across at most 8 zones, the root included (`max_dnssec_zones`), costing at most 64 signature verifications in all (`max_dnssec_verifications`) (ADR-017) |
-| Intro postage | 1 to 8 offers (`max_intro_offers`), each with a body of at most 128 bytes (`max_intro_offer_bytes`); an admission body is at most 4096 bytes (`max_intro_admission_bytes`). A requester that predates a higher limit on offers refuses the whole answer (ADR-017) |
+| Intro postage | 1 to 8 offers (`max_intro_offers`), each with a body of at most 128 bytes (`max_intro_offer_bytes`); an admission body is at most 16,384 bytes (`max_intro_admission_bytes`). A requester that predates a higher limit on offers refuses the whole answer (ADR-017) |
 | Intro admission window | 1 hour (`intro_window_seconds`), which must stay longer than two challenge epochs (ADR-017) |
 | Intro proof of work | 16 to 28 leading zero bits (`min_intro_pow_bits`, `max_intro_pow_bits`), 22 on every new queue (`intro_pow_bits`), challenges good for the current and previous 10-minute epoch (`intro_challenge_seconds`) (ADR-017) |
 | Initial queue capacity | 64 MiB, with separate message/rate limits |
