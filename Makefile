@@ -68,7 +68,7 @@ release: ## Build the self-contained release into build/release/<platform>/pondl
 	@scripts/release.sh
 
 .PHONY: release-smoke
-release-smoke: ## Boot the release with no erl, gleam or Homebrew: mailbox, three daemons, pair by ticket and by spoken code, send
+release-smoke: ## Boot the release with no erl, gleam or Homebrew: mailbox, four daemons, pair by ticket and by spoken code, send, refuse unsafe names
 	@scripts/release-smoke.sh
 
 .PHONY: dist

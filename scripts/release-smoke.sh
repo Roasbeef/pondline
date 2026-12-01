@@ -3,7 +3,8 @@
 # Prove a built (or installed) Pondline release runs on its own: one
 # mailbox and two daemons on loopback, paired, one message sent and
 # received, then a spoken-code pairing (ADR-016) of a third daemon, then a
-# misheard code refused, everything through the release's launchers in an environment
+# misheard code refused, then the refusals that protect published names
+# (ADR-017), everything through the release's launchers in an environment
 # with no Erlang, Gleam, Rust or Homebrew reachable.
 #
 #   scripts/release-smoke.sh                  # build/release/<platform>/pondline
@@ -34,7 +35,18 @@
 #      list the other as active and C's payload reaches A byte for byte;
 #   9. a misheard code: with one word replaced, both sides exit 5
 #      (confirmation_failed) and neither gains a contact;
-#  10. every process stops on SIGTERM.
+#  10. published names, refusals only: a daemon with a loopback mailbox
+#      will neither publish a name nor send a request to one. A fourth
+#      daemon D, whose mailbox is an onion, refuses a chain whose only
+#      fault is that its root is not the real one. Each exits 5 with its
+#      own message and saves nothing;
+#  11. every process stops on SIGTERM.
+#
+# Step 10 doesn't pair by name. A release publishes only onion mailboxes and
+# trusts only the real DNS root, and no setting changes either, so pairing by
+# name needs Tor and a signed domain. The daemon's tests and the simulation
+# pair by name with a test root, in process. D never touches the network:
+# scripts/smoke/idle-sidecar.sh stands in for its Tor sidecar.
 #
 # The spoken code is a secret (the words are the PAKE password). It travels
 # from A's output file to C's standard input through a shell variable, is
@@ -413,7 +425,64 @@ CODE=""
 HEARD=""
 step "ok   misheard code: both sides exit 5 (confirmation_failed), no new contact on either"
 
-# ---------------------------------------------------------------- 10. stop
+# ------------------------------------------------------ 10. name refusals
+
+SMOKE="$ROOT/scripts/smoke"
+NAME=smoke@example.com
+
+# Runs a command that the daemon must refuse: exit 5, with `text` in what it
+# says. The text matters, because exit 5 alone could be another refusal.
+refused() {
+  local what=$1 text=$2
+  shift 2
+  RC=0
+  pondline "$@" >"$T/refused.out" 2>&1 || RC=$?
+  [ "$RC" -eq 5 ] || die "$what exited $RC, want 5: $(cat "$T/refused.out")"
+  grep -qF -- "$text" "$T/refused.out" \
+    || die "$what was refused for another reason: $(cat "$T/refused.out")"
+}
+
+# A list that must be empty. The command has to succeed, so that a daemon
+# that does not answer cannot pass for one that saved nothing.
+saved_nothing() {
+  local what=$1 key=$2
+  shift 2
+  got=$(pondline "$@" --json) || die "$what failed"
+  printf '%s' "$got" | tr -d '[:space:]' | grep -qF "\"$key\":[]" \
+    || die "$what is not empty: $got"
+}
+
+refused "name create with a loopback mailbox" \
+  "a published name needs an onion mailbox" \
+  name create --name "$NAME"
+saved_nothing "A's name show" names name show
+
+refused "intro request with a loopback mailbox" \
+  "a request to a published name needs an onion mailbox" \
+  intro request "$NAME" --description "smoke" --budget 10 \
+  --chain-file "$SMOKE/untrusted.chain"
+saved_nothing "A's intro sent" requests intro sent
+
+# D's mailbox is a made-up onion that is never contacted. D starts although
+# Tor never connects, and a supplied chain is checked without Tor.
+ONION=tnznpjescywabmxxwcoccrrjxswuiduqbhjc4gvoyenlqnnannttf5ad.onion
+cp "$SMOKE/idle-sidecar.sh" "$T/idle-sidecar"
+chmod 700 "$T/idle-sidecar"
+mailbox grant --db "$T/mailbox.db" --queues 20 --out "$T/d.cap" >/dev/null || die "grant D"
+mkdir -m 700 "$T/d"
+spawn "daemon-d.log" "$PONDLINE" daemon --state-dir "$T/d" \
+  --mailbox "$ONION:9000" --provision-file "$T/d.cap" --carrier tor \
+  --tor-bin "$T/idle-sidecar"
+wait_for 30 grep -q '^ready ' "$T/daemon-d.log" || die "daemon d did not start"
+
+refused "intro request with an untrusted chain" \
+  "the chain does not start at a root key this release trusts" \
+  intro request "$NAME" --state-dir "$T/d" --description "smoke" --budget 10 \
+  --chain-file "$SMOKE/untrusted.chain"
+saved_nothing "D's intro sent" requests intro sent --state-dir "$T/d"
+step "ok   names: loopback mailboxes and an untrusted chain refused (exit 5), nothing saved"
+
+# ---------------------------------------------------------------- 11. stop
 
 for pid in $PIDS; do kill -TERM "$pid"; done
 for pid in $PIDS; do
@@ -426,5 +495,5 @@ PIDS=""
 if ps -axww -o command= | grep -F -- "$T/" | grep -v grep >/dev/null; then
   die "a process using $T outlived the stop"
 fi
-step "ok   mailbox and all three daemons stopped on SIGTERM"
+step "ok   mailbox and all four daemons stopped on SIGTERM"
 step "PASS release smoke ($((SECONDS - START))s)"
