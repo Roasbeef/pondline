@@ -17,11 +17,11 @@ process.
   `fullfsync=ON`, `foreign_keys=ON`, a busy timeout), `PRAGMA user_version`
   migrations, `transaction`, and every SQL statement in the package. The SQL
   text is generated (ADR-007): the migrations are `sql/001_initial.sql`,
-  `sql/002_blobs.sql` (ADR-009) and `sql/003_rendezvous.sql` (ADR-016),
-  which `dev/embed_schema.gleam` embeds in
+  `sql/002_blobs.sql` (ADR-009), `sql/003_rendezvous.sql` (ADR-016) and
+  `sql/004_intro.sql` (ADR-017), which `dev/embed_schema.gleam` embeds in
   `mailbox/schema` (`version`, `migrations`), and the statements are named
   queries in `src/mailbox/sql/*.sql` (`grants`, `queues`, `envelopes`,
-  `blobs`, `rendezvous`), which parrot generates into `mailbox/sql`. The store's `query`, `write` and `bind`
+  `blobs`, `rendezvous`, `intro`), which parrot generates into `mailbox/sql`. The store's `query`, `write` and `bind`
   bridge binds the generated parameters as sqlight values; only the pragmas,
   the transaction statements and the migration runner are hand-written.
   After editing any `.sql` file run `make gen-sql` (needs `sqlite3`, and the
@@ -32,8 +32,8 @@ process.
   provisioning capability once and stores only its hash. `PutBlob` and
   `GetBlob` (ADR-009) store and return a ticket's sealed invitation.
   `serve(store, now, random, request) -> Served(response, wakes)` is the
-  full form: `random` draws a rendezvous nameplate, and `wakes` lists the
-  notifier keys the commit owes. `handle` is `serve` over
+  full form: `random` draws a rendezvous nameplate and the intro queues'
+  challenge secret, and `wakes` lists the notifier keys the commit owes. `handle` is `serve` over
   `primitives.random_bytes` with the wakes dropped. `rendezvous_wake(read)`
   is the key a `RendezvousFetch` waits under, the SHA-256 of its read
   capability. `nameplate_draws` (32) bounds the nameplate draw.
@@ -53,6 +53,38 @@ process.
   `put_rendezvous`, `claim_rendezvous`, `put_rendezvous_message` and
   `delete_rendezvous` are the writes. `SweepReport` gained `rendezvous`,
   the count of expired slots the sweep deleted.
+- The intro queue (ADR-017), end to end. `004_intro.sql` adds
+  `queues.kind`, 0 for an ordinary queue (and every older row) and 1 for an
+  intro queue, and `queues.intro_difficulty`, NULL where proof of work is
+  not offered. `CHECK`s require an intro queue's append hash to be empty and
+  an ordinary queue's not to be, and allow a difficulty only on an intro
+  queue. The kind never depends on the difficulty, so a later postage method
+  adds its own nullable column with the same check and no table rebuild.
+  Nothing ties the `intro_keys` or `intro_admissions` rows to an intro
+  queue in the schema; only `service` writes them. The migration also adds
+  `intro_keys` (one row per queue: the current and the previous document),
+  `intro_admissions` (queue, derived identifier, full digest, accepted
+  deadline, time admitted) and `intro_state` (one row: the 32-byte
+  `mailbox_secret` and `time_floor`). In `mailbox/store`, a `QueueRecord`
+  has a `QueueKind`, `Ordinary(append_hash)` or `Intro(policy)`.
+  `IntroState` wraps the secret in a `Secret`, `intro_time` is the time that
+  epochs and the window read, and `purge_intro_admissions` is the only
+  deletion of admission rows besides the queue's cascade.
+  `limits.intro_window_seconds` (3600) is the window. In `mailbox/service`,
+  `open_queue` finds the queue for both public operations. Nothing changes
+  a stored policy. `SweepReport` does not count admission rows.
+- `mailbox/postage` (ADR-017): the only module that names a postage method.
+  `Policy` is opaque, with one variant, a proof of work of some difficulty.
+  `default_policy` (`limits.intro_pow_bits`, 22) is what new intro queues
+  get, and `from_stored` and `to_stored` map a policy to the optional
+  `queues.intro_difficulty`. `from_stored` fails without a difficulty, or
+  with one outside `min_intro_pow_bits` to `max_intro_pow_bits`. The store
+  reports either as `Corrupt`, so every request that names that queue,
+  `DeleteQueue` included, is `Unavailable` until the row is repaired. No
+  other queue is affected. Narrowing the range needs a migration first. `offers` makes what `GetIntroKey` answers, and
+  `admits` judges an admission. They are pure functions of their arguments.
+  A new method is a variant of `Policy` here, and of `Offer` and `Admission`
+  in `core/mailbox/protocol`.
 - `mailbox/coordinator`: the storage coordinator, a `weft/actor`, the one
   writer. It receives complete commands and tells the notifier after an
   append commits. It opens the store in its initialiser so a bad file fails
@@ -113,7 +145,8 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
   soft: no coordinator or no reply in time is `Refused(Unavailable)`.
 - Coordinator to notifier: a `Notify` for each key in `Served.wakes`,
   following the commit and preceding the reply: the queue identifier after
-  an `Appended` (16 bytes), and after a rendezvous send or close the read
+  an `Appended` (16 bytes; for an `IntroAppend`, only when it stored a new
+  request), and after a rendezvous send or close the read
   hash of each side that reads it (32 bytes). The lengths differ, so a
   queue key never wakes a rendezvous waiter or the reverse.
 - Long-polling caller to notifier: `Wait`, then a synchronous `Forget`, so no
@@ -185,10 +218,57 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
   sweep runs: every query that serves a request filters on
   `expires_at >= now`, so a slot is live at its expiry second and the
   sweep spares it then.
-- Nameplate randomness is injectable in `service.serve` and through
-  `node.Config.random` (and `coordinator.Config.random`); production
-  passes `None`, which the coordinator turns into
-  `primitives.random_bytes`. Nothing else the mailbox serves draws.
+- The randomness of nameplates and of the challenge secret is injectable in
+  `service.serve` and through `node.Config.random` (and
+  `coordinator.Config.random`); production passes `None`, which the
+  coordinator turns into `primitives.random_bytes`. Nothing else the
+  mailbox serves draws.
+- An intro queue (ADR-017) has no append capability. `Append` and `PutBlob`
+  on one are `Unauthorized` whatever is presented. `Fetch`, `Ack` and
+  `DeleteQueue` work as on any queue, and deleting one cascades to its keys
+  and admission rows. `PutIntroKey` on an ordinary queue is `Unauthorized`.
+  Any queue of the other kind under the same identifier is a `Conflict`.
+- A missing queue, an ordinary one and an intro queue with no key yet all
+  answer `Unauthorized` to `GetIntroKey` and `IntroAppend`. `GetIntroKey`
+  opens no transaction, and its one offer costs one HMAC.
+- An `IntroAppend` is checked in this order: the request's length
+  (`Malformed`, from its bytes alone and before any lock); then, in one
+  write transaction, that the queue is open (`Unauthorized`); whether the
+  request is known, from its envelope, its tombstone or its admission row
+  in the window (the first receipt again, or `Conflict` if the full digest
+  differs); the hourly rate, the pending bound and the bytes
+  (`QuotaExceeded`); the deadline, after now and at most
+  `invitation_window_seconds` away (`BadDeadline`); and the admission
+  (`BadAdmission`). A refused append writes nothing, so it never counts,
+  but it does take the write lock.
+- Postage is judged only in that last check, inside the transaction, by
+  `postage.admits`, which makes no network call. A proof of work is tried
+  against at most two epochs. An admission of an unknown kind costs no
+  HMAC or proof hash, and its body is dropped by the codec, so nothing here
+  can record it. Offers and admissions read `intro_time`, not the clock
+  (`intro_test.postage_costs_nothing_before_its_turn_test`,
+  `intro_test.postage_is_judged_inside_the_transaction_test`).
+- Only the append that stores a request wakes the long poll. A retry needs
+  no credential, so if it did, anyone could end the owner's polls for free.
+- An admission row outlives its envelope. It goes once its age reaches
+  `limits.intro_window_seconds`, which must be longer than two challenge epochs
+  (`intro_test` checks it), so a spent proof has expired by then. Reads
+  ignore a row outside the window, each admitted append purges all such
+  rows first, and the sweep purges them too, so nothing waits for the
+  sweeper. An envelope past its deadline is not pending, swept or not.
+- Deleting a row raises `time_floor` to the instant that row left the
+  window, in the same transaction. Epochs and the window read `intro_time`,
+  the later of the clock and the floor, so a clock that jumps ahead and is
+  set back cannot bring back a spent proof. Deadlines use the clock. A row
+  dated in the future counts towards the rate until the clock passes it.
+- `mailbox_secret` is drawn in the transaction that creates the mailbox's
+  first intro queue, and is never replaced, not at a start and not when the
+  intro queues are deleted. It is the one value in the file that is not
+  public, ciphertext or a hash. It grants nothing: whoever reads it can
+  compute future challenges and do their work early.
+- An intro request's bytes are charged to its queue. The key documents and
+  the admission rows are not, because the schema and the rate bound them:
+  two documents, and 60 rows in the window.
 - `mailbox/schema` and `mailbox/sql` are generated and never edited by hand,
   and a migration file that has shipped never changes: a schema change is a
   new `sql/NNN_*.sql`. `test/mailbox/sql_drift_test.gleam` checks offline
@@ -227,7 +307,12 @@ the trimmed copy of its runtime in `mailbox/internal/sql_param` instead
   `call_timeout_ms` coordinator calls plus the wait, only when the
   coordinator is stuck); no TLS, auth headers, admin API or metrics; no per-connection
   or per-address rate limit and no cap on concurrent connections; no
-  per-operation rate limit beyond the byte quota; no
+  per-operation rate limit beyond the byte quota and an intro queue's
+  hourly admissions, so anyone who knows an open intro queue can make the
+  writer check refused appends; an intro queue deleted and created again
+  under the same identifier accepts a spent proof while its epoch lasts
+  (it takes the admin capability and a grant,
+  `intro_reuse_test.a_recreated_queue_accepts_a_spent_proof_test`); no
   replication; no revocation or rotation; a `Fetch` and the sweeper share the
   coordinator's single connection, so reads are serialized with writes.
 
@@ -252,8 +337,8 @@ default and checks each set seam reaches its boundary.
   fails.
 - **Randomness** (`random`, production `None` = `primitives.random_bytes`):
   the source the coordinator hands `service.serve`, from which a
-  rendezvous nameplate is drawn, so a simulation's replayed seed opens each
-  slot under the same nameplate
+  rendezvous nameplate and the challenge secret are drawn, so a
+  simulation's replayed seed opens each slot under the same nameplate
   (`seams_test.an_injected_random_source_draws_the_nameplate_test`).
 - **Database location**: already `path`, which takes a shared-cache in-memory
   URI.
@@ -264,6 +349,9 @@ default and checks each set seam reaches its boundary.
   rendezvous operations), §8.4, §10.2.
 - `docs/adr/016-spoken-pairing-codes.md` (the rendezvous slot and its
   limits).
+- `docs/adr/017-named-intro-endpoints.md` (the addendum) and
+  `docs/crypto-profile-v1.md` §13 (intro queues, the challenge and the
+  proof).
 - `docs/review/2026-10-31-design-review.md` Review B §3.8 (tombstones) and
   §3.10 (SQLite durability, no interactive transactions).
 - `docs/gleam-style.md` Part III (actors) and Part IV.

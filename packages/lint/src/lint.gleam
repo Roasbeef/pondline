@@ -20,8 +20,8 @@
 //// disabled, so the false-positive rate on this corpus is a thing to
 //// measure before gating on it — the same staging `scripts/doc_check.sh`
 //// went through, and for the same reason
-//// R0, R1, R2, R4, R6, R7, R10, R11, R13, R14, R15, R16, R19, R20, R21 and
-//// R22 have made that argument and gate; R5 and R9 have a census to clear
+//// R0, R1, R2, R4, R6, R7, R10, R11, R13, R14, R15, R16, R19, R20, R21, R22
+//// and R23 have made that argument and gate; R5 and R9 have a census to clear
 //// first; R3, R8, R12, R17 and R18 warn permanently. The
 //// decision is data, in `finding.error_by_default`, which is where each
 //// argument is written down; `lint/cli`'s `--error` promotes one for a
@@ -70,6 +70,7 @@ import glexer/token
 import lint/finding.{type Finding, Finding}
 import lint/flow_order
 import lint/function_doc
+import lint/guarded_import
 import lint/layout
 import lint/module_doc
 import lint/policy.{type Eager, type Policy}
@@ -179,6 +180,7 @@ pub fn check_with(
         |> list.append(backstop(found, code, policy))
         |> list.append(foreign)
         |> list.append(portable.imports(package, module))
+        |> list.append(guarded_import.findings(module, path, package, own))
         |> list.append(layout.findings(blocks, lines, at, policy))
         |> list.append(orientation)
       locate(path, lines.starts, all)

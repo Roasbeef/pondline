@@ -216,6 +216,203 @@ pub const max_rendezvous_failures = 3
 /// The window `max_rendezvous_failures` is counted over (24 hours).
 pub const rendezvous_failure_window_seconds = 86_400
 
+/// How many intro requests one intro queue holds pending (ADR-017). At
+/// `max_intro_request_bytes` padded this is 1 MiB per name, at the mailbox
+/// and at the named daemon alike.
+pub const max_pending_intro_requests = 256
+
+/// How many intro appends a mailbox admits per intro queue in a sliding
+/// hour (ADR-017). Postage prices each append; this caps what any amount
+/// of postage can buy, and is checked before the postage is.
+pub const max_intro_appends_per_hour = 60
+
+/// The padded size a mailbox stores and charges for every intro request:
+/// the smallest padding bucket (ADR-017). On the wire a request is exactly
+/// `intro_request_bytes`.
+pub const max_intro_request_bytes = 4096
+
+/// The exact length of a sealed intro request (crypto profile §13):
+/// version, key prefix, ephemeral key, ML-KEM ciphertext, commitment, and
+/// the sealed plaintext with its tag.
+pub const intro_request_bytes = 2169
+
+/// The fixed length an intro request's plaintext is padded to. The
+/// largest plaintext, a ticket and a description at their limits with
+/// their lengths and the deadline, is 459 bytes.
+pub const intro_plaintext_bytes = 512
+
+/// The length of an intro key document: a version byte, an X25519 public
+/// key and an ML-KEM-1024 encapsulation key (crypto profile §13).
+pub const intro_key_bytes = 1601
+
+/// How many intro key documents an intro queue holds: the current key
+/// and, during a rotation, its predecessor (ADR-017).
+pub const max_intro_keys = 2
+
+/// The largest name record string: one TXT character-string.
+pub const max_name_record_bytes = 255
+
+/// The TTL `name create` writes into the record it prints (one hour).
+pub const name_record_ttl_seconds = 3600
+
+/// The longest TTL the rotation overlap allows for (24 hours). `name
+/// show` warns when the live record's TTL is longer.
+pub const max_name_record_ttl_seconds = 86_400
+
+/// How long a named daemon keeps a rotated-out intro key (49 hours): the
+/// longest record TTL, the invitation window, and the hour of clock
+/// difference by which a sealed deadline may exceed that window. A request
+/// sealed against a record cached just before the operator changed DNS can
+/// then still be opened, if the change was made as soon as the record was
+/// given out. The daemon cannot see when DNS changes.
+pub const intro_key_overlap_seconds = 176_400
+
+/// How many names one daemon holds, counting those it is still removing
+/// (8, ADR-017). Each live name keeps an intro queue, a long poll and up to
+/// `max_pending_intro_requests` stored requests of under a kilobyte each,
+/// so this bounds what strangers can make a daemon store before its
+/// operator decides at about 2 MB. A removed name counts until its
+/// overlap ends, which stops a daemon that creates and removes names in a
+/// loop from collecting key pairs.
+pub const max_published_names = 8
+
+/// How many requests one name approves by itself in
+/// `auto_approval_seconds` (16, ADR-017). An approval with nobody watching
+/// makes a relationship that is never deleted, a queue that spends the
+/// daemon's provisioning allowance, and a fetcher. The mailbox's hourly
+/// rate is no bound on that, because the mailbox itself can seal requests.
+/// A request past this waits for the operator like any other.
+pub const max_auto_approvals = 16
+
+/// The window `max_auto_approvals` is counted over (24 hours). It is a
+/// fixed window, so up to twice the number can fall around its boundary.
+pub const auto_approval_seconds = 86_400
+
+/// The inbound budget of a contact that a name approved by itself (10
+/// messages). It is far below the daemon's default for an `accept`, since
+/// nobody chose this contact; the operator raises it for one worth keeping.
+pub const auto_approval_budget = 10
+
+/// The largest DNSSEC authentication chain the verifier reads (32 KiB).
+pub const max_dnssec_chain_bytes = 32_768
+
+/// The most zones a DNSSEC chain may cross, the root included.
+pub const max_dnssec_zones = 8
+
+/// The most signature verifications one DNSSEC chain may cost, across
+/// every zone (ADR-017). A chain of `max_dnssec_zones` zones has at most
+/// 16 RRsets, so this is four attempts each. Key tags are 16 bits and may
+/// collide, so without it a chain could pair many keys with many
+/// signatures and make the verifier try them all (CVE-2023-50387).
+pub const max_dnssec_verifications = 64
+
+/// The largest DNS response the resolver client reads (16 KiB, ADR-017).
+/// DNS over TCP allows 64 KiB. A response that is any use holds one RRset of
+/// one chain, and the largest whole chain captured on 2026-11-29 is 4 KiB,
+/// so this is four times a whole chain. A length prefix above it is refused
+/// before any of the message is read.
+pub const max_dns_message_bytes = 16_384
+
+/// The most records the resolver client decodes from one DNS answer (64).
+/// An answer is one RRset and its signatures. The largest captured one has
+/// 5 records, so 64 leaves room for a key rollover. Every record decoded
+/// costs at most one name expansion of 255 bytes and one signer, and a
+/// count above this is refused before the first record is read.
+pub const max_dns_answer_records = 64
+
+/// The most compression pointers followed in reading one DNS name (10).
+/// Each pointer must also point strictly before the part of the name it
+/// was reached from, so a loop is impossible; this bounds the cost of a
+/// long chain of pointers that all point backwards. Real servers use one
+/// pointer, or two, for a name.
+pub const max_dns_name_pointers = 10
+
+/// The least proof-of-work difficulty a mailbox may ask of an intro
+/// append, in leading zero bits (ADR-017).
+pub const min_intro_pow_bits = 16
+
+/// The most proof-of-work difficulty a requester will spend on, in
+/// leading zero bits. A challenge above it is refused, so a mailbox cannot
+/// demand unbounded work.
+pub const max_intro_pow_bits = 28
+
+/// How long one proof-of-work challenge epoch lasts (10 minutes). The
+/// mailbox accepts the current epoch's challenge and the previous one's.
+pub const intro_challenge_seconds = 600
+
+/// How long an outgoing intro request lives (23 hours): the invitation
+/// window less `retention_slack_seconds`. Its invitation, the deadline
+/// sealed inside it and the retention it asks for all end then, by the
+/// requester's clock. The intro mailbox allows no deadline more than the
+/// invitation window ahead of its own clock, so the missing hour is how far
+/// ahead a requester's clock may be (ADR-008, ADR-017). The named daemon
+/// allows an hour more than the window.
+pub const intro_request_seconds = 82_800
+
+/// How many proofs of work one outgoing intro request may have solved for
+/// it (8), counted durably before each one starts. A mailbox that refuses
+/// every proof therefore costs a bounded amount of work, however often the
+/// daemon restarts: at the highest difficulty, 8 proofs are 2^31 hashes on
+/// average. An honest mailbox needs one, and another only if its first
+/// challenge expired before the request arrived.
+pub const max_intro_proofs = 8
+
+/// How many postage offers one intro queue makes, at most one of each kind
+/// (ADR-017). Proof of work is the only kind there is. L402, MPP charges
+/// and MPP sessions may each need one, which would make four, and the other
+/// four places are spare. Requesters refuse a longer list, so raising this
+/// breaks those built before the change. With `max_intro_offer_bytes` and
+/// each offer's kind and length bytes, a full list is at most 1040 bytes.
+pub const max_intro_offers = 8
+
+/// The largest body of one postage offer. A proof of work's is 33 bytes, a
+/// challenge and a difficulty. The rest is room for a price and a short
+/// identifier, and not for an invoice: the shortest Lightning invoice is
+/// over 200 characters, and ADR-017 does not let `GetIntroKey` make one.
+/// No paid offer has been designed, so the admission ADR must check its
+/// real format against this. It must also fit the one byte that carries an
+/// offer's length. Requesters refuse a larger body.
+pub const max_intro_offer_bytes = 128
+
+/// The largest body of an intro admission. A proof of work's is 8 bytes.
+/// Any other kind is read and then refused (ADR-017). An MPP credential
+/// repeats its challenge, invoice included, and one with 20 route hints was
+/// measured at 4330 bytes. 16,384 is the most that Stoa's MPP package
+/// accepts, and it holds a credential with the longest invoice Stoa can
+/// issue. A lower limit could refuse a credential after it was paid for. No
+/// paid admission has been designed, so the admission ADR must check the
+/// real formats against this. A larger body is malformed. With the largest
+/// body, a whole `IntroAppend` is 18,597 bytes.
+pub const max_intro_admission_bytes = 16_384
+
+/// How long an admitted intro append counts towards its queue's hourly rate
+/// and its admission row is kept: one hour, the period
+/// `max_intro_appends_per_hour` names. A row is in the window while
+/// its age is less than this and out of it at exactly this age. It must be
+/// longer than the two challenge epochs a proof can be spent in
+/// (the mailbox's `intro_test` checks it), or a deleted row's proof could be spent again.
+pub const intro_window_seconds = 3600
+
+/// The difficulty, in leading zero bits, of every intro queue this build
+/// creates (ADR-017). The mailbox sets it and stores it with the queue, so a
+/// later build with another default changes only the queues it creates.
+///
+/// A proof takes about four million hashes on average. On one core of the
+/// laptop this was measured on, the BEAM does three million a second, so
+/// that is 1.3 seconds, and one proof in ten thousand takes over 12. A
+/// machine ten times slower still finds all but that one in ten thousand
+/// within about two minutes, well inside the ten that a challenge is always
+/// good for. Two more bits would take that to eight minutes. Fewer bits
+/// would lower the price of a slot, and little else, because the hourly
+/// rate is what stops a flood.
+pub const intro_pow_bits = 22
+
+/// The length of the secret that keys the proof-of-work challenges.
+pub const mailbox_secret_bytes = 32
+
+/// The largest well-known name document read over HTTPS.
+pub const max_well_known_bytes = 1024
+
 /// The largest encoded route: an onion hostname, a port, a queue identifier
 /// and a capability, with framing (512 bytes).
 pub const max_route_bytes = 512

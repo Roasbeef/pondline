@@ -424,6 +424,8 @@ fn acknowledge(
     | protocol.RendezvousSent
     | protocol.RendezvousMessages(_)
     | protocol.RendezvousClosed
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(_) -> Error(RoundFailed)
   }
 }
@@ -455,6 +457,8 @@ fn fetch_batch(config: Config) -> Result(List(StoredEnvelope), RoundFailed) {
     | protocol.RendezvousSent
     | protocol.RendezvousMessages(_)
     | protocol.RendezvousClosed
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(_) -> Error(RoundFailed)
   }
 }

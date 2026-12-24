@@ -121,7 +121,23 @@ pub type Config {
     /// How long, in milliseconds, a freshly started sidecar has to report
     /// that it is listening.
     ready_timeout_ms: Int,
+    /// Whether the sidecar opens exit streams for name resolution.
+    exit_streams: ExitStreams,
   )
+}
+
+/// Whether the sidecar serves `RESOLVE-CONNECT`, the verb that opens an
+/// exit stream for name resolution (`tor/exit`). It is the only traffic
+/// that leaves through an exit, so an operator who will not allow exit
+/// traffic can turn it off; a requester can then still pair by name with a
+/// DNSSEC chain obtained some other way (ADR-017).
+pub type ExitStreams {
+  /// Exit streams are served. The default: nothing uses one until the
+  /// operator asks to resolve a name.
+  ExitStreamsAllowed
+
+  /// The sidecar refuses every exit stream with `exit-disabled`.
+  ExitStreamsRefused
 }
 
 /// The machine's mailbox protocol. Public only because the opaque `Tor`
@@ -285,7 +301,38 @@ pub opaque type Tor {
 /// tor.config("/opt/pondline/pondline-tor", "/var/lib/pondline/tor")
 /// ```
 pub fn config(binary_path: String, state_dir: String) -> Config {
-  Config(binary_path:, state_dir:, max_restarts: 3, ready_timeout_ms: 10_000)
+  Config(
+    binary_path:,
+    state_dir:,
+    max_restarts: 3,
+    ready_timeout_ms: 10_000,
+    exit_streams: ExitStreamsAllowed,
+  )
+}
+
+/// The same configuration with exit streams allowed or refused.
+///
+/// ## Examples
+///
+/// ```gleam
+/// tor.config("./pondline-tor", "/tmp/pl-tor")
+/// |> tor.with_exit_streams(tor.ExitStreamsRefused)
+/// ```
+pub fn with_exit_streams(config: Config, exit_streams: ExitStreams) -> Config {
+  Config(..config, exit_streams:)
+}
+
+/// The sidecar's command line: its state directory, and `--no-exit-streams`
+/// when exit streams are refused. Neither is a secret.
+fn sidecar_args(config: Config) -> List(String) {
+  case config.exit_streams {
+    ExitStreamsAllowed -> ["--state-dir", config.state_dir]
+    ExitStreamsRefused -> [
+      "--state-dir",
+      config.state_dir,
+      "--no-exit-streams",
+    ]
+  }
 }
 
 /// Starts the sidecar and the machine that owns it, returning once the
@@ -378,7 +425,7 @@ fn init(
   self: Subject(Message),
 ) -> Result(sm.Initialised(Phase, Data, Message, Tor), String) {
   use port <- result.try(
-    ffi_port.open_sidecar(config.binary_path, config.state_dir)
+    ffi_port.open_sidecar(config.binary_path, sidecar_args(config))
     |> result.replace_error("cannot spawn the sidecar"),
   )
   let data =
@@ -520,10 +567,22 @@ pub fn connect(
   isolation_group: String,
   timeout: Int,
 ) -> Result(Stream, TorError) {
-  let path = tor.config.state_dir <> "/connect.sock"
-
-  stream.open(path, onion, port, isolation_group, timeout)
+  stream.open(outbound_socket(tor), onion, port, isolation_group, timeout)
   |> result.map_error(OpenFailed)
+}
+
+/// The path of the sidecar's outbound socket, which both `connect` and
+/// `tor/exit.open` dial. It is a path inside the state directory, so
+/// reaching it needs the same access as reading the state directory.
+///
+/// ## Examples
+///
+/// ```gleam
+/// tor.outbound_socket(tor)
+/// // -> "/var/lib/pondline/tor/connect.sock"
+/// ```
+pub fn outbound_socket(tor: Tor) -> String {
+  tor.config.state_dir <> "/connect.sock"
 }
 
 /// Subscribes a subject to sidecar and service events. Events are sent to
@@ -942,7 +1001,9 @@ fn fail(pending: Pending, status: Int) -> Nil {
 /// fail, which counts as another failed attempt and so re-enters the
 /// backoff or gives up.
 fn respawn(data: Data) -> sm.Next(Phase, Data, Message) {
-  case ffi_port.open_sidecar(data.config.binary_path, data.config.state_dir) {
+  case
+    ffi_port.open_sidecar(data.config.binary_path, sidecar_args(data.config))
+  {
     Ok(port) ->
       sm.transition(to: Starting(port), data:)
       |> sm.with_selector(selector_for(data.self, port))

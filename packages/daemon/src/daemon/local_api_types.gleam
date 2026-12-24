@@ -7,11 +7,24 @@
 //// types (`daemon/api`) field for field; when the runtime's shapes change,
 //// the mapping in that one module changes with them and the server does
 //// not.
+////
+//// The requests that this daemon sends to published names (ADR-017) are the
+//// exception. `SendAsk`, `Evidence`, `IntroRequested`, `SendView` and `Live`
+//// are the runtime's own types. They are plain values, and a copy of each
+//// would add a second place for a new `check_pin` result or pin cause to
+//// be forgotten.
 
-import core/id.{type Contact, type Id, type Message, type Rendezvous}
+import core/endpoint.{type Endpoint}
+import core/id.{type Contact, type Id, type Message, type Queue, type Rendezvous}
+import core/intro_key.{type KeyHash}
+import core/intro_request
+import core/name_record
 import core/offer.{type Approval}
 import core/secret.{type Secret}
 import core/time.{type Instant}
+import daemon/api.{type Evidence, type IntroRequested, type Live, type SendView}
+import daemon/engine.{type SendAsk}
+import daemon/intro
 import gleam/erlang/process.{type Subject}
 import gleam/option.{type Option}
 
@@ -40,6 +53,13 @@ pub type PhaseName {
   Closed
 }
 
+/// What is wrong with a contact that its phase does not show.
+pub type ContactTrouble {
+  /// The message that opens the pairing was given up on. It may have
+  /// arrived even so, and an answer still makes the contact active.
+  HelloFailed
+}
+
 /// What the operator or an agent sees of one contact.
 pub type ContactView {
   ContactView(
@@ -53,6 +73,8 @@ pub type ContactView {
     budget_used: Int,
     /// Messages received and not yet acknowledged.
     held: Int,
+    /// What is wrong with the contact, if anything is known to be.
+    trouble: Option(ContactTrouble),
   )
 }
 
@@ -142,6 +164,69 @@ pub type PairingOutcome {
   ConfirmationFailed
 }
 
+/// Where a published name stands (ADR-017).
+pub type NameStatus {
+  /// The mailbox has not confirmed the current keys yet.
+  Publishing
+
+  /// The mailbox serves the current keys.
+  Published
+
+  /// A rotation's new record was never handed out.
+  Rotating
+
+  /// The name was removed and its overlap is running.
+  Removing
+}
+
+/// One key of a name, without any private part.
+pub type KeyView {
+  KeyView(hash: KeyHash, created_at: Instant, age_seconds: Int)
+}
+
+/// A published name, from the daemon's own state. Nothing was resolved.
+pub type NameView {
+  NameView(
+    name: name_record.Name,
+    status: NameStatus,
+    approval: Approval,
+    mailbox: Endpoint,
+    queue: Id(Queue),
+    current: KeyView,
+    previous: Option(KeyView),
+    /// Seconds of running time before the overlap ends, when one is being
+    /// counted.
+    overlap_left: Option(Int),
+    /// The record to publish, only while the mailbox serves its key.
+    record: Option(name_record.Record),
+  )
+}
+
+/// A stranger's request, for the operator alone.
+pub type IntroView {
+  IntroView(
+    request: Id(intro.Request),
+    name: name_record.Name,
+    state: intro_request.State,
+    deadline: Instant,
+    received_at: Instant,
+    /// A stranger's bytes, vouched for by nobody, until the request ends.
+    unverified_description: Option(Secret),
+    contact_description: Option(String),
+    budget: Option(Int),
+    contact: Option(Id(Contact)),
+  )
+}
+
+/// What approving a request did.
+pub type IntroApproval {
+  /// The approval took effect.
+  IntroApproved(request: IntroView)
+
+  /// It was approved before, and its first choices stand.
+  IntroAlreadyApproved(request: IntroView)
+}
+
 /// What the runtime tells subscribers.
 pub type Event {
   /// A delivery for this contact is ready to receive.
@@ -162,7 +247,13 @@ pub type Health {
 /// in `daemon/api` (ADR-009); the text is a `Secret` either way. The three
 /// code operations are ADR-016's: `invite_code` opens a run and answers its
 /// code, `await_code` waits for that run, and `accept_code` takes a code, an
-/// optional rendezvous `HOST:PORT`, a description and a budget.
+/// optional rendezvous `HOST:PORT`, a description and a budget. The `name_`
+/// and `intro_` operations are ADR-017's: `intro_list` and `intro_sent` take
+/// how many to skip and how many to return, and `intro_approve` an optional
+/// contact description and budget. `name_live` compares the given names
+/// and records with what is published, in the same order. `intro_request` takes what is
+/// asked, how the record is to be found, and the operator's identifier for
+/// a pin change.
 pub type Backend {
   Backend(
     invite: fn(String, Approval, Int) -> Result(BitArray, ApiError),
@@ -188,6 +279,19 @@ pub type Backend {
     status: fn(Id(Message)) -> Result(MessageState, ApiError),
     audit: fn(Option(Id(Contact)), Int) -> Result(List(AuditEntry), ApiError),
     incidents: fn(Int) -> Result(List(Incident), ApiError),
+    name_create: fn(name_record.Name, Approval) -> Result(NameView, ApiError),
+    name_show: fn(Option(name_record.Name)) -> Result(List(NameView), ApiError),
+    name_rotate: fn(name_record.Name) -> Result(NameView, ApiError),
+    name_remove: fn(name_record.Name) -> Result(Nil, ApiError),
+    intro_list: fn(Int, Int) -> Result(List(IntroView), ApiError),
+    intro_approve: fn(Id(intro.Request), Option(String), Option(Int)) ->
+      Result(IntroApproval, ApiError),
+    intro_decline: fn(Id(intro.Request)) -> Result(Nil, ApiError),
+    name_live: fn(List(#(name_record.Name, Option(name_record.Record)))) ->
+      List(Live),
+    intro_request: fn(SendAsk, Evidence, Option(name_record.ChangeId)) ->
+      Result(IntroRequested, ApiError),
+    intro_sent: fn(Int, Int) -> Result(List(SendView), ApiError),
     subscribe: fn(Subject(Event)) -> Nil,
     health: fn() -> Health,
   )

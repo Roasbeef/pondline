@@ -98,17 +98,26 @@
 ////    rendezvous endpoint (schema 6, ADR-016): reserved before a guess can
 ////    be spent, released only on a verified success. It is the one piece
 ////    of rendezvous state a daemon stores.
+//// 6. `intro_names`, `insert_intro_name` and `update_intro_names` keep the
+////    published names, and `insert_intro_request`, `approve_intro_request`
+////    and `end_intro_request` the requests sent to them (schema 7,
+////    ADR-017). `approved_intro_ticket` is the only read of a ticket.
 
+import core/capability
 import core/crypto/suite.{type Suite}
+import core/endpoint
 import core/envelope.{type Padded}
 import core/id.{
-  type Contact, type Envelope, type Id, type Invitation as InvitationKind,
-  type Message as MessageKind, type Queue,
+  type Blob, type Contact, type Envelope, type Id,
+  type Invitation as InvitationKind, type Message as MessageKind, type Queue,
 }
+import core/intro_key
+import core/intro_request
 import core/invitation
 import core/limits
 import core/mailbox/codec
 import core/mailbox/protocol
+import core/name_record
 import core/offer.{type Offer}
 import core/plan.{type Effect, type EnvelopeRef, type Plan, type Record}
 import core/relationship.{type Relationship}
@@ -118,6 +127,8 @@ import core/secret
 import core/snapshot
 import core/time.{type Instant, Instant}
 import daemon/internal/sql_param.{type Param}
+import daemon/intro
+import daemon/intro_send
 import daemon/schema
 import daemon/sql
 import gleam/bool
@@ -238,8 +249,21 @@ pub type Commit {
   /// so a retry that finds the key finds a message that is committed.
   KeyedSend(plan: Plan(Relationship), version: Int, key: SendKey)
 
+  /// An approved intro request redeemed (ADR-017): `Started` under the name
+  /// the approval stored, and the request ended as redeemed with that
+  /// contact, in one transaction. A relationship that a request produced
+  /// therefore never exists beside a request that says otherwise, whenever
+  /// the daemon stops.
+  IntroRedeemed(
+    plan: Plan(Relationship),
+    description: String,
+    request: Id(intro.Request),
+  )
+
   /// An invitation consumed: the offer is replaced and the relationship it
-  /// produced is inserted, atomically, under the offer's label.
+  /// produced is inserted, atomically, under the offer's label. If a request
+  /// to a published name owns the offer, it ends as connected in the same
+  /// transaction (ADR-017).
   Redeemed(
     offer: Offer,
     offer_version: Int,
@@ -417,6 +441,142 @@ pub type InvitationFile {
 /// never another run's.
 pub opaque type Reservation {
   Reservation(seq: Int)
+}
+
+/// One intro request as stored (ADR-017), without its ticket. Only
+/// `approved_intro_ticket` reads that.
+pub type IntroRecord {
+  IntroRecord(
+    /// The identifier this daemon drew for it.
+    request: Id(intro.Request),
+    /// The name it was sent to.
+    name: name_record.Name,
+    /// Where it stands, with the requester's deadline.
+    model: intro_request.Model,
+    /// The latest deadline of any copy of it that was timely when it came.
+    /// Its locator is kept until then, so each of those copies is
+    /// recognised for as long as it could still be accepted.
+    keep_until: Instant,
+    /// When this daemon stored it.
+    received_at: Instant,
+    /// The requester's own words, until the request ends. Any bytes, and a
+    /// `Secret` so that they print nowhere but the operator's list.
+    description: Option(secret.Secret),
+    /// What the contact is called, once approved. Never the requester's
+    /// text.
+    contact_description: Option(String),
+    /// The contact's inbound budget, once approved.
+    budget: Option(Int),
+    /// The relationship, once redeemed.
+    contact: Option(Id(Contact)),
+  )
+}
+
+/// The local choices an approval stores before anything is contacted.
+pub type IntroChoices {
+  IntroChoices(
+    /// What the contact will be called.
+    description: String,
+    /// The inbound messages it may deliver.
+    budget: Int,
+  )
+}
+
+/// One request this daemon sends (ADR-017), without its ticket, its
+/// description or its sealed bytes. Only `intro_send_parts` reads the first
+/// two, and only `intro_send_sealed` the third.
+pub type SendRecord {
+  SendRecord(
+    /// The identifier this daemon drew for it.
+    request: Id(intro_send.Outgoing),
+    /// The invitation its ticket is for, which is also its offer's.
+    invitation: Id(InvitationKind),
+    /// The name it is sent to.
+    name: name_record.Name,
+    /// The record that was accepted for the name in the commit that made
+    /// the request. It is sealed and sent by this record alone, whatever
+    /// the pin becomes.
+    record: name_record.Record,
+    /// Who vouched for that record.
+    vouched_by: name_record.VouchedBy,
+    /// Where it stands, with its deadline.
+    model: intro_send.Model,
+    /// When it was committed.
+    created_at: Instant,
+    /// What its contact is called, or will be.
+    contact_name: String,
+    /// How many proofs of work have been started for it.
+    proofs: Int,
+    /// Why it has not been delivered yet, if an attempt has failed.
+    trouble: Option(intro_send.Trouble),
+    /// The contact, once connected.
+    contact: Option(Id(Contact)),
+    /// The digest of its arguments, if it has an idempotency key.
+    digest: Option(BitArray),
+  )
+}
+
+/// Everything `start_intro_send` writes.
+pub type SendStart {
+  SendStart(
+    /// The identifier drawn for the request.
+    request: Id(intro_send.Outgoing),
+    /// The offer behind its ticket. Its invitation's deadline is the
+    /// request's.
+    offer: Plan(Offer),
+    /// The pin the request was decided by.
+    pin: SendPin,
+    /// What the contact will be called.
+    contact_name: String,
+    /// The ticket's text.
+    ticket: secret.Secret,
+    /// What the named party will be shown.
+    description: secret.Secret,
+    /// The operator's idempotency key and the digest of its arguments.
+    key: Option(#(String, BitArray)),
+  )
+}
+
+/// The pin that decided a request.
+pub type SendPin {
+  /// The record had not changed. Nothing is written, and this must still be
+  /// the stored pin.
+  KeepPin(pin: name_record.Pin)
+
+  /// The pin to write, and the one it may replace.
+  WritePin(write: name_record.PinWrite)
+}
+
+/// What `start_intro_send` did. Only the first wrote anything.
+pub type SendStarted {
+  /// The pin, the offer and the request are committed. These are the
+  /// offer's effects.
+  SendCommitted(record: SendRecord, effects: List(Effect))
+
+  /// The stored pin is not the one that decided the request.
+  PinMoved
+
+  /// The idempotency key has been used, for this request.
+  KeyUsed(record: SendRecord)
+
+  /// There was no key, and a request to this name has not reached its
+  /// deadline.
+  NameBusy
+}
+
+/// What a preparing request needs to store its invitation and to be
+/// sealed.
+pub type SendParts {
+  SendParts(
+    /// The ticket's text.
+    ticket: secret.Secret,
+    /// What the named party will be shown.
+    description: secret.Secret,
+    /// The invitation file that the ticket opens.
+    file: secret.Secret,
+    /// The offer's inbox, whose admin capability pays for the blob.
+    inbox: Inbox,
+  )
 }
 
 /// What `reserve_rendezvous_guess` decided.
@@ -709,9 +869,32 @@ fn apply(
       Ok(committed)
     }
 
+    IntroRedeemed(plan:, description:, request:) -> {
+      use _ <- result.try(insert_relationship(store, plan.state, description))
+      use _ <- result.try(write_intro_end(
+        store,
+        request,
+        intro_request.Redeemed,
+        Some(plan.state.contact),
+      ))
+
+      settle(store, now, plan)
+    }
+
+    // An offer made for a published name is connected to its request here,
+    // so the contact and the request can never disagree. Any other offer
+    // has no request, and then this changes nothing.
     Redeemed(offer:, offer_version:, description:, plan:) -> {
       use _ <- result.try(update_offer(store, offer, offer_version))
       use _ <- result.try(insert_relationship(store, plan.state, description))
+      use _ <- result.try(write(
+        store,
+        sql.connect_intro_send(
+          contact: Some(id.to_bytes(plan.state.contact)),
+          invitation: id.to_bytes(offer.id),
+        ),
+      ))
+
       settle(store, now, plan)
     }
 
@@ -1193,6 +1376,25 @@ pub fn contacts(store: Store) -> Result(List(ContactRecord), Error) {
 
   list.try_map(rows, fn(row) {
     contact_record(store, #(row.version, row.description, row.blob))
+  })
+}
+
+/// The contacts whose `Hello` was given up on. A failed row is not proof
+/// that it never arrived, because the scheduler also fails a row whose
+/// deadline passed after the mailbox's answer was lost.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.failed_hellos(store)
+/// // -> Ok([contact])
+/// ```
+pub fn failed_hellos(store: Store) -> Result(List(Id(Contact)), Error) {
+  use rows <- result.try(query(store, sql.failed_hellos()))
+
+  list.try_map(rows, fn(row) {
+    id.from_bytes(row.contact)
+    |> result.map_error(fn(_) { corrupt("outbox") })
   })
 }
 
@@ -2067,6 +2269,1217 @@ pub fn release_rendezvous_guess(
   use <- transaction(store)
 
   write(store, sql.release_rendezvous_guess(seq: reservation.seq))
+}
+
+// ----------------------------------------------------------- intro names
+
+/// Every published name, oldest first, those being removed included
+/// (ADR-017). The private halves and capabilities come back inside the
+/// typed keys and capabilities of `core`, which print as closures.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_names(store)
+/// // -> Ok([name])
+/// ```
+pub fn intro_names(store: Store) -> Result(List(intro.Name), Error) {
+  use rows <- result.try(query(store, sql.intro_names()))
+
+  list.try_map(rows, fn(row) {
+    intro_name(row) |> result.map_error(fn(_) { corrupt("intro_names") })
+  })
+}
+
+/// Stores a new name with everything the mailbox will be told, before it is
+/// told anything. A second live name with the same text fails on the
+/// schema's unique index.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.insert_intro_name(store, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn insert_intro_name(store: Store, name: intro.Name) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  // The key pair and the capabilities are exposed here to be written, and
+  // like the rest of the file they are protected by its mode alone.
+  write(
+    store,
+    sql.insert_intro_name(
+      queue: id.to_bytes(name.queue),
+      name: name_record.name_to_string(name.name),
+      approval: approval_name(name.approval),
+      mailbox: endpoint.to_string(name.mailbox),
+      read_capability: capability.expose(name.read),
+      admin_capability: capability.expose(name.admin),
+      current_pair: secret.expose(intro_key.to_secret(name.current.pair)),
+      current_since: name.current.since.unix_seconds,
+    ),
+  )
+}
+
+/// Replaces names as one change. A removed name also declines its pending
+/// requests in that transaction, so no request is left for an operator to
+/// approve under a name it no longer has. Approved requests are untouched.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.update_intro_names(store, [name])
+/// // -> Ok(Nil)
+/// ```
+pub fn update_intro_names(
+  store: Store,
+  names: List(intro.Name),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  list.try_each(names, fn(name) {
+    use _ <- result.try(write_intro_name(store, name))
+
+    // Only a name in use can hold pending requests.
+    case name.state {
+      intro.Live -> Ok(Nil)
+
+      intro.Removing ->
+        write(
+          store,
+          sql.decline_pending_intro_requests(queue: id.to_bytes(name.queue)),
+        )
+    }
+  })
+}
+
+/// Deletes a removed name with its keys. Its requests stay until their own
+/// deadlines.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.forget_intro_name(store, queue)
+/// // -> Ok(Nil)
+/// ```
+pub fn forget_intro_name(store: Store, queue: Id(Queue)) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write(store, sql.delete_intro_name(queue: id.to_bytes(queue)))
+}
+
+/// Writes every column of a name that can change, in the caller's
+/// transaction.
+fn write_intro_name(store: Store, name: intro.Name) -> Result(Nil, Error) {
+  let exposed = fn(key: intro.Key) {
+    secret.expose(intro_key.to_secret(key.pair))
+  }
+
+  write(
+    store,
+    sql.update_intro_name(
+      state: case name.state {
+        intro.Live -> "live"
+        intro.Removing -> "removing"
+      },
+      current_pair: exposed(name.current),
+      current_since: name.current.since.unix_seconds,
+      previous_pair: option.map(name.previous, exposed),
+      previous_since: option.map(name.previous, fn(key) {
+        key.since.unix_seconds
+      }),
+      revision: name.revision,
+      settled: name.settled,
+      overlap_left: name.overlap_left,
+      auto_since: name.auto_since.unix_seconds,
+      auto_used: name.auto_used,
+      queue: id.to_bytes(name.queue),
+    ),
+  )
+}
+
+/// Builds a name from its row, or nothing when any column does not decode.
+fn intro_name(row: sql.IntroNames) -> Result(intro.Name, Nil) {
+  use queue <- result.try(id.from_bytes(row.queue))
+  use name <- result.try(
+    name_record.parse_name(row.name) |> result.replace_error(Nil),
+  )
+  use approval <- result.try(parse_approval(row.approval))
+  use state <- result.try(parse_name_state(row.state))
+  use mailbox <- result.try(
+    endpoint.parse(row.mailbox) |> result.replace_error(Nil),
+  )
+  use read <- result.try(capability.from_bytes(row.read_capability))
+  use admin <- result.try(capability.from_bytes(row.admin_capability))
+  use current <- result.try(intro_stored_key(
+    row.current_pair,
+    row.current_since,
+  ))
+
+  // The schema keeps the previous pair and its time together, so one
+  // without the other is a damaged row.
+  use previous <- result.map(case row.previous_pair, row.previous_since {
+    None, None -> Ok(None)
+    Some(pair), Some(since) -> intro_stored_key(pair, since) |> result.map(Some)
+    Some(_), None | None, Some(_) -> Error(Nil)
+  })
+
+  intro.Name(
+    queue:,
+    name:,
+    approval:,
+    state:,
+    mailbox:,
+    read:,
+    admin:,
+    current:,
+    previous:,
+    revision: row.revision,
+    settled: row.settled,
+    overlap_left: row.overlap_left,
+    auto_since: Instant(row.auto_since),
+    auto_used: row.auto_used,
+  )
+}
+
+/// A stored key pair with the time it was made.
+fn intro_stored_key(pair: BitArray, since: Int) -> Result(intro.Key, Nil) {
+  intro_key.from_secret(secret.new(pair))
+  |> result.map(intro.Key(_, Instant(since)))
+}
+
+/// The `approval` column of a name.
+fn approval_name(approval: offer.Approval) -> String {
+  case approval {
+    offer.OperatorApproves -> "operator"
+    offer.AutoApprove -> "auto"
+  }
+}
+
+/// The approval an `approval` column names.
+fn parse_approval(name: String) -> Result(offer.Approval, Nil) {
+  // Any other text is a damaged row.
+  case name {
+    "operator" -> Ok(offer.OperatorApproves)
+    "auto" -> Ok(offer.AutoApprove)
+    _ -> Error(Nil)
+  }
+}
+
+/// The state a name's `state` column names.
+fn parse_name_state(name: String) -> Result(intro.NameState, Nil) {
+  // Any other text is a damaged row.
+  case name {
+    "live" -> Ok(intro.Live)
+    "removing" -> Ok(intro.Removing)
+    _ -> Error(Nil)
+  }
+}
+
+// -------------------------------------------------------- intro requests
+
+/// Stores a request this daemon has not seen, in one transaction: as
+/// pending for the operator (`None`), or already approved with the choices
+/// given, together with the name whose automatic approval it spent. An
+/// automatic approval so takes the same committed step an operator's does,
+/// before anything is contacted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.insert_intro_request(store, now, request, name, arrival, None)
+/// // -> Ok(Nil)
+/// ```
+pub fn insert_intro_request(
+  store: Store,
+  now: Instant,
+  request: Id(intro.Request),
+  name: intro.Name,
+  arrival: intro.Arrival,
+  choices: Option(IntroChoices),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  // The name changes only when one of its automatic approvals was spent.
+  use _ <- result.try(case choices {
+    None -> Ok(Nil)
+    Some(_) -> write_intro_name(store, name)
+  })
+
+  // Choices are what makes the row approved instead of pending.
+  let state = case choices {
+    None -> intro_request.Pending
+    Some(_) -> intro_request.Approved
+  }
+
+  // The ticket and the description are exposed here to be written, and the
+  // schema clears both when the request ends.
+  write(
+    store,
+    sql.insert_intro_request(
+      locator: id.to_bytes(arrival.locator),
+      request: id.to_bytes(request),
+      queue: id.to_bytes(name.queue),
+      name: name_record.name_to_string(name.name),
+      state: intro_state_name(state),
+      deadline: arrival.deadline.unix_seconds,
+      keep_until: arrival.deadline.unix_seconds,
+      received_at: now.unix_seconds,
+      ticket: Some(secret.expose(arrival.ticket)),
+      description: Some(secret.expose(arrival.description)),
+      contact_description: option.map(choices, fn(made) { made.description }),
+      budget: option.map(choices, fn(made) { made.budget }),
+    ),
+  )
+}
+
+/// The request whose ticket names this blob, in any state.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_request_by_locator(store, locator)
+/// // -> Ok(None)
+/// ```
+pub fn intro_request_by_locator(
+  store: Store,
+  locator: Id(Blob),
+) -> Result(Option(IntroRecord), Error) {
+  find_intro_request(store, None, Some(id.to_bytes(locator)))
+}
+
+/// The request with this identifier.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_request_by_id(store, request)
+/// // -> Ok(Some(record))
+/// ```
+pub fn intro_request_by_id(
+  store: Store,
+  request: Id(intro.Request),
+) -> Result(Option(IntroRecord), Error) {
+  find_intro_request(store, Some(id.to_bytes(request)), None)
+}
+
+/// The one request either key finds. Both columns are unique.
+fn find_intro_request(
+  store: Store,
+  request: Option(BitArray),
+  locator: Option(BitArray),
+) -> Result(Option(IntroRecord), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.find_intro_request(request:, locator:),
+  ))
+
+  // The columns are the list query's, so one function decodes both.
+  list.try_map(rows, fn(row) {
+    intro_record(sql.IntroRequests(
+      request: row.request,
+      name: row.name,
+      state: row.state,
+      deadline: row.deadline,
+      keep_until: row.keep_until,
+      received_at: row.received_at,
+      description: row.description,
+      contact_description: row.contact_description,
+      budget: row.budget,
+      contact: row.contact,
+    ))
+  })
+  |> result.map(first)
+}
+
+/// The requests still held, oldest first, with the open ones before the
+/// finished, after the first `skip` and at most `max`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_requests(store, 0, 50)
+/// // -> Ok([record])
+/// ```
+pub fn intro_requests(
+  store: Store,
+  skip: Int,
+  max: Int,
+) -> Result(List(IntroRecord), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_requests(limit: max, offset: skip),
+  ))
+
+  list.try_map(rows, intro_record)
+}
+
+/// How many requests of one name wait for the operator.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.pending_intro_count(store, queue)
+/// // -> Ok(0)
+/// ```
+pub fn pending_intro_count(
+  store: Store,
+  queue: Id(Queue),
+) -> Result(Int, Error) {
+  use rows <- result.try(query(
+    store,
+    sql.pending_intro_count(queue: id.to_bytes(queue)),
+  ))
+
+  Ok(first_or(list.map(rows, fn(row) { row.total }), 0))
+}
+
+/// Approves a pending request and stores the local choices with it, which
+/// is the commit that precedes every contact with the ticket's mailbox.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.approve_intro_request(store, request, choices)
+/// // -> Ok(Nil)
+/// ```
+pub fn approve_intro_request(
+  store: Store,
+  request: Id(intro.Request),
+  choices: IntroChoices,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+  use rows <- result.try(query(
+    store,
+    sql.approve_intro_request(
+      contact_description: Some(choices.description),
+      budget: Some(choices.budget),
+      request: id.to_bytes(request),
+    ),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// Ends an open request in a final state, erasing its ticket and
+/// description in the same transaction. `contact` is present exactly when
+/// the state is redeemed, which the schema checks.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.end_intro_request(store, request, intro_request.Declined, None)
+/// // -> Ok(Nil)
+/// ```
+pub fn end_intro_request(
+  store: Store,
+  request: Id(intro.Request),
+  state: intro_request.State,
+  contact: Option(Id(Contact)),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write_intro_end(store, request, state, contact)
+}
+
+/// `end_intro_request` in the caller's transaction. A request that is not
+/// open is a `Conflict`, which rolls back whatever was to commit with it: a
+/// relationship is never stored for a request that cannot say so.
+fn write_intro_end(
+  store: Store,
+  request: Id(intro.Request),
+  state: intro_request.State,
+  contact: Option(Id(Contact)),
+) -> Result(Nil, Error) {
+  use rows <- result.try(query(
+    store,
+    sql.end_intro_request(
+      state: intro_state_name(state),
+      contact: option.map(contact, id.to_bytes),
+      request: id.to_bytes(request),
+    ),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// Keeps a request's locator until `keep_until`, after a copy of it that
+/// carried a later deadline.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.keep_intro_request(store, locator, deadline)
+/// // -> Ok(Nil)
+/// ```
+pub fn keep_intro_request(
+  store: Store,
+  locator: Id(Blob),
+  keep_until: Instant,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write(
+    store,
+    sql.keep_intro_request(
+      keep_until: keep_until.unix_seconds,
+      locator: id.to_bytes(locator),
+    ),
+  )
+}
+
+/// The approved requests, whose redemption has begun or will resume.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.approved_intro_requests(store)
+/// // -> Ok([request])
+/// ```
+pub fn approved_intro_requests(
+  store: Store,
+) -> Result(List(Id(intro.Request)), Error) {
+  use rows <- result.try(query(store, sql.approved_intro_requests()))
+
+  intro_request_ids(list.map(rows, fn(row) { row.request }))
+}
+
+/// The ticket of an approved request, and `None` for a request in any other
+/// state. This is the one read of a stored ticket, which is what keeps
+/// every mailbox uncontacted until the approval has committed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.approved_intro_ticket(store, request)
+/// // -> Ok(Some(secret))
+/// ```
+pub fn approved_intro_ticket(
+  store: Store,
+  request: Id(intro.Request),
+) -> Result(Option(secret.Secret), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.approved_intro_ticket(request: id.to_bytes(request)),
+  ))
+
+  Ok(
+    first(rows)
+    |> option.then(fn(row) { row.ticket })
+    |> option.map(secret.new),
+  )
+}
+
+/// Expires the pending requests whose deadline has passed at `now`, then
+/// deletes the finished ones no copy of which could still be accepted. The
+/// floor is raised to the latest deadline among the deleted, in the same
+/// transaction. Every copy that was stored or recognised in time is then at
+/// or under the floor, so it is refused even if the clock is later set back
+/// (`intro.is_timely`). A copy of the same ticket with a later deadline is
+/// a new request.
+///
+/// Each step is one statement and the whole sweep one commit. Strangers
+/// choose the deadlines, and could give a thousand requests the same one.
+/// A sweep that finds nothing to do takes no write lock.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.sweep_intro_requests(store, now)
+/// // -> Ok(Nil)
+/// ```
+pub fn sweep_intro_requests(store: Store, now: Instant) -> Result(Nil, Error) {
+  let now = now.unix_seconds
+
+  use due <- result.try(query(store, sql.intro_sweep_due(now:)))
+  use <- bool.guard(due == [], Ok(Nil))
+  use <- transaction(store)
+  use _ <- result.try(write(store, sql.expire_intro_requests(now:)))
+  use latest <- result.try(query(store, sql.latest_finished_intro_request(now:)))
+
+  // The expiry above may have left requests that a later copy still keeps,
+  // and then there is nothing to delete yet.
+  case latest {
+    [] -> Ok(Nil)
+
+    [row, ..] -> {
+      use floor <- result.try(intro_floor(store))
+      use _ <- result.try(write(
+        store,
+        sql.set_intro_floor(floor: int.max(floor.unix_seconds, row.keep_until)),
+      ))
+
+      write(store, sql.prune_intro_requests(now:))
+    }
+  }
+}
+
+/// The latest deadline of any request already deleted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_floor(store)
+/// // -> Ok(Instant(0))
+/// ```
+pub fn intro_floor(store: Store) -> Result(Instant, Error) {
+  use rows <- result.try(query(store, sql.intro_floor()))
+
+  // The migration wrote the one row, so its absence is a damaged file and
+  // never a floor of zero.
+  case rows {
+    [row, ..] -> Ok(Instant(row.floor))
+    [] -> Error(corrupt("intro_floor"))
+  }
+}
+
+/// What every open contact is called, and what every approved request's
+/// contact will be.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.contact_names_in_use(store)
+/// // -> Ok(["alice"])
+/// ```
+pub fn contact_names_in_use(store: Store) -> Result(List(String), Error) {
+  use rows <- result.try(query(store, sql.contact_names_in_use()))
+
+  Ok(list.map(rows, fn(row) { row.description }))
+}
+
+/// Decodes the request identifiers a query selected.
+fn intro_request_ids(
+  rows: List(BitArray),
+) -> Result(List(Id(intro.Request)), Error) {
+  list.try_map(rows, fn(bytes) {
+    id.from_bytes(bytes)
+    |> result.map_error(fn(_) { corrupt("intro_requests") })
+  })
+}
+
+/// Builds a request record from its row.
+fn intro_record(row: sql.IntroRequests) -> Result(IntroRecord, Error) {
+  let broken = corrupt("intro_requests")
+
+  use request <- result.try(
+    id.from_bytes(row.request) |> result.replace_error(broken),
+  )
+  use name <- result.try(
+    name_record.parse_name(row.name) |> result.replace_error(broken),
+  )
+  use state <- result.try(parse_intro_state(row.state))
+  use contact <- result.map(optional_id(row.contact, "intro_requests"))
+
+  IntroRecord(
+    request:,
+    name:,
+    model: intro_request.Model(state:, deadline: Instant(row.deadline)),
+    keep_until: Instant(row.keep_until),
+    received_at: Instant(row.received_at),
+    description: option.map(row.description, secret.new),
+    contact_description: row.contact_description,
+    budget: row.budget,
+    contact:,
+  )
+}
+
+/// The `state` column of a request.
+fn intro_state_name(state: intro_request.State) -> String {
+  case state {
+    intro_request.Pending -> "pending"
+    intro_request.Approved -> "approved"
+    intro_request.Redeemed -> "redeemed"
+    intro_request.Declined -> "declined"
+    intro_request.Failed -> "failed"
+    intro_request.Expired -> "expired"
+  }
+}
+
+/// The request state a `state` column names.
+fn parse_intro_state(name: String) -> Result(intro_request.State, Error) {
+  // Any other text is a damaged row.
+  case name {
+    "pending" -> Ok(intro_request.Pending)
+    "approved" -> Ok(intro_request.Approved)
+    "redeemed" -> Ok(intro_request.Redeemed)
+    "declined" -> Ok(intro_request.Declined)
+    "failed" -> Ok(intro_request.Failed)
+    "expired" -> Ok(intro_request.Expired)
+    _ -> Error(corrupt("intro_requests"))
+  }
+}
+
+// ---------------------------------------------------- outgoing requests
+
+/// The pin stored for a name.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_pin(store, name)
+/// // -> Ok(None)
+/// ```
+pub fn intro_pin(
+  store: Store,
+  name: name_record.Name,
+) -> Result(Option(name_record.Pin), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_pin(name: name_record.name_to_string(name)),
+  ))
+
+  // A row that does not read back is a damaged file. It is never taken for
+  // no pin, because the next lookup would then be a first contact.
+  list.try_map(rows, fn(row) {
+    name_record.pin_from_row(name_record.PinRow(
+      name: row.name,
+      record: row.record,
+      vouched_by: row.vouched_by,
+      pinned_at: row.pinned_at,
+      revision: row.revision,
+    ))
+    |> result.map_error(fn(_) { corrupt("intro_pins") })
+  })
+  |> result.map(first)
+}
+
+/// Commits a request with everything it needs, or says why not. This is the
+/// first durable step of a request, and nothing of it exists before this.
+/// All of it happens in one transaction, in this order:
+///
+/// 1. An idempotency key that has been used answers with its request. A
+///    request without a key is refused while another one to the same name
+///    has not reached its deadline.
+/// 2. The whole stored pin, its revision included, must still be the one
+///    that decided this request. That holds even if the record had not
+///    changed and nothing will be written.
+/// 3. A pin to write is written.
+/// 4. The offer and the request are stored. The request has its ticket,
+///    its description and the record that was just accepted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.start_intro_send(store, now, start)
+/// // -> Ok(SendCommitted(record, effects))
+/// ```
+pub fn start_intro_send(
+  store: Store,
+  now: Instant,
+  start: SendStart,
+) -> Result(SendStarted, Error) {
+  // A pin to keep is also the pin that must be stored.
+  let #(expected, accepted) = case start.pin {
+    KeepPin(pin:) -> #(Some(pin), pin)
+    WritePin(write:) -> #(write.replaces, write.pin)
+  }
+
+  let name = name_record.pin_name(accepted)
+
+  use <- transaction(store)
+  use earlier <- result.try(earlier_send(store, now, name, start.key))
+  use stored <- result.try(intro_pin(store, name))
+
+  // An earlier request decides before the pin does, because it is the
+  // answer to a repeat whatever has happened to the pin since.
+  case earlier, stored == expected {
+    Some(outcome), _ -> Ok(outcome)
+    None, False -> Ok(PinMoved)
+    None, True -> write_send(store, now, accepted, start)
+  }
+}
+
+/// The request that answers instead of a new one, if there is one.
+fn earlier_send(
+  store: Store,
+  now: Instant,
+  name: name_record.Name,
+  key: Option(#(String, BitArray)),
+) -> Result(Option(SendStarted), Error) {
+  // A key decides by itself, and without one the name does.
+  case key {
+    Some(#(key, _)) ->
+      find_send(store, None, Some(key))
+      |> result.map(option.map(_, KeyUsed))
+
+    None -> {
+      use live <- result.map(has_live_intro_send(store, name, now))
+
+      // Only a request without a key can be refused for another one.
+      case live {
+        True -> Some(NameBusy)
+        False -> None
+      }
+    }
+  }
+}
+
+/// Steps 3 and 4 of `start_intro_send`.
+fn write_send(
+  store: Store,
+  now: Instant,
+  accepted: name_record.Pin,
+  start: SendStart,
+) -> Result(SendStarted, Error) {
+  let row = name_record.pin_to_row(accepted)
+
+  // The record not having changed is the one case with nothing to write.
+  use _ <- result.try(case start.pin {
+    KeepPin(_) -> Ok(Nil)
+    WritePin(_) ->
+      write(
+        store,
+        sql.put_intro_pin(
+          name: row.name,
+          record: row.record,
+          vouched_by: row.vouched_by,
+          pinned_at: row.pinned_at,
+          revision: row.revision,
+        ),
+      )
+  })
+
+  // The request's deadline is its invitation's, so the two cannot differ.
+  let offer = start.offer.state
+
+  // Only an offer that still has its invitation has a deadline.
+  use deadline <- result.try(case offer.phase {
+    offer.Provisioning(stock) | offer.Open(stock) ->
+      Ok(stock.invitation.expires_at)
+    offer.Consumed(..) | offer.Expired ->
+      Error(Corrupt("a new request's offer must hold its invitation"))
+  })
+
+  use _ <- result.try(insert_offer(store, offer, start.contact_name))
+
+  // The ticket and the description are exposed here to be written. The
+  // schema clears both when the request is sealed or ends.
+  use _ <- result.try(write(
+    store,
+    sql.insert_intro_send(
+      request: id.to_bytes(start.request),
+      invitation: id.to_bytes(offer.id),
+      name: row.name,
+      record: row.record,
+      vouched_by: row.vouched_by,
+      deadline: deadline.unix_seconds,
+      created_at: now.unix_seconds,
+      contact_name: start.contact_name,
+      ticket: Some(secret.expose(start.ticket)),
+      description: Some(secret.expose(start.description)),
+      key: option.map(start.key, fn(key) { key.0 }),
+      digest: option.map(start.key, fn(key) { key.1 }),
+    ),
+  ))
+  use written <- result.try(find_send(
+    store,
+    Some(id.to_bytes(start.request)),
+    None,
+  ))
+  use record <- result.map(option.to_result(written, corrupt("intro_sends")))
+
+  SendCommitted(record:, effects: start.offer.effects)
+}
+
+/// The request that an idempotency key was used for.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_send_by_key(store, "first-contact")
+/// // -> Ok(None)
+/// ```
+pub fn intro_send_by_key(
+  store: Store,
+  key: String,
+) -> Result(Option(SendRecord), Error) {
+  find_send(store, None, Some(key))
+}
+
+/// The request with this identifier.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_send_by_id(store, request)
+/// // -> Ok(Some(record))
+/// ```
+pub fn intro_send_by_id(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+) -> Result(Option(SendRecord), Error) {
+  find_send(store, Some(id.to_bytes(request)), None)
+}
+
+/// The one request either key finds. Both columns are unique.
+fn find_send(
+  store: Store,
+  request: Option(BitArray),
+  key: Option(String),
+) -> Result(Option(SendRecord), Error) {
+  use rows <- result.try(query(store, sql.find_intro_send(request:, key:)))
+
+  // The columns are the list query's, so one function decodes both.
+  list.try_map(rows, fn(row) {
+    send_record(sql.IntroSends(
+      request: row.request,
+      invitation: row.invitation,
+      name: row.name,
+      record: row.record,
+      vouched_by: row.vouched_by,
+      state: row.state,
+      deadline: row.deadline,
+      created_at: row.created_at,
+      contact_name: row.contact_name,
+      proofs: row.proofs,
+      trouble: row.trouble,
+      contact: row.contact,
+      digest: row.digest,
+    ))
+  })
+  |> result.map(first)
+}
+
+/// Whether a request to this name has not reached its deadline, whatever
+/// its state.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.has_live_intro_send(store, name, now)
+/// // -> Ok(False)
+/// ```
+pub fn has_live_intro_send(
+  store: Store,
+  name: name_record.Name,
+  now: Instant,
+) -> Result(Bool, Error) {
+  use rows <- result.map(query(
+    store,
+    sql.live_intro_send(
+      name: name_record.name_to_string(name),
+      now: now.unix_seconds,
+    ),
+  ))
+
+  rows != []
+}
+
+/// The requests still kept, the unfinished ones first and then the newest,
+/// after the first `skip` and at most `max`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_sends(store, 0, 50)
+/// // -> Ok([record])
+/// ```
+pub fn intro_sends(
+  store: Store,
+  skip: Int,
+  max: Int,
+) -> Result(List(SendRecord), Error) {
+  use rows <- result.try(query(store, sql.intro_sends(limit: max, offset: skip)))
+
+  list.try_map(rows, send_record)
+}
+
+/// The requests that have a step to take.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.open_intro_sends(store)
+/// // -> Ok([request])
+/// ```
+pub fn open_intro_sends(
+  store: Store,
+) -> Result(List(Id(intro_send.Outgoing)), Error) {
+  use rows <- result.try(query(store, sql.open_intro_sends()))
+
+  list.try_map(rows, fn(row) {
+    id.from_bytes(row.request)
+    |> result.map_error(fn(_) { corrupt("intro_sends") })
+  })
+}
+
+/// What a preparing request needs, once its queue exists. `None` for a
+/// request in any other state. This is the one read of its ticket and its
+/// description.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_send_parts(store, request)
+/// // -> Ok(Some(parts))
+/// ```
+pub fn intro_send_parts(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+) -> Result(Option(SendParts), Error) {
+  use rows <- result.try(query(
+    store,
+    sql.intro_send_parts(request: id.to_bytes(request)),
+  ))
+
+  // The schema says that a preparing request has both values.
+  list.try_map(rows, fn(row) {
+    use ticket <- result.try(option.to_result(row.ticket, Nil))
+    use description <- result.try(option.to_result(row.description, Nil))
+    use inbox <- result.map(
+      route.decode_inbox(row.inbox) |> result.replace_error(Nil),
+    )
+
+    SendParts(
+      ticket: secret.new(ticket),
+      description: secret.new(description),
+      file: secret.new(row.file),
+      inbox:,
+    )
+  })
+  |> result.map(first)
+  |> result.map_error(fn(_) { corrupt("intro_sends") })
+}
+
+/// Stores a request's sealed bytes, and erases its ticket and description
+/// in the same transaction. Only a preparing request can be sealed, so its
+/// bytes are written once. Any other is a `Conflict`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.seal_intro_send(store, request, sealed)
+/// // -> Ok(Nil)
+/// ```
+pub fn seal_intro_send(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+  sealed: secret.Secret,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  // The bytes are exposed only to be written.
+  use rows <- result.try(query(
+    store,
+    sql.seal_intro_send(
+      sealed: Some(secret.expose(sealed)),
+      request: id.to_bytes(request),
+    ),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// Marks a sealed request as sending, before its first append.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.begin_intro_send(store, request)
+/// // -> Ok(Nil)
+/// ```
+pub fn begin_intro_send(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+  use rows <- result.try(query(
+    store,
+    sql.begin_intro_send(request: id.to_bytes(request)),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// A sealed or sending request's stored bytes, and `None` for a request in
+/// any other state. This is the one read of them, so an append can carry
+/// nothing else.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.intro_send_sealed(store, request)
+/// // -> Ok(Some(secret))
+/// ```
+pub fn intro_send_sealed(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+) -> Result(Option(secret.Secret), Error) {
+  use rows <- result.map(query(
+    store,
+    sql.intro_send_sealed(request: id.to_bytes(request)),
+  ))
+
+  first(rows)
+  |> option.then(fn(row) { row.sealed })
+  |> option.map(secret.new)
+}
+
+/// Counts one more proof of work for a request, unless it has had `most`.
+/// `False` means that it has, or that it may not be sent any more, and then
+/// nothing is counted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.count_intro_proof(store, request, limits.max_intro_proofs)
+/// // -> Ok(True)
+/// ```
+pub fn count_intro_proof(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+  most: Int,
+) -> Result(Bool, Error) {
+  use <- transaction(store)
+  use rows <- result.map(query(
+    store,
+    sql.count_intro_proof(request: id.to_bytes(request), most:),
+  ))
+
+  rows != []
+}
+
+/// Ends a request as delivered and erases its sealed bytes.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.deliver_intro_send(store, request)
+/// // -> Ok(Nil)
+/// ```
+pub fn deliver_intro_send(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+  use rows <- result.try(query(
+    store,
+    sql.deliver_intro_send(request: id.to_bytes(request)),
+  ))
+
+  one_row_or_conflict(rows)
+}
+
+/// Records why an unfinished request has not been delivered yet. It changes
+/// nothing else.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.note_intro_send_trouble(store, request, intro_send.QueueFull)
+/// // -> Ok(Nil)
+/// ```
+pub fn note_intro_send_trouble(
+  store: Store,
+  request: Id(intro_send.Outgoing),
+  trouble: intro_send.Trouble,
+) -> Result(Nil, Error) {
+  use <- transaction(store)
+
+  write(
+    store,
+    sql.note_intro_send_trouble(
+      trouble: Some(intro_send.trouble_to_text(trouble)),
+      request: id.to_bytes(request),
+    ),
+  )
+}
+
+/// Ends every unfinished request whose deadline has come, and erases what
+/// it still held. One that began an append ends as unconfirmed, and any
+/// other as expired. Then it deletes the finished requests that are older
+/// than an idempotency key is kept (`limits.send_key_seconds`) and past
+/// their deadline. All of it is one commit. A sweep that finds nothing to
+/// do takes no write lock.
+///
+/// A request's offer has the same deadline, so `expirable_offers` retires
+/// it at the same time.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.sweep_intro_sends(store, now)
+/// // -> Ok(Nil)
+/// ```
+pub fn sweep_intro_sends(store: Store, now: Instant) -> Result(Nil, Error) {
+  let forget_before = now.unix_seconds - limits.send_key_seconds
+  let now = now.unix_seconds
+
+  use due <- result.try(query(
+    store,
+    sql.intro_send_sweep_due(now:, forget_before:),
+  ))
+  use <- bool.guard(due == [], Ok(Nil))
+  use <- transaction(store)
+  use _ <- result.try(write(store, sql.expire_intro_sends(now:)))
+  use _ <- result.try(write(store, sql.lose_intro_sends(now:)))
+
+  write(store, sql.prune_intro_sends(now:, forget_before:))
+}
+
+/// Builds an outgoing request's record from its row.
+fn send_record(row: sql.IntroSends) -> Result(SendRecord, Error) {
+  let broken = corrupt("intro_sends")
+
+  use request <- result.try(
+    id.from_bytes(row.request) |> result.replace_error(broken),
+  )
+  use invitation <- result.try(
+    id.from_bytes(row.invitation) |> result.replace_error(broken),
+  )
+  use name <- result.try(
+    name_record.parse_name(row.name) |> result.replace_error(broken),
+  )
+  use record <- result.try(
+    name_record.decode(row.record) |> result.replace_error(broken),
+  )
+  use vouched_by <- result.try(parse_vouched_by(row.vouched_by))
+  use state <- result.try(parse_send_state(row.state))
+  use trouble <- result.try(
+    intro_send.stored_trouble(row.trouble) |> result.replace_error(broken),
+  )
+  use contact <- result.map(optional_id(row.contact, "intro_sends"))
+
+  SendRecord(
+    request:,
+    invitation:,
+    name:,
+    record:,
+    vouched_by:,
+    model: intro_send.Model(state:, deadline: Instant(row.deadline)),
+    created_at: Instant(row.created_at),
+    contact_name: row.contact_name,
+    proofs: row.proofs,
+    trouble:,
+    contact:,
+    digest: row.digest,
+  )
+}
+
+/// Who a `vouched_by` column names. `name_record.pin_to_row` writes it.
+fn parse_vouched_by(text: String) -> Result(name_record.VouchedBy, Error) {
+  case text {
+    "dnssec" -> Ok(name_record.DnssecVouched)
+    "web-origin" -> Ok(name_record.WebOriginVouched)
+    _ -> Error(corrupt("intro_sends"))
+  }
+}
+
+/// The state an outgoing request's `state` column names. Only the queries
+/// write it.
+fn parse_send_state(name: String) -> Result(intro_send.State, Error) {
+  // Any other text is a damaged row.
+  case name {
+    "preparing" -> Ok(intro_send.Preparing)
+    "sealed" -> Ok(intro_send.Sealed)
+    "sending" -> Ok(intro_send.Sending)
+    "delivered" -> Ok(intro_send.Delivered)
+    "connected" -> Ok(intro_send.Connected)
+    "expired" -> Ok(intro_send.Expired)
+    "unconfirmed" -> Ok(intro_send.Unconfirmed)
+    _ -> Error(corrupt("intro_sends"))
+  }
 }
 
 // ------------------------------------------------------------------ meta

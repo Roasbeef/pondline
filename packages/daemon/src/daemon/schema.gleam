@@ -3,7 +3,7 @@
 //// truth; run `make gen-sql` after changing one.
 
 /// The schema version the migrations reach.
-pub const version = 6
+pub const version = 8
 
 /// The migrations in order: entry `n` (from zero) is `sql/` file number
 /// `n + 1` and moves a database from version `n` to version `n + 1`.
@@ -153,5 +153,104 @@ CREATE INDEX send_keys_by_expiry ON send_keys (expires_at);
 
 CREATE INDEX rendezvous_failures_by_endpoint
   ON rendezvous_failures (endpoint, at);
+",
+  "CREATE TABLE intro_names (
+  queue BLOB NOT NULL PRIMARY KEY,
+  name TEXT NOT NULL,
+  approval TEXT NOT NULL CHECK (approval IN ('operator', 'auto')),
+  state TEXT NOT NULL CHECK (state IN ('live', 'removing')),
+  mailbox TEXT NOT NULL,
+  read_capability BLOB NOT NULL,
+  admin_capability BLOB NOT NULL,
+  current_pair BLOB NOT NULL,
+  current_since INTEGER NOT NULL,
+  previous_pair BLOB,
+  previous_since INTEGER,
+  revision INTEGER NOT NULL,
+  settled INTEGER NOT NULL,
+  overlap_left INTEGER,
+  auto_since INTEGER NOT NULL,
+  auto_used INTEGER NOT NULL,
+  CHECK ((previous_pair IS NULL) = (previous_since IS NULL)),
+  CHECK (settled >= 0 AND settled <= revision)
+) STRICT;
+
+CREATE UNIQUE INDEX intro_names_live ON intro_names (name)
+  WHERE state = 'live';
+
+CREATE TABLE intro_requests (
+  seq INTEGER PRIMARY KEY,
+  locator BLOB NOT NULL UNIQUE,
+  request BLOB NOT NULL UNIQUE,
+  queue BLOB NOT NULL,
+  name TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (
+    state IN ('pending', 'approved', 'redeemed', 'declined', 'failed',
+              'expired')
+  ),
+  deadline INTEGER NOT NULL,
+  keep_until INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  ticket BLOB,
+  description BLOB,
+  contact_description TEXT,
+  budget INTEGER,
+  contact BLOB,
+  CHECK ((ticket IS NOT NULL) = (state IN ('pending', 'approved'))),
+  CHECK ((description IS NOT NULL) = (state IN ('pending', 'approved'))),
+  CHECK ((contact IS NOT NULL) = (state = 'redeemed')),
+  CHECK (state NOT IN ('approved', 'redeemed')
+         OR (contact_description IS NOT NULL AND budget IS NOT NULL))
+) STRICT;
+
+CREATE INDEX intro_requests_by_state ON intro_requests (state, queue);
+
+CREATE TABLE intro_floor (
+  id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+  floor INTEGER NOT NULL
+) STRICT;
+
+INSERT INTO intro_floor (id, floor) VALUES (1, 0);
+",
+  "CREATE TABLE intro_pins (
+  name TEXT NOT NULL PRIMARY KEY,
+  record TEXT NOT NULL,
+  vouched_by TEXT NOT NULL CHECK (vouched_by IN ('dnssec', 'web-origin')),
+  pinned_at INTEGER NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 1)
+) STRICT;
+
+CREATE TABLE intro_sends (
+  seq INTEGER PRIMARY KEY,
+  request BLOB NOT NULL UNIQUE,
+  invitation BLOB NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  record TEXT NOT NULL,
+  vouched_by TEXT NOT NULL CHECK (vouched_by IN ('dnssec', 'web-origin')),
+  state TEXT NOT NULL CHECK (
+    state IN ('preparing', 'sealed', 'sending', 'delivered', 'connected',
+              'expired', 'unconfirmed')
+  ),
+  deadline INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  contact_name TEXT NOT NULL,
+  ticket BLOB,
+  description BLOB,
+  sealed BLOB,
+  proofs INTEGER NOT NULL CHECK (proofs >= 0),
+  trouble TEXT,
+  contact BLOB,
+  key TEXT UNIQUE,
+  digest BLOB,
+  CHECK ((ticket IS NOT NULL) = (state = 'preparing')),
+  CHECK ((description IS NOT NULL) = (state = 'preparing')),
+  CHECK ((sealed IS NOT NULL) = (state IN ('sealed', 'sending'))),
+  CHECK ((contact IS NOT NULL) = (state = 'connected')),
+  CHECK ((key IS NULL) = (digest IS NULL))
+) STRICT;
+
+CREATE INDEX intro_sends_by_state ON intro_sends (state);
+
+CREATE INDEX intro_sends_by_name ON intro_sends (name, deadline);
 ",
 ]

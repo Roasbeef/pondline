@@ -24,6 +24,8 @@ import daemon/local_api_types.{
   type ApiError, type Backend, type Event, Backend, Health, Unavailable,
 }
 import daemon/node
+import daemon/resolver
+import daemon/resolver/explain
 import daemon/status
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -31,6 +33,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import simplifile
+import tor
 
 /// A backend that refuses every call as `Unavailable`. It answers `health`
 /// with a state saying why. Tests of the local API use it as a stand-in.
@@ -63,6 +66,16 @@ pub fn unavailable() -> Backend {
     status: fn(_) { Error(Unavailable) },
     audit: fn(_, _) { Error(Unavailable) },
     incidents: fn(_) { Error(Unavailable) },
+    name_create: fn(_, _) { Error(Unavailable) },
+    name_show: fn(_) { Error(Unavailable) },
+    name_rotate: fn(_) { Error(Unavailable) },
+    name_remove: fn(_) { Error(Unavailable) },
+    intro_list: fn(_, _) { Error(Unavailable) },
+    intro_approve: fn(_, _, _) { Error(Unavailable) },
+    intro_decline: fn(_) { Error(Unavailable) },
+    name_live: list.map(_, fn(_) { api.NothingToCompare }),
+    intro_request: fn(_, _, _) { Error(Unavailable) },
+    intro_sent: fn(_, _) { Error(Unavailable) },
     subscribe: fn(_) { Nil },
     health: fn() { Health([#("runtime", "not linked")]) },
   )
@@ -102,9 +115,65 @@ pub fn start_node(options: DaemonOptions) -> Result(Backend, String) {
       policy,
     )
 
-  node.start(config.Config(..base, tor:))
+  let lookups = lookup_settings(options.lookups)
+
+  node.start(config.Config(..base, tor:, lookups:))
   |> result.map(from_daemon)
   |> result.map_error(describe_start_error)
+}
+
+/// The runtime's lookup settings for what the operator set. An absent one
+/// has the runtime's default.
+fn lookup_settings(options: cli.LookupOptions) -> config.LookupSettings {
+  let defaults = config.default_lookups()
+
+  config.LookupSettings(
+    exit_streams: case options.exit_streams {
+      None -> defaults.exit_streams
+      Some(cli.ExitStreamsOn) -> tor.ExitStreamsAllowed
+      Some(cli.ExitStreamsOff) -> tor.ExitStreamsRefused
+    },
+    resolvers: option.unwrap(options.dns_resolvers, defaults.resolvers),
+    web_roots: option.or(options.web_roots, defaults.web_roots),
+  )
+}
+
+/// Checks the lookup settings as `start_node` will, or says what is wrong
+/// with them. `cli_run` asks before it saves them, so a setting that cannot
+/// be used is never saved.
+///
+/// `given` is what this command set. Only a certificate file named there
+/// is read. A saved one may have been deleted since, and that must not
+/// stop the daemon, because only the optional web path needs the file.
+///
+/// ## Examples
+///
+/// ```gleam
+/// local_api_backend.check_lookups(
+///   cli.LookupOptions(None, Some([]), None),
+///   given: cli.no_lookup_options,
+/// )
+/// // -> Error("No DNS resolver is configured. ...")
+/// ```
+pub fn check_lookups(
+  options: cli.LookupOptions,
+  given given: cli.LookupOptions,
+) -> Result(Nil, String) {
+  let settings = lookup_settings(options)
+
+  resolver.new(
+    fn() { Error(Nil) },
+    config.system_clock(),
+    settings.exit_streams,
+    settings.resolvers,
+    settings.web_roots,
+  )
+  |> result.try(fn(built) {
+    resolver.check_web_roots(
+      resolver.Config(..built, web_roots: given.web_roots),
+    )
+  })
+  |> result.map_error(fn(error) { explain.to_text(explain.config_error(error)) })
 }
 
 /// The backend over a running daemon: every field calls the runtime and
@@ -206,6 +275,38 @@ pub fn from_daemon(daemon: api.Daemon) -> Backend {
       |> result.map(list.map(_, incident))
       |> map_error
     },
+    name_create: fn(name, approval) {
+      api.name_create(daemon, name, approval)
+      |> result.map(name_view)
+      |> map_error
+    },
+    name_show: fn(name) {
+      api.name_show(daemon, name)
+      |> result.map(list.map(_, name_view))
+      |> map_error
+    },
+    name_rotate: fn(name) {
+      api.name_rotate(daemon, name) |> result.map(name_view) |> map_error
+    },
+    name_remove: fn(name) { api.name_remove(daemon, name) |> map_error },
+    intro_list: fn(skip, max) {
+      api.intro_list(daemon, skip, max)
+      |> result.map(list.map(_, intro_view))
+      |> map_error
+    },
+    intro_approve: fn(request, description, budget) {
+      api.intro_approve(daemon, request, description, budget)
+      |> result.map(intro_approval)
+      |> map_error
+    },
+    intro_decline: fn(request) {
+      api.intro_decline(daemon, request) |> map_error
+    },
+    name_live: fn(names) { api.name_live(daemon, names) },
+    intro_request: fn(ask, evidence, accept_change) {
+      api.intro_request(daemon, ask, evidence, accept_change) |> map_error
+    },
+    intro_sent: fn(skip, max) { api.intro_sent(daemon, skip, max) |> map_error },
     subscribe: fn(subscriber) { subscribe(daemon, subscriber) },
     health: fn() { health(api.health(daemon)) },
   )
@@ -316,6 +417,9 @@ fn describe_start_error(error: node.StartError) -> String {
     node.MailboxNotPermitted ->
       "the mailbox endpoint is not permitted by the carrier policy"
     node.BadProvisioning -> "the provisioning file is missing or malformed"
+    node.BadLookupSettings(error:) ->
+      "the name lookup settings cannot be used: "
+      <> explain.to_text(explain.config_error(error))
     node.StartupFailed -> "the daemon failed to start"
   }
 }
@@ -356,7 +460,17 @@ fn contact_view(view: api.ContactView) -> local_api_types.ContactView {
     budget_granted: view.budget_granted,
     budget_used: view.budget_used,
     held: view.held,
+    trouble: option.map(view.trouble, contact_trouble),
   )
+}
+
+/// A runtime contact's trouble as the local API's.
+fn contact_trouble(
+  trouble: api.ContactTrouble,
+) -> local_api_types.ContactTrouble {
+  case trouble {
+    api.HelloFailed -> local_api_types.HelloFailed
+  }
 }
 
 /// A runtime phase name as the local API's, which the wire format pins.
@@ -421,6 +535,63 @@ fn incident(found: api.Incident) -> local_api_types.Incident {
   )
 }
 
+/// A published name as the local API reports it.
+fn name_view(view: api.NameView) -> local_api_types.NameView {
+  local_api_types.NameView(
+    name: view.name,
+    status: case view.status {
+      api.Publishing -> local_api_types.Publishing
+      api.Published -> local_api_types.Published
+      api.Rotating -> local_api_types.Rotating
+      api.Removing -> local_api_types.Removing
+    },
+    approval: view.approval,
+    mailbox: view.mailbox,
+    queue: view.queue,
+    current: key_view(view.current),
+    previous: option.map(view.previous, key_view),
+    overlap_left: view.overlap_left,
+    record: view.record,
+  )
+}
+
+/// A name's key as the local API reports it.
+fn key_view(view: api.KeyView) -> local_api_types.KeyView {
+  local_api_types.KeyView(
+    hash: view.hash,
+    created_at: view.created_at,
+    age_seconds: view.age_seconds,
+  )
+}
+
+/// An intro request as the local API reports it.
+fn intro_view(view: api.IntroView) -> local_api_types.IntroView {
+  local_api_types.IntroView(
+    request: view.request,
+    name: view.name,
+    state: view.state,
+    deadline: view.deadline,
+    received_at: view.received_at,
+    unverified_description: view.unverified_description,
+    contact_description: view.contact_description,
+    budget: view.budget,
+    contact: view.contact,
+  )
+}
+
+/// What an approval did, as the local API reports it.
+fn intro_approval(
+  approval: api.IntroApproval,
+) -> local_api_types.IntroApproval {
+  case approval {
+    api.IntroApproved(request:) ->
+      local_api_types.IntroApproved(intro_view(request))
+
+    api.IntroAlreadyApproved(request:) ->
+      local_api_types.IntroAlreadyApproved(intro_view(request))
+  }
+}
+
 /// Subscribes `subscriber` to the runtime's events through a forwarding
 /// process that translates each one. The forwarder is linked to the caller,
 /// so it lives exactly as long as the subscription's owner.
@@ -480,5 +651,10 @@ fn health(report: api.Health) -> local_api_types.Health {
     }),
     #("outbox_pending", int.to_string(report.outbox_pending)),
     #("incidents", int.to_string(report.incidents)),
+    #(
+      "intros_waiting",
+      option.map(report.intros_waiting, int.to_string)
+        |> option.unwrap("unknown"),
+    ),
   ])
 }

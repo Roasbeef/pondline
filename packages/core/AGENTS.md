@@ -54,6 +54,12 @@ cryptographer has reviewed this code.
   `max_rendezvous_failures` (3) and `rendezvous_failure_window_seconds`
   (86 400). The last two are the daemon's: `daemon/api` refuses a code at
   an endpoint once that many confirmations failed there inside the window.
+  ADR-017's named daemon adds `max_published_names` (8),
+  `max_auto_approvals` (16 for each name in `auto_approval_seconds`,
+  86 400) and `auto_approval_budget` (10 messages).
+  ADR-017's requester adds `intro_request_seconds` (the invitation window
+  less `retention_slack_seconds`) and `max_intro_proofs` (8 for each
+  request).
 - `core/tlv`: a BOLT #1 TLV codec (BigSize, `parse`/`Stream`, a `use`-style
   `Decoder` with `required`/`optional`/`run`, field codecs, `Builder`).
   Canonical by construction.
@@ -69,7 +75,33 @@ cryptographer has reviewed this code.
   with field types 40 to 54 and `RendezvousMessage(index, body)`. The wire
   carries `RendezvousFetch.after + 1` (type 52), because `after` starts at
   `-1`; an index past the per-side bound is left to the mailbox's
-  `QuotaExceeded` rather than refused as malformed.
+  `QuotaExceeded` rather than refused as malformed. ADR-017 added intro
+  queues: `CreateIntroQueue`, `PutIntroKey`, `GetIntroKey` and `IntroAppend`
+  (request kinds 13 to 16), `IntroKeyStored` and `IntroKeyServed` (response
+  kinds 14 and 15), field types 56 to 62, and the refusal `BadAdmission`
+  (code 9). `CreateIntroQueue` is its own request and reads no append
+  capability, so no request can ask for an intro queue with one. It is
+  answered with `QueueCreated`, and `IntroAppend` with `Appended`, whose
+  digest is of the unpadded request. `IntroAppend` names no envelope, its
+  request is exactly `intro_request_bytes`. `IntroKeyServed(keys, offers)`
+  lists the queue's postage as `Offer`s: `ProofOfWorkOffer(challenge,
+  difficulty)`, or `UnknownOffer(kind)` for a kind this build does not
+  know. An `IntroAppend` carries one `Admission`: `ProofOfWork(nonce)` or
+  `UnknownAdmission`. The codec alone knows the kind numbers (0 is
+  reserved, 1 is proof of work). A known kind with a wrong body is
+  malformed. An unknown kind decodes and its body is dropped, so a
+  requester can skip the offer, and a mailbox answers the admission with
+  `BadAdmission` while nothing can record its body. That makes these two
+  fields the exception to decoded messages encoding back to the same
+  bytes. A list has 1 to `max_intro_offers` offers of different kinds,
+  each body at most `max_intro_offer_bytes`. An admission's body is at most
+  `max_intro_admission_bytes`, which is Stoa's own limit for an MPP
+  credential, so that nobody pays for one that is then refused as too long. `IntroKeys` is one or two documents, sent as
+  two fixed slots with zeros for an absent second, so for one set of offers
+  `GetIntroKey` answers one size. The difficulty is not bounded in the
+  codec, because `intro_pow.solve` refuses one out of range with an error
+  of its own. A digest pins the bytes of every earlier message
+  (`earlier_messages_keep_their_bytes_test`).
 - `core/nameplate` (ADR-016): `Nameplate`, an integer below
   10^`nameplate_digits` with exactly one spelling, its six zero-padded
   digits; `parse` reads ASCII digits itself because `int.parse` accepts a
@@ -103,6 +135,66 @@ cryptographer has reviewed this code.
   loopback), `keys` (locator, retrieve capability, AEAD key and nonce,
   commitment key, each under its own HKDF label), `seal` and `open` (the
   AEAD, then the HMAC commitment to the plaintext).
+- `core/intro_key` (ADR-017): `IntroKey` (the public 1601-byte document:
+  version 1, X25519 public key, ML-KEM-1024 encapsulation key; opaque),
+  `IntroKeyPair` (the document plus both private halves as typed secret
+  keys; opaque, prints without them), `KeyHash` (SHA-256 of the document,
+  32 bytes, opaque) with `prefix` (its first 8 bytes). `generate`,
+  `encode`/`decode` (`DecodeError`: `WrongLength`, `UnknownVersion`),
+  `to_secret`/`from_secret` (the store form, 4801 bytes). `decode` does
+  not run FIPS 203 §7.2's key check; the suite's encapsulation (OpenSSL)
+  does, and `intro_seal.seal` reports it as `EncapsulationFailed`.
+- `core/intro_seal` (ADR-017, profile §13): `seal(suite, intro_key,
+  Fields)` and `open(suite, Held, request)`. `Fields` is the ticket (a
+  `Secret`), the deadline and the description; `Held` is the current key
+  and an optional previous one. `open` returns `Error(Nil)` for every
+  refusal, in the profile's order: length, version, prefix, nonzero
+  X25519, decapsulation, AEAD, commitment, lengths, zero padding. The key
+  schedule is one private function shared by both directions.
+  `encode_plaintext`/`decode_plaintext` are the strict 512-byte plaintext
+  codec; `seal_plaintext` seals a ready plaintext so tests can build
+  validly sealed but ill-formed requests.
+- `core/name_record` (ADR-017, spec §4.1): `Name` (made only by
+  `parse_name`; one lowercase LDH user label, a lowercase ASCII domain that
+  is not `onion` or under it, has at least two labels, and whose last label
+  is not a number, meaning all digits, or `0x` and zero or more hex
+  digits), `owner_name`
+  (`<user>.user._pondline.<domain>`, at most 255 bytes in wire form),
+  `Record` (an onion address, a port, an intro queue id and a `KeyHash`,
+  so a non-onion mailbox is unrepresentable), the line
+  `pondline:v=1;mb=...;q=...;ik=...` (`encode`/`decode`), the TXT RRset
+  rule (`from_txt_strings`: exactly one `pondline:` string), the
+  well-known document (`decode_well_known`: the line and one final
+  newline), and the pin rules. The decoder works on bytes, never
+  graphemes.
+- The pins in `core/name_record`: `check_pin(sha256, pin, finding,
+  approval, at)` compares a `Finding` (name, record, `DnssecVouched` or
+  `WebOriginVouched`) with the name's `Pin`, and takes the identifier the
+  operator typed, or `None`. Any change to the record needs approval,
+  whoever vouches for it, and so does a move from DNSSEC to the web origin.
+  The result is `FirstContact`, `SameRecord`, `Updated` (only the same record
+  moving from the web origin to DNSSEC), `Approved`, or
+  `NeedsApproval(change, given)`. An identifier that nothing needed is
+  `ApprovalNotNeeded`. A `Change` has a non-empty `Causes` and an identifier
+  (`change_id`): the SHA-256 of its canonical text in hex, as text. A
+  `ChangeId` comes only from `parse_change_id`. A `PinWrite` holds the pin to
+  store and the one it replaces, for a compare-and-swap in the transaction
+  that commits the request. `pin_to_row` and `pin_from_row` are the stored
+  form. The module doc has the whole table and the text's layout.
+- `core/intro_pow` (ADR-017, profile §13): `epoch`, `challenge(hmac,
+  mailbox_secret, queue, epoch)`, `verify(sha256, ...)` and `solve(sha256,
+  ...)` for the hashcash over SHA-256 that admits an intro append. They
+  take the hash and HMAC as functions, not a `Suite`, so a mailbox needs no
+  suite. Difficulty must lie in `min_intro_pow_bits` to `max_intro_pow_bits`.
+  `envelope_id(request_digest)` is the identifier a request is stored under,
+  the first 16 bytes of its SHA-256. The mailbox and the daemon both use it,
+  and it refuses anything but a whole 32-byte digest.
+- `core/intro_request` (ADR-017): the named party's state for one pending
+  request, `transition(model, event)` over `Pending`, `Approved`,
+  `Redeemed`, `Declined`, `Failed`, `Expired` and the events
+  `Approve(now)`, `Redeem`, `RedemptionFailed` (a permanent redemption
+  failure; a retryable one sends no event), `Decline`, `Tick(now)`; a
+  refusal is a typed `Refusal` and the model is unchanged.
 - `core/grant` (ADR-015): `GrantToken` (an `Endpoint` and a 32-byte `Capability(Provision)`, opaque), `encode`/`decode` of the `plg1` codex32 text (131 characters onion, 75 loopback), domain-separated from `pl1` tickets.
 - `core/http1`: pure, total HTTP/1.1 framing for the mailbox binding; an
   incremental response parser bounded as bytes arrive.
@@ -157,6 +249,46 @@ cryptographer has reviewed this code.
   `retention_slack_seconds` below the mailbox's maximum and never past
   `expires_at`, and up to `max_deadline_offers - 1` shorter ones, each
   halving the lifetime, all after `now`.
+- `core/dnssec` (ADR-017): the pure verifier for an RFC 9102 DNSSEC chain,
+  in four modules. `wire` is a total decoder and encoder for the chain, an
+  unordered set of uncompressed records. It refuses compression, classes
+  other than IN, chains over `limits.max_dnssec_chain_bytes`, and every
+  type but TXT, DNSKEY, DS, RRSIG, CNAME and DNAME. `canonical` holds the
+  RFC 4034 section 6 forms, key tags, DS digest input and RFC 1982
+  comparison. `anchors` holds the root KSKs 20326 and 38696 as DS records.
+  `chain.verify(verifier, anchors, chain, name, now)` returns the TXT
+  records at a name as `List(BitArray)`, or a `ChainError` that carries no
+  chain bytes. Each element is one record's character-strings joined, with
+  no UTF-8 check, in canonical order and without exact duplicates;
+  `name_record.from_txt_strings` counts and decodes them, so a malformed
+  second record is counted and not lost. Signature functions and hashes
+  come in as a `chain.Verifier`; `primitives/dnssec_verifier.new()` builds
+  the production one. No function here reads a clock.
+- `core/dnssec/chain` bounds its work in two ways, and both must stay.
+  `authenticate` settles each zone above the name once, from the root
+  down, and stores failures too; a signature's signer is only looked up.
+  Checking the parents again for each signature made forged signatures
+  multiply at every level: 43,690 checks on a test chain that now takes 37.
+  One budget, `limits.max_dnssec_verifications`, covers the whole call, and
+  the check that would pass it fails the chain as `TooMuchWork` (key tags
+  collide; CVE-2023-50387). `test/core/dnssec/work_test.gleam` pins both by
+  counting verifier calls. The verifier also refuses CNAME, DNAME, wildcard
+  expansions, revoked and non-zone keys, RSA keys under 1024 bits, more
+  than `limits.max_dnssec_zones` zones, and a DS signed by its own zone.
+  Its tests use chains captured from live DNS
+  (`fixtures/capture_chain.py`) and chains signed with fresh Ed25519 keys.
+- `core/dns` (ADR-017): the pure half of the resolver client, in two
+  modules. `message` encodes a query (RD and DO set, under a `QueryId` made
+  from two random bytes), frames it for TCP (`frame`, `new_framer`, `feed`)
+  and decodes a response to one question. It follows compression pointers,
+  which `core/dnssec/wire` refuses. Only an answer's owner name is ever
+  expanded. Each record is then rebuilt without compression and read by
+  `wire.decode`, which refuses a compressed RRSIG signer. `assembly` is the
+  conversation as a step function: `start`, then `feed(assembly, response,
+  next_id)`, which returns `Ask(assembly, query)`, `Assembled(chain)` or a
+  `Stop`. Nothing it returns has been verified, and no `Stop` proves
+  anything about the name. Both are tested against raw responses from
+  1.1.1.1 and 9.9.9.9 (`test/core/dns/fixtures/capture_responses.py`).
 
 ## Relationships
 
@@ -183,6 +315,20 @@ None. `core` sends no messages and owns no processes.
   (`test/core/mailbox/codec_test.gleam`).
 - Every `core/http1` bound is exact, and any chunking of a response parses
   identically (`test/core/http1_test.gleam`).
+- A DNS name cannot loop. A compression pointer must target an offset
+  before the start of the run of labels it was reached from, and not merely
+  before itself, so the targets strictly decrease.
+  `limits.max_dns_name_pointers`, `limits.max_dns_answer_records` and
+  `limits.max_dns_message_bytes` bound the rest. The authority and
+  additional sections are walked without following a pointer, and the OPT
+  record's extended response code counts (`test/core/dns/message_test.gleam`,
+  which also bounds the worst response by reductions).
+- A hostile resolver cannot keep `core/dns/assembly` asking. A signer only
+  ever chooses a suffix of the owner name the caller gave, every step goes
+  to a shorter name, and the last zone allowed must be the root. That makes
+  16 queries at most, and no resolver bytes are ever sent back. The chain's
+  size is checked after every answer. Each hostile case in
+  `test/core/dns/assembly_test.gleam` asserts its exact number of queries.
 - A ratchet state is never changed by `encrypt` or `decrypt`; a failed
   decrypt consumes nothing, and a key is spent exactly when the caller
   keeps the returned state (spec §5.3). Encryption is deterministic in the
@@ -216,6 +362,56 @@ None. `core` sends no messages and owns no processes.
   derived value has its own label. Mutation-checked: dropping the
   commitment check, or deriving the commitment key under the AEAD key's
   label, each fail a test there.
+- An intro request opens to nothing unless every check of profile §13
+  passes in order, and the refusal is one opaque `Error(Nil)`. The
+  checks that precede a primitive (length, version, prefix) are tested
+  with a suite that panics if a primitive runs. Mutation-checked: skipping
+  the commitment, accepting nonzero padding or a ticket or description
+  length past its limit, ignoring the prefix, dropping `key_hash` from or
+  reordering the extract's inputs, a mistyped label, an unbound header and
+  skipping the all-zero X25519 check each fail a test in
+  `test/core/intro_seal_test.gleam` or in
+  `packages/primitives/test/primitives/intro_seal_test.gleam`, which
+  reproduces the independent vectors in `intro_seal_vectors.txt` byte for
+  byte through the test-only FIPS 203 reference. Dropping `key_hash` from
+  both directions at once survives the round trip and is caught only by
+  the vectors.
+- A name record has one spelling: lowercase names and hex, a port without
+  sign or leading zero, printable ASCII only, one `pondline:` string per
+  RRset, and an owner name that mirrors BIP 353 (`.user._pondline.`).
+  Mutation-checked in `test/core/name_record_test.gleam`. Never cut a
+  record's newline with a grapheme function: CR LF is one grapheme.
+- A pin change that needs approval cannot become a pin without the
+  operator's identifier. `Pin`, `Change` and `ChangeId` are opaque. Only
+  `check_pin` turns a finding into a pin. `pin_from_row` reads back a stored
+  one, so never build a row from a lookup. An identifier matches one exact
+  change, on the whole hash of the old pin (its date and revision included)
+  and the new finding. Make a `ChangeId` only from what the operator typed.
+  The types cannot enforce that, because `change_id`'s text can be parsed.
+  No cause hides another, and all 32 combinations are tested. The permission
+  to use the web origin is `resolver.OriginPolicy`, which is separate, and
+  neither grants the other.
+- A pin's revision is 1 at first contact and rises by one each time the pin
+  is replaced, so no two pins of a name are equal while it keeps one.
+  Compare the whole pin, the revision included, in the compare-and-swap. A
+  date is not enough: it is in whole seconds, and a clock can be set back. A
+  pin could then move away and back, and an old identifier or `PinWrite`
+  would work again. Deleting a pin or restoring a backup resets this.
+- A proof of work is judged on the leading bits of byte 0 downward, within
+  16 to 28 bits, over the label, queue, challenge, request digest and
+  nonce in that order; the challenge is checked against an independent
+  Python computation in the primitives test.
+- A pending intro request is never newly `Approved` after its deadline,
+  and the clock never ends an `Approved` one: `Tick` expires only
+  `Pending`, so a crash after the relationship committed and before `Redeem`
+  was recorded still resumes to `Redeemed`. Only redemption's outcome ends
+  `Approved`, as `Redeemed` or, for a permanent failure, `Failed`. This
+  module does not stop a late contact. The daemon's engine checks the
+  sealed deadline when it makes one, and the accept path checks the
+  invitation's own, which a custom requester can make later. Final states stay final, a late
+  `RedemptionFailed` never undoes `Redeemed`, and an accepted event
+  repeated changes nothing (`test/core/intro_request_test.gleam`, with
+  properties; mutation-checked).
 - An application message the relationship would store under an identifier
   it already used (`UsedId`) is ignored: the session advances, the plan is
   the `Processed` record and one `RepeatedMessage`, with no delivery, receipt
@@ -413,6 +609,8 @@ derivations are sound uses of the session key, and the timing argument.
 - `docs/adr/009-invitation-tickets.md` (tickets, the sealed blob) and
   `docs/crypto-profile-v1.md` §11.
 - `docs/adr/010-dedup-and-quarantine.md` (repeated identifiers).
+- `docs/adr/017-named-intro-endpoints.md` (named intro endpoints) and
+  `docs/crypto-profile-v1.md` §13 (the seal and the proof of work).
 - `docs/adr/016-spoken-pairing-codes.md` (the spoken code, the PAKE, the
   rendezvous), `docs/crypto-profile-v1.md` §12 (its bytes), and
   `docs/formal/crypto.md`, "Spoken pairing codes" (the ProVerif model).

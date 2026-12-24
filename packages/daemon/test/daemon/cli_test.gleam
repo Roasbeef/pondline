@@ -13,10 +13,12 @@ import daemon/cli.{
   SpokenCode, Target, TicketAndFile, TicketOnly,
 }
 import daemon/fetcher
+import daemon/local_api_fixture as fixture
 import daemon/local_api_protocol as protocol
 import daemon/mailbox_client
 import daemon/pairing
 import daemon/provisioner
+import daemon/resolver
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -413,6 +415,110 @@ pub fn contact_alias_parses_and_resolves_a_petname_test() {
   )
 }
 
+/// The published-name and intro commands, what each sends, and how long
+/// each waits (ADR-017).
+pub fn name_and_intro_commands_test() {
+  let name = fixture.published_name()
+  let action = fn(arguments) {
+    let assert Ok(Client(action:, ..)) = parse(list.append(arguments, common))
+    action
+  }
+  let named = ["--name", "agents@example.com"]
+
+  let create = action(["name", "create", ..named])
+  assert create == cli.CreateName(name, OperatorApproves)
+  assert action(["name", "create", "--auto-approve", ..named])
+    == cli.CreateName(name, AutoApprove)
+  assert action(["name", "show"]) == cli.ShowNames(None)
+  assert action(["name", "show", ..named]) == cli.ShowNames(Some(name))
+  let rotate = action(["name", "rotate", ..named])
+  assert rotate == cli.RotateName(name)
+  assert action(["name", "remove", ..named]) == cli.RemoveName(name)
+
+  // The bare name means the same as the option, before any other option.
+  let bare = "agents@example.com"
+  assert action(["name", "create", bare, "--auto-approve"])
+    == cli.CreateName(name, AutoApprove)
+  assert action(["name", "show", bare]) == cli.ShowNames(Some(name))
+  assert action(["name", "rotate", bare]) == cli.RotateName(name)
+  assert action(["name", "remove", bare]) == cli.RemoveName(name)
+
+  assert action(["intro", "list"]) == cli.ListIntros(limit: 50, skip: 0)
+  assert action(["intro", "list", "--limit", "100", "--skip", "200"])
+    == cli.ListIntros(limit: 100, skip: 200)
+  let approve = ["intro", "approve", "--request", hex]
+  assert action(approve) == cli.ApproveIntro(identifier(hex), None, None)
+  assert action(list.append(approve, ["--description", "bob", "--budget", "5"]))
+    == cli.ApproveIntro(identifier(hex), Some("bob"), Some(5))
+  assert action(["intro", "decline", "--request", hex])
+    == cli.DeclineIntro(identifier(hex))
+
+  // Only those that wait for the mailbox or look names up wait long, and
+  // for at least as long as the daemon may.
+  assert cli.timeout_ms(create) == cli.invitation_timeout_ms
+  assert cli.timeout_ms(rotate) == cli.invitation_timeout_ms
+  assert cli.invitation_timeout_ms > api.bootstrap_wait_ms + api.invite_wait_ms
+  assert cli.timeout_ms(cli.ShowNames(None)) == cli.lookup_timeout_ms
+  assert cli.lookup_timeout_ms
+    > api.bootstrap_wait_ms + resolver.lookup_ms + 6 * 30_000
+  assert cli.input_of(create) == NoInput
+}
+
+/// Each reason a name can be refused has its own message, and none of
+/// them repeats the name.
+pub fn a_refused_name_says_why_test() {
+  let marker = "s3cret"
+
+  list.each(fixture.refused_names(marker), fn(refused) {
+    let #(name, reason) = refused
+    let assert Error(message) =
+      parse(["name", "create", "--name", name, ..common])
+
+    assert string.starts_with(message, "--name ")
+    assert string.contains(message, reason)
+    assert !string.contains(message, marker)
+  })
+}
+
+/// Bad name and intro command lines are usage errors that repeat nothing
+/// but the name of an option.
+pub fn bad_name_and_intro_command_lines_are_usage_errors_test() {
+  let marker = "S3cret"
+  let bad = [
+    ["name"],
+    ["name", "create"],
+    ["name", "create", "--name", marker <> "@example.com"],
+    ["name", "create", "--name", "agents@example.com", marker],
+    ["name", "create", "--name", "agents@example.com", "--" <> marker],
+    ["name", "show", "--name", marker],
+    ["name", "show", marker],
+    ["name", "remove", "agents@example.com", marker],
+    ["name", "remove", "agents@example.com", "--name", "agents@example.com"],
+    ["name", "rotate"],
+    ["name", "remove", "--name", "agents@example.com", "--name", marker],
+    ["intro"],
+    ["intro", "request", "agents@example.com"],
+    ["intro", "list", "--limit", "101"],
+    ["intro", "list", "--skip", "-1"],
+    ["intro", "approve"],
+    ["intro", "approve", "--request", marker],
+    ["intro", "approve", "--request", "ab000000"],
+    ["intro", "approve", "--request", hex, "--budget", "0"],
+    ["intro", "decline", "--request", hex, "--description", marker],
+  ]
+
+  list.each(bad, fn(arguments) {
+    let assert Error(message) = parse(list.append(arguments, common))
+    assert !string.contains(message, marker)
+      || message == "unknown option --" <> marker
+  })
+  // The help says what automatic approval does.
+  assert string.contains(
+    cli.usage,
+    "--auto-approve pairs with anyone who pays the postage",
+  )
+}
+
 pub fn daemon_test() {
   let assert Ok(RunDaemon(options)) =
     parse([
@@ -425,6 +531,7 @@ pub fn daemon_test() {
       cli.ExplicitMailbox("abc.onion:80", "/p"),
       None,
       None,
+      cli.no_lookup_options,
     )
 
   let assert Ok(RunDaemon(options)) =
@@ -464,7 +571,14 @@ pub fn daemon_test() {
   assert result_is_error(parse(list.append(base, ["--mailbox", "h:99999"])))
   assert result_is_error(parse(list.append(base, ["--mailbox", ":80"])))
   let assert Ok(RunDaemon(saved_opts)) = parse(["daemon", "--state-dir", "/s"])
-  assert saved_opts == cli.DaemonCommand("/s", cli.SavedMailbox, None, None)
+  assert saved_opts
+    == cli.DaemonCommand(
+      "/s",
+      cli.SavedMailbox,
+      None,
+      None,
+      cli.no_lookup_options,
+    )
   assert result_is_error(
     parse(list.append(base, ["--mailbox", "h:80", "--carrier", "pigeon"])),
   )
@@ -522,12 +636,19 @@ pub fn init_and_default_state_dir_test() {
       cli.GrantMailbox(InputStdin),
       cli.Tor,
       None,
+      cli.no_lookup_options,
       HumanOutput,
     )
 
   let assert Ok(RunDaemon(bare_daemon)) = cli.parse_with_env(["daemon"], env)
   assert bare_daemon
-    == cli.DaemonCommand("/home/u/.pondline", cli.SavedMailbox, None, None)
+    == cli.DaemonCommand(
+      "/home/u/.pondline",
+      cli.SavedMailbox,
+      None,
+      None,
+      cli.no_lookup_options,
+    )
 }
 
 pub fn json_output_is_a_flag_test() {
@@ -575,6 +696,13 @@ fn every_command() -> List(List(String)) {
     ["audit"],
     ["messages"],
     ["incidents"],
+    ["name", "create", "--name", "agents@example.com"],
+    ["name", "show"],
+    ["name", "rotate", "--name", "agents@example.com"],
+    ["name", "remove", "--name", "agents@example.com"],
+    ["intro", "list"],
+    ["intro", "approve", "--request", hex],
+    ["intro", "decline", "--request", hex],
     ["health"],
     ["init", "--stdin"],
     ["daemon", "--mailbox", "h:80", "--provision-file", "p"],

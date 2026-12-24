@@ -19,25 +19,33 @@
 //!
 //! The reply is `OK\n` followed by raw bytes in both directions, or
 //! `ERR <code>\n` and a close. The codes are `not-onion`, `bad-request`,
-//! `busy`, `too-many-groups`, `not-bootstrapped`, `onion-invalid`,
-//! `onion-not-found`,
+//! `busy`, `not-bootstrapped`, `onion-invalid`, `onion-not-found`,
 //! `onion-unreachable`, `timeout` and `connect-failed`.
 //!
 //! Every refusal that depends only on the request line happens before the
 //! Tor client is touched, so a clearnet target is refused the same way
 //! whether or not Tor has bootstrapped (spec section 13.1: no silent
-//! transport downgrade). There is no code path from this module to a
+//! transport downgrade). There is no code path from `CONNECT` to a
 //! non-onion destination.
+//!
+//! The same socket also serves one other verb, `RESOLVE-CONNECT`, which
+//! opens a stream through an exit circuit for name resolution only. It has
+//! its own parser and policy in `exit`, and shares nothing with `CONNECT`
+//! but the accept loop, the stream slots and the splice. Which circuit each
+//! stream may use is decided in `isolation`: an onion stream may share one
+//! with its group, and an exit stream never shares one.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use arti_client::{ErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
+use arti_client::{DataStream, ErrorKind, HasKind, TorClient};
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tor_rtcompat::PreferredRuntime;
+
+use crate::exit::{self, ExitPolicy, ExitTarget};
+use crate::isolation::{ExitRoute, OnionGroups};
 
 /// The longest handshake line, in bytes, including the newline.
 pub const MAX_LINE: usize = 256;
@@ -46,12 +54,12 @@ pub const MAX_LINE: usize = 256;
 /// with `ERR busy`, never queued.
 pub const MAX_STREAMS: usize = 64;
 
-/// The most distinct isolation groups remembered at once. Each group costs
-/// one token in a map, so the map is bounded.
-pub const MAX_GROUPS: usize = 1024;
-
 /// How long a client may take to send its handshake line.
 const LINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long Arti may take to open an exit stream. There is no descriptor
+/// fetch or rendezvous, so this is much shorter than the onion timeout.
+const EXIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long Arti may take to open the onion stream. Onion connects involve
 /// a descriptor fetch and a rendezvous, so this is generous.
@@ -61,33 +69,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct Outbound {
     client: Arc<TorClient<PreferredRuntime>>,
     slots: Arc<Semaphore>,
-    groups: Mutex<HashMap<String, IsolationToken>>,
+    groups: OnionGroups,
+    exit: ExitPolicy,
 }
 
 impl Outbound {
-    /// Builds the listener state around a Tor client.
-    pub fn new(client: Arc<TorClient<PreferredRuntime>>) -> Arc<Outbound> {
+    /// Builds the listener state around a Tor client. `exit` says whether
+    /// `RESOLVE-CONNECT` is served.
+    pub fn new(client: Arc<TorClient<PreferredRuntime>>, exit: ExitPolicy) -> Arc<Outbound> {
         Arc::new(Outbound {
             client,
             slots: Arc::new(Semaphore::new(MAX_STREAMS)),
-            groups: Mutex::new(HashMap::new()),
+            groups: OnionGroups::default(),
+            exit,
         })
-    }
-
-    /// The isolation token for a group name. The same name always yields the
-    /// same token, so those streams may share circuits; different names get
-    /// different tokens, which Arti never lets share a circuit.
-    fn token_for(&self, group: &str) -> Option<IsolationToken> {
-        let mut groups = self.groups.lock().ok()?;
-        if let Some(token) = groups.get(group) {
-            return Some(*token);
-        }
-        if groups.len() >= MAX_GROUPS {
-            return None;
-        }
-        let token = IsolationToken::new();
-        groups.insert(group.to_owned(), token);
-        Some(token)
     }
 }
 
@@ -109,6 +104,13 @@ pub enum Refusal {
     NotOnion,
     /// The line is malformed in any other way.
     BadRequest,
+    /// An exit request names an onion host.
+    OnionHost,
+    /// An exit request names a host that is neither an IPv4 literal nor a
+    /// valid DNS name.
+    BadHost,
+    /// An exit request names a port other than 53 or 443.
+    BadPort,
 }
 
 impl Refusal {
@@ -116,6 +118,9 @@ impl Refusal {
         match self {
             Refusal::NotOnion => "not-onion",
             Refusal::BadRequest => "bad-request",
+            Refusal::OnionHost => "onion-host",
+            Refusal::BadHost => "bad-host",
+            Refusal::BadPort => "bad-port",
         }
     }
 }
@@ -199,7 +204,61 @@ fn error_code(kind: ErrorKind) -> &'static str {
             "onion-unreachable"
         }
         ErrorKind::TorNetworkTimeout => "timeout",
+        ErrorKind::ForbiddenStreamTarget => "forbidden-target",
         _ => "connect-failed",
+    }
+}
+
+/// A validated request, one variant per verb.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    /// `CONNECT`: a v3 onion service.
+    Onion(Target),
+    /// `RESOLVE-CONNECT`: an exit stream for name resolution.
+    Exit(ExitTarget),
+}
+
+/// Parses a handshake line by its verb. The two verbs have separate
+/// parsers; this only chooses between them, and a line whose first token
+/// is neither goes to the `CONNECT` parser, which refuses it.
+pub fn parse_request(line: &str) -> Result<Request, Refusal> {
+    if line.split(' ').next() == Some(exit::VERB) {
+        exit::parse_line(line).map(Request::Exit)
+    } else {
+        parse_line(line).map(Request::Onion)
+    }
+}
+
+/// Opens the onion stream for a `CONNECT`, or names why it failed.
+async fn open_onion(outbound: &Outbound, target: Target) -> Result<DataStream, &'static str> {
+    let route = outbound.groups.route(&target.group);
+
+    let attempt =
+        tokio::time::timeout(CONNECT_TIMEOUT, route.connect(&outbound.client, &target)).await;
+    match attempt {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(error_code(e.kind())),
+        Err(_) => Err("timeout"),
+    }
+}
+
+/// Opens the exit stream for a `RESOLVE-CONNECT`, or names why it failed.
+/// Each call makes a route of its own, so no exit stream can share a
+/// circuit with any other stream.
+async fn open_exit(outbound: &Outbound, target: ExitTarget) -> Result<DataStream, &'static str> {
+    if outbound.exit == ExitPolicy::Refused {
+        return Err("exit-disabled");
+    }
+
+    let attempt = tokio::time::timeout(
+        EXIT_CONNECT_TIMEOUT,
+        ExitRoute::fresh().connect(&outbound.client, &target),
+    )
+    .await;
+    match attempt {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(error_code(e.kind())),
+        Err(_) => Err("timeout"),
     }
 }
 
@@ -207,35 +266,23 @@ fn error_code(kind: ErrorKind) -> &'static str {
 async fn serve(outbound: Arc<Outbound>, mut sock: UnixStream) {
     let line = tokio::time::timeout(LINE_TIMEOUT, read_line(&mut sock)).await;
     let parsed = match line {
-        Ok(Some(line)) => parse_line(&line),
+        Ok(Some(line)) => parse_request(&line),
         _ => Err(Refusal::BadRequest),
     };
 
     // Everything above ran with no reference to the Tor client; only a
-    // validated onion target gets past this point.
-    let target = match parsed {
-        Ok(target) => target,
+    // validated request gets past this point.
+    let request = match parsed {
+        Ok(request) => request,
         Err(refusal) => return refuse(&mut sock, refusal.code()).await,
     };
-    let Some(token) = outbound.token_for(&target.group) else {
-        return refuse(&mut sock, "too-many-groups").await;
+    let opened = match request {
+        Request::Onion(target) => open_onion(&outbound, target).await,
+        Request::Exit(target) => open_exit(&outbound, target).await,
     };
-
-    let mut prefs = StreamPrefs::new();
-    prefs.connect_to_onion_services(arti_client::config::BoolOrAuto::Explicit(true));
-    prefs.set_isolation(token);
-
-    let attempt = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        outbound
-            .client
-            .connect_with_prefs((target.host.as_str(), target.port), &prefs),
-    )
-    .await;
-    let mut stream = match attempt {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return refuse(&mut sock, error_code(e.kind())).await,
-        Err(_) => return refuse(&mut sock, "timeout").await,
+    let mut stream = match opened {
+        Ok(stream) => stream,
+        Err(code) => return refuse(&mut sock, code).await,
     };
 
     if sock.write_all(b"OK\n").await.is_err() {
@@ -321,5 +368,33 @@ mod tests {
         ] {
             assert_eq!(parse_line(line), Err(Refusal::BadRequest), "{line:?}");
         }
+    }
+
+    #[test]
+    fn parse_request_chooses_the_parser_by_verb() {
+        let onion = format!("CONNECT {ONION}:80 g");
+        assert!(matches!(parse_request(&onion), Ok(Request::Onion(_))));
+        assert!(matches!(
+            parse_request("RESOLVE-CONNECT 1.1.1.1:53"),
+            Ok(Request::Exit(_))
+        ));
+
+        // Each verb is judged by its own parser, whatever the other would
+        // have said.
+        assert_eq!(
+            parse_request("CONNECT example.com:443 g"),
+            Err(Refusal::NotOnion)
+        );
+        assert_eq!(
+            parse_request(&format!("RESOLVE-CONNECT {ONION}:443")),
+            Err(Refusal::OnionHost)
+        );
+    }
+
+    #[test]
+    fn refusal_codes_are_the_wire_codes() {
+        assert_eq!(Refusal::OnionHost.code(), "onion-host");
+        assert_eq!(Refusal::BadHost.code(), "bad-host");
+        assert_eq!(Refusal::BadPort.code(), "bad-port");
     }
 }

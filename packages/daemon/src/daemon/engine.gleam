@@ -89,6 +89,45 @@
 //// (`store.RetransmitStopped`). The copy's bytes come from the committed
 //// row inside the store, so a retransmit never re-encrypts.
 ////
+//// ## Names and intro requests
+////
+//// The named party's jobs (ADR-017) follow the same rule as the rest: a
+//// decision commits here and a worker acts on it afterwards. `daemon/intro`
+//// and `core/intro_request` make the decisions. The key pair and queue of
+//// a new name commit before `daemon/name_keeper` speaks to the mailbox, and
+//// an approval commits before `daemon/redeemer` can read the ticket.
+////
+//// Opening a request costs a decapsulation, so it is not done here.
+//// `daemon/intro_fetcher` opens each one in its own process, with the keys
+//// `intro_intake` gave it, and hands over an `intro.Arrival`. What a
+//// stranger can make the single writer do for one proof of work is a few
+//// indexed reads and one insert.
+////
+//// `redeem_intro` is `accept` for a request. It joins and ends the request
+//// as redeemed in one commit, so no crash leaves a relationship whose
+//// request is still open. An invitation that already has an open contact
+//// ends the request with that contact, and this is checked before the
+//// invitation's deadline is.
+////
+//// ## Requests this daemon sends
+////
+//// `start_intro_send` is the first durable step of a request to a published
+//// name. One commit compares and replaces the pin, and makes the offer, the
+//// ticket and the request. Nothing exists before it, and nothing of it has
+//// to be made again after a crash.
+////
+//// `daemon/intro_sender` then takes the steps, and each is decided here.
+//// `seal_intro_send` stores the sealed bytes once. `begin_intro_append`
+//// runs before every append. It refuses one at or after the deadline,
+//// commits that the request may have been delivered, and hands out the
+//// stored bytes, which no other function gives. `reserve_intro_proof`
+//// counts each proof of work before it starts, so a restart cannot reset
+//// the count.
+////
+//// The stranger's `Hello` connects its contact to the request in the
+//// commit that consumes the offer (`store.Redeemed`), so there is no job
+//// for it.
+////
 //// ## Job kinds and the fault hook
 ////
 //// Every job is labelled with a `JobKind`, one per public function, which
@@ -110,7 +149,17 @@
 //// 4. `handle_envelope` is the inbound path, and `open_session` the
 ////    outbound one for a joiner whose queue just came up.
 //// 5. `retransmit` sends stored rows again whose receipt never came.
+//// 6. `create_name`, `rotate_name`, `hand_out_name` and `remove_name` change
+////    a name, and `name_work`, `name_settled` and `count_overlaps` are its
+////    keeper's.
+//// 7. `receive_intro` stores a request, `approve_intro` and `decline_intro`
+////    decide it, and `redeem_intro` or `fail_intro` ends an approved one.
+//// 8. For a request this daemon sends, `earlier_intro_send` and
+////    `start_intro_send` are the command's. The sender's are
+////    `intro_send_step`, `seal_intro_send`, `begin_intro_append`,
+////    `reserve_intro_proof` and `deliver_intro_send`.
 
+import core/capability.{type Capability, type Read}
 import core/crypto/pqxdh
 import core/crypto/suite.{type Suite}
 import core/endpoint.{type CarrierPolicy, type Endpoint}
@@ -121,19 +170,28 @@ import core/id.{
   type Contact, type Envelope, type Id, type Invitation as InvitationKind,
   type Message as MessageKind, type Queue,
 }
+import core/intro_key
+import core/intro_request
+import core/intro_seal.{type Held}
 import core/invitation
 import core/limits
 import core/message
+import core/name_record
 import core/offer.{type Approval}
 import core/plan.{type EnvelopeRef, type Plan, EnvelopeRef}
 import core/relationship.{type Relationship}
 import core/retransmit
 import core/route.{type Inbox}
 import core/secret.{type Secret}
+import core/ticket
 import core/time.{type Instant}
+import daemon/intro
+import daemon/intro_send
 import daemon/mail.{type Handle}
 import daemon/store.{type Store}
+import gleam/bool
 import gleam/erlang/process.{type Name, type Subject}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/supervision
@@ -187,6 +245,133 @@ pub type Notice {
   /// An offer or relationship changed phase, so the set of queues to create
   /// or fetch may have changed.
   Topology
+
+  /// A published name changed, so its mailbox may be owed something
+  /// (ADR-017).
+  NamesChanged
+
+  /// An intro request was approved, so a redemption may be due (ADR-017).
+  IntroApproved
+
+  /// A request to a published name was committed, or its queue now exists,
+  /// so it may have a step to take (ADR-017).
+  IntroSending
+}
+
+/// Whether an intro queue may be fetched now.
+pub type Intake {
+  /// The name may take requests. These are the keys to open them with.
+  Room(held: Held)
+
+  /// The name holds `limits.max_pending_intro_requests` pending requests,
+  /// so nothing is fetched until one is decided or expires.
+  Full
+
+  /// The name is gone or is being removed.
+  Retired
+}
+
+/// What became of one opened request.
+pub type Receipt {
+  /// It is settled for good: stored, or a repeat, or refused for its
+  /// deadline. The mailbox may delete it.
+  Settled
+
+  /// There is no room for it, so it stays at the mailbox.
+  NoRoom
+
+  /// The name was removed, so nothing is acknowledged.
+  NameGone
+}
+
+/// What an operator's approval found.
+pub type Approved {
+  /// This approval took effect.
+  ApprovedNow(request: store.IntroRecord)
+
+  /// The request was approved before, and what was chosen then stands.
+  ApprovedBefore(request: store.IntroRecord)
+}
+
+/// What a redemption attempt left.
+pub type Redemption {
+  /// The request is no longer waiting to be redeemed.
+  Ended
+
+  /// It is still approved, and to be tried again.
+  StillApproved
+}
+
+/// What an operator asks for when it sends a request to a published name.
+/// How the name was looked up is not part of it.
+pub type SendAsk {
+  SendAsk(
+    /// The name.
+    name: name_record.Name,
+    /// What the named party will be shown, 1 to
+    /// `limits.max_description_bytes` bytes. A `Secret`, because nobody
+    /// else is.
+    description: Secret,
+    /// Whether the named party's `Hello` is accepted at once.
+    approval: Approval,
+    /// The inbound messages the contact may deliver.
+    budget: Int,
+    /// The operator's idempotency key, if any.
+    key: Option(String),
+  )
+}
+
+/// What `start_intro_send` found.
+pub type SendStarted {
+  /// The request is new, and it is committed.
+  StartedSend(request: store.SendRecord)
+
+  /// The idempotency key was used for this same request before. Nothing
+  /// was written.
+  StartedBefore(request: store.SendRecord)
+
+  /// The stored pin is not the one that decided the request. Nothing was
+  /// written, and `check_pin` must run again.
+  PinChanged
+}
+
+/// What a request needs next.
+pub type SendStep {
+  /// Its invitation has to be stored, and it has to be sealed.
+  Prepare(request: store.SendRecord, parts: store.SendParts)
+
+  /// It is sealed, and has to be appended.
+  Append(request: store.SendRecord)
+
+  /// There is nothing to do. It is over, or its queue does not exist yet.
+  NothingToDo
+}
+
+/// Permission for one append, with the only bytes it may carry.
+pub type AppendPermit {
+  AppendPermit(
+    /// The request. Its `sealed` bytes are what was stored.
+    request: store.SendRecord,
+    /// The sealed bytes, as they were stored before the first append.
+    sealed: Secret,
+    /// The clock the permit was given by. A call must not outlast the time
+    /// from here to the deadline.
+    now: Instant,
+  )
+}
+
+/// Where an intro queue is read. It is not a `route.Inbox`, so an intro
+/// queue cannot be handed to a fetcher that processes frames, nor an inbox
+/// to one that opens requests.
+pub type IntroQueue {
+  IntroQueue(
+    /// The queue.
+    queue: Id(Queue),
+    /// The mailbox it was created at.
+    mailbox: Endpoint,
+    /// The authority to fetch from it and acknowledge in it.
+    read: Capability(Read),
+  )
 }
 
 /// What the engine is started with.
@@ -232,6 +417,7 @@ pub type JobKind {
   ExpireOffers
   Process
   Contacts
+  FailedHellos
   Deliveries
   MessageState
   Audit
@@ -249,6 +435,39 @@ pub type JobKind {
   RendezvousFailures
   ReserveRendezvousGuess
   ReleaseRendezvousGuess
+  CreateName
+  Names
+  IntrosWaiting
+  RotateName
+  HandOutName
+  RemoveName
+  NameWork
+  NameSettled
+  CountOverlaps
+  IntroQueues
+  IntroIntake
+  ReceiveIntro
+  SweepIntros
+  Intros
+  ApproveIntro
+  DeclineIntro
+  ApprovedIntros
+  IntroTicket
+  RedeemIntro
+  FailIntro
+  EarlierIntroSend
+  IntroPin
+  StartIntroSend
+  IntroSends
+  SweepIntroSends
+  OpenIntroSends
+  IntroSendStep
+  SealIntroSend
+  BeginIntroAppend
+  ReserveIntroProof
+  MaySendIntro
+  DeliverIntroSend
+  NoteIntroTrouble
 }
 
 /// What the fault hook makes of one job. Only a simulation sets a hook; a
@@ -633,12 +852,16 @@ pub fn provisioned(
 fn open_offer(state: State, record: store.OfferRecord) -> Result(Nil, Failure) {
   // Only a provisioning offer has an opening to make.
   case record.offer.phase {
-    offer.Provisioning(_) ->
-      commit_change(
+    offer.Provisioning(_) -> {
+      use Nil <- result.map(commit_change(
         state,
         store.OfferRevised(offer.provisioned(record.offer), record.version),
         None,
-      )
+      ))
+
+      // The offer may be behind a request that was waiting for its queue.
+      state.notify(IntroSending)
+    }
 
     offer.Open(_) | offer.Consumed(..) | offer.Expired -> Ok(Nil)
   }
@@ -1364,6 +1587,21 @@ pub fn contacts(
   run(name, Contacts, fn(state) { fault(store.contacts(state.store)) })
 }
 
+/// The contacts whose `Hello` was given up on (`store.failed_hellos`),
+/// whatever their phase is now.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.failed_hellos(name)
+/// // -> Ok([contact])
+/// ```
+pub fn failed_hellos(
+  name: Handle(Message),
+) -> Result(List(Id(Contact)), Failure) {
+  run(name, FailedHellos, fn(state) { fault(store.failed_hellos(state.store)) })
+}
+
 /// Ready deliveries, oldest first.
 ///
 /// ## Examples
@@ -1700,6 +1938,1534 @@ fn retransmit_one(
   }
 }
 
+// -------------------------------------------------------------- names
+
+/// Makes a published name: its queue, capabilities and key pair are drawn
+/// and committed here, before the mailbox hears of any of them. Creating a
+/// name this daemon already has, with the same approval and at the same
+/// mailbox, changes nothing and succeeds, so a retry is safe. Any
+/// difference is refused.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.create_name(engine, name, offer.OperatorApproves)
+/// // -> Ok(Nil)
+/// ```
+pub fn create_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+  approval: Approval,
+) -> Result(Nil, Failure) {
+  run(name, CreateName, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    // A name in use decides this. A removed one with the same text does
+    // not, since it has another queue and other keys.
+    case find_live(names, wanted) {
+      Some(held) -> check_same_name(state, held, approval)
+      None -> draw_name(state, names, wanted, approval)
+    }
+  })
+}
+
+/// Whether creating a name again asks for what it already is. During a
+/// rotation that was never handed out, the record a retry would be owed is
+/// `rotate`'s to give, so the operator is sent there.
+fn check_same_name(
+  state: State,
+  held: intro.Name,
+  approval: Approval,
+) -> Result(Nil, Failure) {
+  use <- bool.guard(
+    held.approval != approval,
+    Error(Refused("the name exists with another approval setting")),
+  )
+  use <- bool.guard(
+    held.mailbox != state.mailbox,
+    Error(Refused("the name exists at another mailbox")),
+  )
+  use <- bool.guard(
+    intro.awaits_hand_out(held),
+    Error(Refused("the name is being rotated; rotate it again to finish")),
+  )
+
+  Ok(Nil)
+}
+
+/// Draws and commits everything a new name needs. The mailbox must be an
+/// onion, because a record can name nothing else.
+fn draw_name(
+  state: State,
+  names: List(intro.Name),
+  wanted: name_record.Name,
+  approval: Approval,
+) -> Result(Nil, Failure) {
+  // Checked before anything is drawn, so a daemon whose mailbox cannot be
+  // published never holds a name that will never have a record.
+  use Nil <- result.try(case state.mailbox {
+    endpoint.Onion(..) -> Ok(Nil)
+    endpoint.Loopback(..) ->
+      Error(Refused("a published name needs an onion mailbox"))
+  })
+
+  // Names still being removed count, so creating and removing in a loop
+  // cannot collect keys.
+  let full = list.drop(names, limits.max_published_names - 1) != []
+  use <- bool.guard(
+    full,
+    Error(Refused("the daemon holds as many published names as it may")),
+  )
+
+  use queue <- result.try(
+    field.fresh_id(state.suite) |> result.replace_error(Unavailable),
+  )
+  use read <- result.try(
+    field.fresh_capability(state.suite) |> result.replace_error(Unavailable),
+  )
+  use admin <- result.try(
+    field.fresh_capability(state.suite) |> result.replace_error(Unavailable),
+  )
+  use key <- result.try(fresh_key(state))
+
+  let made =
+    intro.new_name(wanted, approval, state.mailbox, queue, read, admin, key)
+  use Nil <- result.map(fault(store.insert_intro_name(state.store, made)))
+
+  state.notify(NamesChanged)
+}
+
+/// A fresh intro key pair, dated now.
+fn fresh_key(state: State) -> Result(intro.Key, Failure) {
+  intro_key.generate(state.suite)
+  |> result.map(intro.Key(_, state.clock()))
+  |> result.replace_error(Unavailable)
+}
+
+/// Every name this daemon holds, oldest first, those being removed
+/// included.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.names(engine)
+/// // -> Ok([name])
+/// ```
+pub fn names(name: Handle(Message)) -> Result(List(intro.Name), Failure) {
+  run(name, Names, fn(state) { fault(store.intro_names(state.store)) })
+}
+
+/// How many strangers' requests wait for the operator, over every name this
+/// daemon holds, for the daemon's health. It is a number alone, so it can be
+/// shown where the requests' own words may not be.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intros_waiting(engine)
+/// // -> Ok(0)
+/// ```
+pub fn intros_waiting(name: Handle(Message)) -> Result(Int, Failure) {
+  run(name, IntrosWaiting, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    list.try_fold(names, 0, fn(total, held) {
+      store.pending_intro_count(state.store, held.queue)
+      |> fault
+      |> result.map(int.add(total, _))
+    })
+  })
+}
+
+/// Starts a rotation: a new pair becomes current and the old one is kept
+/// beside it, in one commit. `hand_out_name` finishes it. Calling this
+/// again before that finishes the same rotation, and calling it during the
+/// overlap is refused.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.rotate_name(engine, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn rotate_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Nil, Failure) {
+  run(name, RotateName, fn(state) {
+    use held <- result.try(live_name(state, wanted))
+    use fresh <- result.try(fresh_key(state))
+    use rotated <- result.try(
+      intro.rotate(held, fresh) |> result.map_error(rotation_failure),
+    )
+
+    update_names(state, [rotated])
+  })
+}
+
+/// A refused rotation in the contract's words.
+fn rotation_failure(refusal: intro.RotationRefusal) -> Failure {
+  Refused(case refusal {
+    intro.NotPublished ->
+      "the mailbox has not confirmed the name's first key yet"
+
+    intro.OverlapRunning ->
+      "the previous key is still kept for the last rotation; name show gives the current record"
+  })
+}
+
+/// Hands out a live name's record: `Some` with the name once the mailbox
+/// has its current keys, and `None` until then. For a rotation, the first
+/// hand-out commits the start of the overlap before the record leaves the
+/// daemon.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.hand_out_name(engine, name)
+/// // -> Ok(Some(name))
+/// ```
+pub fn hand_out_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Option(intro.Name), Failure) {
+  run(name, HandOutName, fn(state) {
+    use held <- result.try(live_name(state, wanted))
+
+    // Only a hand-out that starts an overlap has anything to write.
+    case intro.hand_out(held) {
+      None -> Ok(None)
+      Some(handed) if handed == held -> Ok(Some(handed))
+      Some(handed) ->
+        update_names(state, [handed]) |> result.replace(Some(handed))
+    }
+  })
+}
+
+/// Takes a name out of use. One commit stops its fetching, declines its
+/// pending requests and starts the overlap. Its approved requests are not
+/// touched, since a redemption needs nothing from the name. The keeper then
+/// deletes the queue, and the row keeps its admin capability until that is
+/// confirmed. Removing a name already being removed succeeds.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.remove_name(engine, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn remove_name(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Nil, Failure) {
+  run(name, RemoveName, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    let known = list.any(names, fn(held) { held.name == wanted })
+
+    // A live name is removed. Without one, a name still being removed is
+    // the retry of a removal whose answer was lost.
+    case find_live(names, wanted), known {
+      Some(held), _ -> update_names(state, [intro.remove(held)])
+      None, True -> Ok(Nil)
+      None, False -> Error(NotFound)
+    }
+  })
+}
+
+/// What the mailbox still has to be told about the names.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.name_work(engine)
+/// // -> Ok([intro.Publish(..)])
+/// ```
+pub fn name_work(name: Handle(Message)) -> Result(List(intro.Work), Failure) {
+  run(name, NameWork, fn(state) {
+    use names <- result.map(fault(store.intro_names(state.store)))
+
+    list.filter_map(names, fn(held) {
+      intro.work(held) |> option.to_result(Nil)
+    })
+  })
+}
+
+/// Records that the mailbox confirmed a name's `revision`. A removed name
+/// whose overlap is over is deleted by its last one. A queue no name has
+/// any more is ignored.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.name_settled(engine, queue, 1)
+/// // -> Ok(Nil)
+/// ```
+pub fn name_settled(
+  name: Handle(Message),
+  queue: Id(Queue),
+  revision: Int,
+) -> Result(Nil, Failure) {
+  run(name, NameSettled, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    // The first confirmation is what opens the queue to its fetcher.
+    case find_queue(names, queue) {
+      None -> Ok(Nil)
+
+      Some(held) ->
+        case intro.settle(held, revision) {
+          intro.Keep(settled) -> update_names(state, [settled])
+          intro.Forget -> fault(store.forget_intro_name(state.store, queue))
+        }
+    }
+  })
+}
+
+/// Takes `seconds` of running time off the overlap of each of `observed`,
+/// and returns the overlaps counting afterwards, each as a queue and its
+/// revision. Only an overlap the caller saw counting for that whole time is
+/// named, so it never pays for time before it began. The revision keeps
+/// time seen for one overlap from counting towards another that the same
+/// name started since. After an error the caller must not give the same
+/// seconds again, because they may have been counted.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.count_overlaps(engine, [#(queue, 2)], 60)
+/// // -> Ok([#(queue, 2)])
+/// ```
+pub fn count_overlaps(
+  name: Handle(Message),
+  observed: List(#(Id(Queue), Int)),
+  seconds: Int,
+) -> Result(List(#(Id(Queue), Int)), Failure) {
+  run(name, CountOverlaps, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    let counted =
+      list.map(names, fn(held) {
+        case list.contains(observed, #(held.queue, held.revision)) {
+          True -> intro.count_down(held, seconds)
+          False -> held
+        }
+      })
+    let changed = list.filter(counted, fn(held) { !list.contains(names, held) })
+
+    // A pass that counted nothing writes nothing.
+    use Nil <- result.map(case changed {
+      [] -> Ok(Nil)
+      [_, ..] -> update_names(state, changed)
+    })
+
+    counted
+    |> list.filter(intro.is_counting)
+    |> list.map(fn(held) { #(held.queue, held.revision) })
+  })
+}
+
+/// The intro queues to fetch from.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_queues(engine)
+/// // -> Ok([IntroQueue(..)])
+/// ```
+pub fn intro_queues(
+  name: Handle(Message),
+) -> Result(List(IntroQueue), Failure) {
+  run(name, IntroQueues, fn(state) {
+    use names <- result.map(fault(store.intro_names(state.store)))
+
+    names
+    |> list.filter(intro.is_fetched)
+    |> list.map(fn(held) {
+      IntroQueue(queue: held.queue, mailbox: held.mailbox, read: held.read)
+    })
+  })
+}
+
+/// Commits changed names and tells the workers: the keeper, which may owe
+/// the mailbox something, and the fetch manager, whose set of queues may
+/// have changed.
+fn update_names(state: State, names: List(intro.Name)) -> Result(Nil, Failure) {
+  use Nil <- result.map(fault(store.update_intro_names(state.store, names)))
+
+  state.notify(NamesChanged)
+  state.notify(Topology)
+}
+
+/// The name in use with this text.
+fn live_name(
+  state: State,
+  wanted: name_record.Name,
+) -> Result(intro.Name, Failure) {
+  use names <- result.try(fault(store.intro_names(state.store)))
+
+  find_live(names, wanted) |> option.to_result(NotFound)
+}
+
+/// The one name in use with this text, of which the schema allows no two.
+fn find_live(
+  names: List(intro.Name),
+  wanted: name_record.Name,
+) -> Option(intro.Name) {
+  list.find(names, fn(held) { held.name == wanted && held.state == intro.Live })
+  |> option.from_result
+}
+
+/// The name that has this queue.
+fn find_queue(names: List(intro.Name), queue: Id(Queue)) -> Option(intro.Name) {
+  list.find(names, fn(held) { held.queue == queue }) |> option.from_result
+}
+
+// ----------------------------------------------------- intro requests
+
+/// Whether an intro queue may be fetched, and the keys to open what it
+/// holds. A fetcher asks before it polls, and again once it has a batch. A
+/// request sealed to a new key cannot exist before that key committed, so
+/// keys read after the batch arrived open everything in it. Keys read
+/// before might not, and a request they do not open would be dropped.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_intake(engine, queue)
+/// // -> Ok(Room(held))
+/// ```
+pub fn intro_intake(
+  name: Handle(Message),
+  queue: Id(Queue),
+) -> Result(Intake, Failure) {
+  run(name, IntroIntake, fn(state) {
+    use held <- result.try(receiving(state, queue))
+
+    // A name that stopped receiving ends its fetcher, whatever it holds.
+    case held {
+      None -> Ok(Retired)
+
+      Some(held) -> {
+        use room <- result.map(has_room(state, queue))
+
+        // The keys are given only with the room to use them.
+        case room {
+          True -> Room(intro.held(held))
+          False -> Full
+        }
+      }
+    }
+  })
+}
+
+/// The name that takes requests from this queue, if it still does.
+fn receiving(
+  state: State,
+  queue: Id(Queue),
+) -> Result(Option(intro.Name), Failure) {
+  use names <- result.map(fault(store.intro_names(state.store)))
+
+  find_queue(list.filter(names, intro.is_fetched), queue)
+}
+
+/// Whether a name may hold another pending request.
+fn has_room(state: State, queue: Id(Queue)) -> Result(Bool, Failure) {
+  use pending <- result.map(
+    fault(store.pending_intro_count(state.store, queue)),
+  )
+
+  pending < limits.max_pending_intro_requests
+}
+
+/// Stores one opened request, and says whether the mailbox may delete its
+/// envelope. The order decides what a repeat means:
+///
+/// 1. A name that stopped receiving stores nothing, even from a batch that
+///    was fetched before it was removed.
+/// 2. A locator already held, for any name and in any state, is a repeat.
+///    The request it belongs to does not change, whatever the copy says
+///    about itself. If the copy is timely, the request's locator is also
+///    kept for as long as that copy could still be accepted. An untimely
+///    one keeps nothing, because a stranger chose its deadline, and a
+///    distant one would keep the locator and then raise the floor over
+///    every later request. It can be stored as new if it comes again after
+///    the request was deleted.
+/// 3. A deadline that has passed, or is too far ahead, is refused and
+///    nothing is stored (`intro.is_timely`).
+/// 4. With no room, the request is left where it is.
+/// 5. Otherwise it is stored in one commit, pending or already approved.
+///
+/// An `Error` says nothing about the request, and it must stay at the
+/// mailbox.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.receive_intro(engine, queue, arrival)
+/// // -> Ok(Settled)
+/// ```
+pub fn receive_intro(
+  name: Handle(Message),
+  queue: Id(Queue),
+  arrival: intro.Arrival,
+) -> Result(Receipt, Failure) {
+  run(name, ReceiveIntro, fn(state) {
+    use held <- result.try(receiving(state, queue))
+
+    // A batch can outlive its name, and nothing of it may be stored then.
+    case held {
+      None -> Ok(NameGone)
+      Some(held) -> file_intro(state, held, arrival)
+    }
+  })
+}
+
+/// Steps 2 to 4 of `receive_intro`.
+fn file_intro(
+  state: State,
+  held: intro.Name,
+  arrival: intro.Arrival,
+) -> Result(Receipt, Failure) {
+  let now = state.clock()
+
+  use floor <- result.try(fault(store.intro_floor(state.store)))
+  use known <- result.try(
+    fault(store.intro_request_by_locator(state.store, arrival.locator)),
+  )
+  use room <- result.try(has_room(state, held.queue))
+
+  let timely = intro.is_timely(arrival.deadline, now:, floor:)
+
+  // A repeat is settled before anything else, so that a full list cannot
+  // keep one at the mailbox. A bad deadline is settled before room is
+  // looked at, for the same reason.
+  case known, timely, room {
+    Some(record), True, _ ->
+      keep_longer(state, record, arrival) |> result.replace(Settled)
+
+    Some(_), False, _ | None, False, _ -> Ok(Settled)
+    None, True, False -> Ok(NoRoom)
+
+    None, True, True ->
+      store_intro(state, now, held, arrival) |> result.replace(Settled)
+  }
+}
+
+/// Keeps a held request's locator for as long as this copy of it could
+/// still be accepted. The copy changes nothing else.
+fn keep_longer(
+  state: State,
+  record: store.IntroRecord,
+  arrival: intro.Arrival,
+) -> Result(Nil, Failure) {
+  case time.is_past(arrival.deadline, deadline: record.keep_until) {
+    False -> Ok(Nil)
+
+    True ->
+      fault(store.keep_intro_request(
+        state.store,
+        arrival.locator,
+        arrival.deadline,
+      ))
+  }
+}
+
+/// Step 5 of `receive_intro`. An automatic approval makes the same choices
+/// an operator's default does, except for a smaller budget. If the name's
+/// allowance is spent, or a contact already has the generated name, the
+/// request waits for the operator instead. Nothing of the requester's
+/// enters either choice.
+fn store_intro(
+  state: State,
+  now: Instant,
+  held: intro.Name,
+  arrival: intro.Arrival,
+) -> Result(Nil, Failure) {
+  use request <- result.try(
+    field.fresh_id(state.suite) |> result.replace_error(Unavailable),
+  )
+  use in_use <- result.try(fault(store.contact_names_in_use(state.store)))
+
+  let description = intro.generated_description(request)
+  let pending = intro_request.pending(arrival.deadline)
+
+  // The approval is the machine's own transition, so a request is never
+  // stored as approved past its deadline.
+  let approved = {
+    use spent <- result.try(intro.approve_automatically(held, now))
+    use _ <- result.try(
+      intro_request.transition(pending, intro_request.Approve(now))
+      |> result.replace_error(Nil),
+    )
+
+    // Two contacts with one name would make it refer to neither.
+    case intro.is_taken(description, in_use) {
+      True -> Error(Nil)
+      False -> Ok(spent)
+    }
+  }
+
+  // One insert either way, and only an approved request has work due.
+  case approved {
+    Error(Nil) ->
+      fault(store.insert_intro_request(
+        state.store,
+        now,
+        request,
+        held,
+        arrival,
+        None,
+      ))
+
+    Ok(spent) -> {
+      let choices =
+        store.IntroChoices(description:, budget: limits.auto_approval_budget)
+      use Nil <- result.map(
+        fault(store.insert_intro_request(
+          state.store,
+          now,
+          request,
+          spent,
+          arrival,
+          Some(choices),
+        )),
+      )
+
+      state.notify(IntroApproved)
+    }
+  }
+}
+
+/// Expires the pending requests whose deadline has passed, and deletes the
+/// finished ones no copy of which could still be accepted
+/// (`store.sweep_intro_requests`). Approved requests are never expired by
+/// the clock.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.sweep_intros(engine)
+/// // -> Ok(Nil)
+/// ```
+pub fn sweep_intros(name: Handle(Message)) -> Result(Nil, Failure) {
+  run(name, SweepIntros, fn(state) {
+    fault(store.sweep_intro_requests(state.store, state.clock()))
+  })
+}
+
+/// The stored request, or `NotFound`.
+fn intro_record(
+  state: State,
+  request: Id(intro.Request),
+) -> Result(store.IntroRecord, Failure) {
+  use found <- result.try(
+    fault(store.intro_request_by_id(state.store, request)),
+  )
+
+  option.to_result(found, NotFound)
+}
+
+/// A refused event in the contract's words.
+fn intro_refusal(refusal: intro_request.Refusal) -> Failure {
+  Refused(case refusal {
+    intro_request.DeadlinePassed -> "the request's deadline has passed"
+    intro_request.AlreadyExpired -> "the request has expired"
+    intro_request.AlreadyDeclined -> "the request was declined"
+    intro_request.NotApproved -> "the request was not approved"
+    intro_request.AlreadyApproved -> "the request was already approved"
+    intro_request.AlreadyFailed -> "the request was approved and failed"
+    intro_request.AlreadyRedeemed -> "the request was already redeemed"
+  })
+}
+
+/// The requests this daemon holds, the open ones first.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intros(engine, 0, 50)
+/// // -> Ok([record])
+/// ```
+pub fn intros(
+  name: Handle(Message),
+  skip: Int,
+  max: Int,
+) -> Result(List(store.IntroRecord), Failure) {
+  run(name, Intros, fn(state) {
+    fault(store.intro_requests(state.store, skip, max))
+  })
+}
+
+/// Approves a request for its operator, and commits what its contact will
+/// be called and its budget before anything is contacted. `None` is the
+/// generated name and this daemon's default budget. A name is checked as
+/// `rename` checks one, and refused if an open contact or another approved
+/// request already has it. Approving again changes nothing and answers with
+/// the first choices.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.approve_intro(engine, request, Some("bob"), None)
+/// // -> Ok(ApprovedNow(record))
+/// ```
+pub fn approve_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+  description: Option(String),
+  budget: Option(Int),
+) -> Result(Approved, Failure) {
+  run(name, ApproveIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+    use next <- result.try(
+      intro_request.transition(
+        record.model,
+        intro_request.Approve(state.clock()),
+      )
+      |> result.map_error(intro_refusal),
+    )
+
+    // An approval that holds already changes nothing, so its choices stand
+    // and the new ones are not even checked.
+    case next == record.model {
+      True -> Ok(ApprovedBefore(record))
+
+      False -> {
+        use choices <- result.try(intro_choices(
+          state,
+          request,
+          description,
+          budget,
+        ))
+        use Nil <- result.map(
+          fault(store.approve_intro_request(state.store, request, choices)),
+        )
+
+        state.notify(IntroApproved)
+        ApprovedNow(
+          store.IntroRecord(
+            ..record,
+            model: next,
+            contact_description: Some(choices.description),
+            budget: Some(choices.budget),
+          ),
+        )
+      }
+    }
+  })
+}
+
+/// The choices an approval commits, from what the operator gave.
+fn intro_choices(
+  state: State,
+  request: Id(intro.Request),
+  description: Option(String),
+  budget: Option(Int),
+) -> Result(store.IntroChoices, Failure) {
+  // Only the operator or the request's own identifier names a contact.
+  let description = case description {
+    Some(given) -> given
+    None -> intro.generated_description(request)
+  }
+
+  use Nil <- result.try(check_description(description))
+  use in_use <- result.try(fault(store.contact_names_in_use(state.store)))
+
+  // Two contacts with one name would make the name refer to neither.
+  use <- bool.guard(
+    intro.is_taken(description, in_use),
+    Error(Refused("another contact already has that name")),
+  )
+
+  Ok(store.IntroChoices(
+    description:,
+    budget: option.unwrap(budget, state.accept_budget),
+  ))
+}
+
+/// Declines a pending request. Declining a declined one succeeds, and
+/// declining an approved one is refused, because redeeming it may already
+/// have begun.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.decline_intro(engine, request)
+/// // -> Ok(Nil)
+/// ```
+pub fn decline_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+) -> Result(Nil, Failure) {
+  run(name, DeclineIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+    use next <- result.try(
+      intro_request.transition(record.model, intro_request.Decline)
+      |> result.map_error(intro_refusal),
+    )
+
+    // A decline that holds already writes nothing.
+    case next == record.model {
+      True -> Ok(Nil)
+
+      False ->
+        fault(store.end_intro_request(state.store, request, next.state, None))
+    }
+  })
+}
+
+/// The approved requests, for the redeemer.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.approved_intros(engine)
+/// // -> Ok([request])
+/// ```
+pub fn approved_intros(
+  name: Handle(Message),
+) -> Result(List(Id(intro.Request)), Failure) {
+  run(name, ApprovedIntros, fn(state) {
+    fault(store.approved_intro_requests(state.store))
+  })
+}
+
+/// The ticket of an approved request, and `None` for any other, so a
+/// redemption cannot start before the approval has committed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_ticket(engine, request)
+/// // -> Ok(Some(secret))
+/// ```
+pub fn intro_ticket(
+  name: Handle(Message),
+  request: Id(intro.Request),
+) -> Result(Option(Secret), Failure) {
+  run(name, IntroTicket, fn(state) {
+    fault(store.approved_intro_ticket(state.store, request))
+  })
+}
+
+/// Redeems an approved request with the invitation its ticket named.
+///
+/// The contact's name and budget are read from the request's own row, where
+/// the approval stored them. The caller passes neither, so a resumed
+/// redemption cannot use different ones, and the requester's text cannot
+/// reach either. The requester is told no description in the `Hello`,
+/// because the name an operator gives a stranger is for the operator.
+///
+/// An invitation with an open contact ends the request with that contact,
+/// before its deadline is looked at. That contact may have come from the
+/// same invitation accepted by hand. Otherwise no contact is made after the
+/// sealed deadline, even if the invitation is still valid. The relationship
+/// and the end of the request are one commit. A request in any other state needs
+/// nothing, which is what a retry after a lost answer finds.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.redeem_intro(engine, request, file)
+/// // -> Ok(Ended)
+/// ```
+pub fn redeem_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+  file: Secret,
+) -> Result(Redemption, Failure) {
+  run(name, RedeemIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+
+    // The machine's own answer says whether a relationship may follow.
+    case
+      intro_request.transition(record.model, intro_request.Redeem),
+      record.contact_description,
+      record.budget
+    {
+      Ok(next), Some(description), Some(budget) if next != record.model ->
+        redeem_approved(
+          state,
+          record,
+          file,
+          store.IntroChoices(description:, budget:),
+        )
+
+      Ok(_), _, _ | Error(_), _, _ -> Ok(Ended)
+    }
+  })
+}
+
+/// Redeems a request already known to be approved.
+fn redeem_approved(
+  state: State,
+  record: store.IntroRecord,
+  file: Secret,
+  choices: store.IntroChoices,
+) -> Result(Redemption, Failure) {
+  // The file is exposed only to be decoded, as `accept` decodes one.
+  case invitation.decode(state.suite, secret.expose(file)) {
+    Error(_) -> settle_trouble(state, record, intro.Final)
+
+    Ok(invite) -> {
+      use earlier <- result.try(
+        fault(store.contact_by_invitation(state.store, invite.id)),
+      )
+
+      // Looking before joining is what keeps an invitation to one contact
+      // (ADR-011), and looking before its deadline is checked is what keeps
+      // a live contact from being called a failure.
+      case earlier {
+        Some(contact) ->
+          fault(store.end_intro_request(
+            state.store,
+            record.request,
+            intro_request.Redeemed,
+            Some(contact),
+          ))
+          |> result.replace(Ended)
+
+        None -> join_in_time(state, record, invite, choices)
+      }
+    }
+  }
+}
+
+/// Makes a contact only up to the sealed deadline, which is the one the
+/// operator saw. The requester chose it apart from the invitation's own, so
+/// a custom requester's invitation can outlast it. Both are checked against
+/// one reading of the clock.
+fn join_in_time(
+  state: State,
+  record: store.IntroRecord,
+  invite: invitation.Invitation,
+  choices: store.IntroChoices,
+) -> Result(Redemption, Failure) {
+  let now = state.clock()
+
+  // It is in doubt and not final, as an expired invitation is, because a
+  // clock that was ahead may be corrected.
+  case time.is_past(now, deadline: record.model.deadline) {
+    True -> settle_trouble(state, record, intro.Doubtful)
+    False -> join_intro(state, record, invite, choices, now)
+  }
+}
+
+/// Starts the relationship and ends the request, in one commit.
+fn join_intro(
+  state: State,
+  record: store.IntroRecord,
+  invite: invitation.Invitation,
+  choices: store.IntroChoices,
+  now: Instant,
+) -> Result(Redemption, Failure) {
+  use inbox <- result.try(new_inbox(state))
+
+  let terms =
+    relationship.Terms(inbox:, description: "", budget: choices.budget)
+  let joined = relationship.join(state.suite, invite, state.policy, terms, now)
+
+  // A refused join made nothing, so it can only be a trouble to judge.
+  case joined {
+    Error(refusal) -> settle_trouble(state, record, join_trouble(refusal))
+
+    Ok(made) ->
+      commit_change(
+        state,
+        store.IntroRedeemed(made, choices.description, record.request),
+        Some(made.state.contact),
+      )
+      |> result.replace(Ended)
+  }
+}
+
+/// What a refused join says about a later attempt. An expired invitation is
+/// in doubt and not final, because this daemon's clock may be ahead. A
+/// carrier the policy forbids is this daemon's own setting. A join refuses
+/// for nothing else but a failed draw or a failed step of the cryptography,
+/// which another attempt may not meet. The other refusals belong to
+/// transitions that a join never makes, so they prove nothing about the
+/// ticket and are retried.
+fn join_trouble(refusal: relationship.Refusal) -> intro.Trouble {
+  case refusal {
+    relationship.Carrier(_) -> intro.Final
+    relationship.InvitationExpired -> intro.Doubtful
+
+    relationship.CryptoFailed(_)
+    | relationship.NoRandomness
+    | relationship.DescriptionTooLong
+    | relationship.WrongPhase
+    | relationship.NotActive
+    | relationship.NoSession
+    | relationship.Undecryptable(_)
+    | relationship.MalformedMessage(_)
+    | relationship.TooLarge
+    | relationship.PayloadTooLarge
+    | relationship.ContentTypeTooLong
+    | relationship.NotPositive
+    | relationship.HeldFull
+    | relationship.DuplicateIgnored -> intro.Unreached
+  }
+}
+
+/// Reports a redemption attempt that failed. `intro.judge` says whether that
+/// ends the request, against its sealed deadline and this engine's clock.
+/// Only an approved request can end this way: a redeemed one has its
+/// relationship from the commit that ended it, and stays redeemed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.fail_intro(engine, request, intro.Doubtful)
+/// // -> Ok(StillApproved)
+/// ```
+pub fn fail_intro(
+  name: Handle(Message),
+  request: Id(intro.Request),
+  trouble: intro.Trouble,
+) -> Result(Redemption, Failure) {
+  run(name, FailIntro, fn(state) {
+    use record <- result.try(intro_record(state, request))
+
+    settle_trouble(state, record, trouble)
+  })
+}
+
+/// Ends a request as failed if this trouble ends it.
+fn settle_trouble(
+  state: State,
+  record: store.IntroRecord,
+  trouble: intro.Trouble,
+) -> Result(Redemption, Failure) {
+  let ruling =
+    intro.judge(trouble, deadline: record.model.deadline, now: state.clock())
+
+  // A request that is no longer approved refuses the event or is already
+  // failed, and has nothing left to fail.
+  case
+    intro_request.transition(record.model, intro_request.RedemptionFailed),
+    ruling
+  {
+    Error(_), _ -> Ok(Ended)
+    Ok(next), _ if next == record.model -> Ok(Ended)
+    Ok(_), intro.Retry -> Ok(StillApproved)
+
+    Ok(next), intro.End ->
+      fault(store.end_intro_request(
+        state.store,
+        record.request,
+        next.state,
+        None,
+      ))
+      |> result.replace(Ended)
+  }
+}
+
+// ---------------------------------------------------- outgoing requests
+
+/// Checks what the operator asked for, and looks for an earlier request
+/// that answers instead, before anything is looked up. `None` means that a
+/// new request may go on. The checks run again in `start_intro_send`,
+/// because another request may be committed in between.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.earlier_intro_send(engine, ask)
+/// // -> Ok(None)
+/// ```
+pub fn earlier_intro_send(
+  name: Handle(Message),
+  ask: SendAsk,
+) -> Result(Option(store.SendRecord), Failure) {
+  run(name, EarlierIntroSend, fn(state) {
+    use Nil <- result.try(check_ask(state, ask))
+
+    // A key names one request. Without one, a request to the same name that
+    // has not reached its deadline may be this one, so it is refused.
+    case ask.key {
+      Some(key) -> {
+        use found <- result.try(
+          fault(store.intro_send_by_key(state.store, key)),
+        )
+
+        // A key that was never used says nothing about this request.
+        case found {
+          None -> Ok(None)
+          Some(record) -> same_ask(state, ask, record) |> result.map(Some)
+        }
+      }
+
+      None -> {
+        use live <- result.try(
+          fault(store.has_live_intro_send(state.store, ask.name, state.clock())),
+        )
+
+        // Only a name with no live request may go on.
+        case live {
+          True -> Error(name_busy())
+          False -> Ok(None)
+        }
+      }
+    }
+  })
+}
+
+/// Refuses a request that could never be made. The daemon's own mailbox
+/// must be an onion, because the ticket names it and the named party has
+/// to reach it.
+fn check_ask(state: State, ask: SendAsk) -> Result(Nil, Failure) {
+  let size = secret.byte_size(ask.description)
+
+  // Checked first, because no change to the request would help.
+  use Nil <- result.try(case state.mailbox {
+    endpoint.Onion(..) -> Ok(Nil)
+    endpoint.Loopback(..) ->
+      Error(Refused(
+        "a request to a published name needs an onion mailbox, because the ticket it carries names this daemon's own",
+      ))
+  })
+
+  use <- bool.guard(
+    size < 1 || size > limits.max_description_bytes,
+    Error(Refused("the description is empty or too long")),
+  )
+  use <- bool.guard(
+    ask.budget < 1 || ask.budget > limits.max_budget_messages,
+    Error(Refused("the budget is out of range")),
+  )
+
+  // A key has the same bounds as a send's.
+  case ask.key {
+    None -> Ok(Nil)
+    Some(key) -> check_send_key(key)
+  }
+}
+
+/// The earlier request, if it was asked for with the same arguments.
+fn same_ask(
+  state: State,
+  ask: SendAsk,
+  record: store.SendRecord,
+) -> Result(store.SendRecord, Failure) {
+  case record.digest == Some(ask_digest(state, ask)) {
+    True -> Ok(record)
+    False ->
+      Error(Refused("the idempotency key was used for a different request"))
+  }
+}
+
+/// The digest an idempotency key is kept with.
+fn ask_digest(state: State, ask: SendAsk) -> BitArray {
+  intro_send.arguments_digest(
+    state.suite,
+    ask.name,
+    ask.approval,
+    ask.budget,
+    ask.description,
+  )
+}
+
+/// The refusal of a repeat that has no key. It tells the operator where to
+/// look, because the request it repeats may be the one that was wanted.
+fn name_busy() -> Failure {
+  Refused(
+    "a request to this name is already saved and its deadline has not come, so nothing new was sent; look at it with pondline intro sent, and to send another one on purpose give it an --idempotency-key",
+  )
+}
+
+/// The pin stored for a name.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_pin(engine, name)
+/// // -> Ok(None)
+/// ```
+pub fn intro_pin(
+  name: Handle(Message),
+  wanted: name_record.Name,
+) -> Result(Option(name_record.Pin), Failure) {
+  run(name, IntroPin, fn(state) { fault(store.intro_pin(state.store, wanted)) })
+}
+
+/// Makes a request: its identifier, its inbox, its offer and its ticket,
+/// all committed with the pin that decided it (`store.start_intro_send`).
+/// Nothing that was drawn here is kept if that commit does not happen.
+///
+/// `offer.create` gives an invitation the whole window from the time it is
+/// told. It is told a time `limits.retention_slack_seconds` ago. The
+/// deadline is then `limits.intro_request_seconds` from now, which leaves
+/// room for a clock that runs ahead (`daemon/intro_send`). The request's
+/// deadline is read from the invitation, so there is only one.
+///
+/// The invitation itself holds no description. The named party is told the
+/// operator's words by the sealed request alone. What the contact is called
+/// here stays here.
+///
+/// An `Error` of `Unavailable` says nothing about whether the request was
+/// committed. Asking again is safe. With a key it finds the request, and
+/// without one it is refused if the request exists.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.start_intro_send(engine, ask, store.WritePin(write))
+/// // -> Ok(StartedSend(record))
+/// ```
+pub fn start_intro_send(
+  name: Handle(Message),
+  ask: SendAsk,
+  pin: store.SendPin,
+) -> Result(SendStarted, Failure) {
+  run(name, StartIntroSend, fn(state) {
+    use Nil <- result.try(check_ask(state, ask))
+    use start <- result.try(draw_send(state, ask, pin))
+    use started <- result.try(
+      fault(store.start_intro_send(state.store, state.clock(), start)),
+    )
+
+    // Only a committed request has work due.
+    case started {
+      store.SendCommitted(record:, effects:) -> {
+        list.each(effects, fn(effect) { state.notify(Nudge(effect)) })
+        state.notify(Topology)
+        state.notify(IntroSending)
+        Ok(StartedSend(record))
+      }
+
+      store.PinMoved -> Ok(PinChanged)
+
+      store.KeyUsed(record:) ->
+        same_ask(state, ask, record) |> result.map(StartedBefore)
+
+      store.NameBusy -> Error(name_busy())
+    }
+  })
+}
+
+/// Draws everything a new request needs, and writes nothing.
+fn draw_send(
+  state: State,
+  ask: SendAsk,
+  pin: store.SendPin,
+) -> Result(store.SendStart, Failure) {
+  use request <- result.try(
+    field.fresh_id(state.suite) |> result.replace_error(Unavailable),
+  )
+  use inbox <- result.try(new_inbox(state))
+  use made <- result.try(
+    ticket.generate(state.suite, state.mailbox)
+    |> result.replace_error(Unavailable),
+  )
+  use in_use <- result.try(fault(store.contact_names_in_use(state.store)))
+
+  let terms = relationship.Terms(inbox:, description: "", budget: ask.budget)
+  let dated = time.add(state.clock(), 0 - limits.retention_slack_seconds)
+  use offer <- result.map(
+    offer.create(state.suite, terms, ask.approval, dated)
+    |> result.replace_error(Unavailable),
+  )
+
+  store.SendStart(
+    request:,
+    offer:,
+    pin:,
+    contact_name: intro_send.contact_name(ask.name, request, in_use),
+    ticket: ticket.encode(made),
+    description: ask.description,
+    key: option.map(ask.key, fn(key) { #(key, ask_digest(state, ask)) }),
+  )
+}
+
+/// The requests this daemon sent, the unfinished ones first and then the
+/// newest.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_sends(engine, 0, 50)
+/// // -> Ok([record])
+/// ```
+pub fn intro_sends(
+  name: Handle(Message),
+  skip: Int,
+  max: Int,
+) -> Result(List(store.SendRecord), Failure) {
+  run(name, IntroSends, fn(state) {
+    fault(store.intro_sends(state.store, skip, max))
+  })
+}
+
+/// Ends the requests whose deadline has come, and forgets the old ones
+/// (`store.sweep_intro_sends`).
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.sweep_intro_sends(engine)
+/// // -> Ok(Nil)
+/// ```
+pub fn sweep_intro_sends(name: Handle(Message)) -> Result(Nil, Failure) {
+  run(name, SweepIntroSends, fn(state) {
+    fault(store.sweep_intro_sends(state.store, state.clock()))
+  })
+}
+
+/// The requests that have a step to take.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.open_intro_sends(engine)
+/// // -> Ok([request])
+/// ```
+pub fn open_intro_sends(
+  name: Handle(Message),
+) -> Result(List(Id(intro_send.Outgoing)), Failure) {
+  run(name, OpenIntroSends, fn(state) {
+    fault(store.open_intro_sends(state.store))
+  })
+}
+
+/// What a request needs next, and everything it needs for that. A request
+/// that is not kept any more needs nothing.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intro_send_step(engine, request)
+/// // -> Ok(Append(record))
+/// ```
+pub fn intro_send_step(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+) -> Result(SendStep, Failure) {
+  run(name, IntroSendStep, fn(state) {
+    use found <- result.try(fault(store.intro_send_by_id(state.store, request)))
+    use <- bool.guard(found == None, Ok(NothingToDo))
+    use record <- result.try(option.to_result(found, NotFound))
+
+    // A request at its deadline gets no more steps, whether or not a sweep
+    // has ended it yet.
+    let over = intro_send.is_over(record.model.deadline, state.clock())
+
+    // Only the three unfinished states have a step, and only before then.
+    case record.model.state, over {
+      intro_send.Preparing, False -> {
+        use parts <- result.map(
+          fault(store.intro_send_parts(state.store, request)),
+        )
+
+        // Without parts, its queue does not exist yet.
+        case parts {
+          Some(parts) -> Prepare(record, parts)
+          None -> NothingToDo
+        }
+      }
+
+      intro_send.Sealed, False | intro_send.Sending, False -> Ok(Append(record))
+
+      intro_send.Preparing, True
+      | intro_send.Sealed, True
+      | intro_send.Sending, True
+      | intro_send.Delivered, _
+      | intro_send.Connected, _
+      | intro_send.Expired, _
+      | intro_send.Unconfirmed, _
+      -> Ok(NothingToDo)
+    }
+  })
+}
+
+/// Stores a request's sealed bytes and erases its ticket and description,
+/// in one commit. A request that is already sealed keeps the bytes it has,
+/// and these are dropped. A retry after a lost answer therefore succeeds
+/// and changes nothing.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.seal_intro_send(engine, request, sealed)
+/// // -> Ok(Nil)
+/// ```
+pub fn seal_intro_send(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+  sealed: Secret,
+) -> Result(Nil, Failure) {
+  run(name, SealIntroSend, fn(state) {
+    use record <- result.try(send_by_id(state, request))
+    use next <- result.try(
+      intro_send.transition(record.model, intro_send.Seal)
+      |> result.map_error(send_refusal),
+    )
+
+    use <- bool.guard(next == record.model, Ok(Nil))
+    fault(store.seal_intro_send(state.store, request, sealed))
+  })
+}
+
+/// Permits one append. This runs before every one of them, retries
+/// included. `None` means that nothing may be sent, because the deadline
+/// has come or the request is over. Otherwise the state says `Sending`
+/// before this returns, so whatever happens to the append, a crash leaves a
+/// request that knows it may have been delivered.
+///
+/// An error permits nothing.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.begin_intro_append(engine, request)
+/// // -> Ok(Some(permit))
+/// ```
+pub fn begin_intro_append(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+) -> Result(Option(AppendPermit), Failure) {
+  run(name, BeginIntroAppend, fn(state) {
+    use record <- result.try(send_by_id(state, request))
+    let now = state.clock()
+
+    // The machine decides, and a first append is committed before its
+    // bytes can be had.
+    case intro_send.transition(record.model, intro_send.BeginAppend(now)) {
+      Error(_) -> Ok(None)
+
+      Ok(next) -> {
+        // Only a request's first append changes its state.
+        use Nil <- result.try(case next == record.model {
+          True -> Ok(Nil)
+          False -> fault(store.begin_intro_send(state.store, request))
+        })
+
+        use sealed <- result.map(
+          fault(store.intro_send_sealed(state.store, request)),
+        )
+
+        option.map(sealed, fn(sealed) {
+          AppendPermit(
+            request: store.SendRecord(..record, model: next),
+            sealed:,
+            now:,
+          )
+        })
+      }
+    }
+  })
+}
+
+/// Whether a request may still be sent. The sender asks between pieces of a
+/// proof of work, and stops the proof if not.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.may_send_intro(engine, request)
+/// // -> Ok(True)
+/// ```
+pub fn may_send_intro(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+) -> Result(Bool, Failure) {
+  run(name, MaySendIntro, fn(state) {
+    use record <- result.map(send_by_id(state, request))
+
+    intro_send.transition(record.model, intro_send.BeginAppend(state.clock()))
+    |> result.is_ok
+  })
+}
+
+/// Counts one more proof of work for a request, before it starts. `False`
+/// means that no more may be made for it. An error may have counted one
+/// that is never made, which costs the request a proof and nobody any work.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.reserve_intro_proof(engine, request)
+/// // -> Ok(True)
+/// ```
+pub fn reserve_intro_proof(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+) -> Result(Bool, Failure) {
+  run(name, ReserveIntroProof, fn(state) {
+    fault(store.count_intro_proof(state.store, request, limits.max_intro_proofs))
+  })
+}
+
+/// Ends a request as delivered, after a matching receipt, and erases its
+/// sealed bytes in the same commit. A request that has ended otherwise
+/// keeps its end, except that an unconfirmed one is now settled.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.deliver_intro_send(engine, request)
+/// // -> Ok(Nil)
+/// ```
+pub fn deliver_intro_send(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+) -> Result(Nil, Failure) {
+  run(name, DeliverIntroSend, fn(state) {
+    use record <- result.try(send_by_id(state, request))
+    use next <- result.try(
+      intro_send.transition(record.model, intro_send.Store)
+      |> result.map_error(send_refusal),
+    )
+
+    use <- bool.guard(next == record.model, Ok(Nil))
+    fault(store.deliver_intro_send(state.store, request))
+  })
+}
+
+/// Records why a request has not been delivered yet, for the operator. The
+/// same reason again writes nothing, so a mailbox that keeps giving it
+/// costs no commits.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.note_intro_trouble(engine, request, intro_send.QueueFull)
+/// // -> Ok(Nil)
+/// ```
+pub fn note_intro_trouble(
+  name: Handle(Message),
+  request: Id(intro_send.Outgoing),
+  trouble: intro_send.Trouble,
+) -> Result(Nil, Failure) {
+  run(name, NoteIntroTrouble, fn(state) {
+    use record <- result.try(send_by_id(state, request))
+
+    use <- bool.guard(record.trouble == Some(trouble), Ok(Nil))
+    fault(store.note_intro_send_trouble(state.store, request, trouble))
+  })
+}
+
+/// The stored outgoing request, or `NotFound`.
+fn send_by_id(
+  state: State,
+  request: Id(intro_send.Outgoing),
+) -> Result(store.SendRecord, Failure) {
+  use found <- result.try(fault(store.intro_send_by_id(state.store, request)))
+
+  option.to_result(found, NotFound)
+}
+
+/// A refused event in the contract's words.
+fn send_refusal(refusal: intro_send.Refusal) -> Failure {
+  Refused(case refusal {
+    intro_send.NotSealed -> "the request is not sealed"
+    intro_send.NotSending -> "the request is not being sent"
+    intro_send.DeadlineReached -> "the request's deadline has come"
+    intro_send.Over -> "the request is over"
+  })
+}
+
 // ------------------------------------------------------------- helpers
 
 /// Writes one commit and, only after it returned, tells the shell. The
@@ -1837,6 +3603,7 @@ pub fn kind_label(kind: JobKind) -> String {
     ExpireOffers -> "expire_offers"
     Process -> "process"
     Contacts -> "contacts"
+    FailedHellos -> "failed_hellos"
     Deliveries -> "deliveries"
     MessageState -> "message_state"
     Audit -> "audit"
@@ -1854,5 +3621,38 @@ pub fn kind_label(kind: JobKind) -> String {
     RendezvousFailures -> "rendezvous_failures"
     ReserveRendezvousGuess -> "reserve_rendezvous_guess"
     ReleaseRendezvousGuess -> "release_rendezvous_guess"
+    CreateName -> "create_name"
+    Names -> "names"
+    IntrosWaiting -> "intros_waiting"
+    RotateName -> "rotate_name"
+    HandOutName -> "hand_out_name"
+    RemoveName -> "remove_name"
+    NameWork -> "name_work"
+    NameSettled -> "name_settled"
+    CountOverlaps -> "count_overlaps"
+    IntroQueues -> "intro_queues"
+    IntroIntake -> "intro_intake"
+    ReceiveIntro -> "receive_intro"
+    SweepIntros -> "sweep_intros"
+    Intros -> "intros"
+    ApproveIntro -> "approve_intro"
+    DeclineIntro -> "decline_intro"
+    ApprovedIntros -> "approved_intros"
+    IntroTicket -> "intro_ticket"
+    RedeemIntro -> "redeem_intro"
+    FailIntro -> "fail_intro"
+    EarlierIntroSend -> "earlier_intro_send"
+    IntroPin -> "intro_pin"
+    StartIntroSend -> "start_intro_send"
+    IntroSends -> "intro_sends"
+    SweepIntroSends -> "sweep_intro_sends"
+    OpenIntroSends -> "open_intro_sends"
+    IntroSendStep -> "intro_send_step"
+    SealIntroSend -> "seal_intro_send"
+    BeginIntroAppend -> "begin_intro_append"
+    ReserveIntroProof -> "reserve_intro_proof"
+    MaySendIntro -> "may_send_intro"
+    DeliverIntroSend -> "deliver_intro_send"
+    NoteIntroTrouble -> "note_intro_trouble"
   }
 }

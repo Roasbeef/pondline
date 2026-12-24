@@ -97,6 +97,20 @@
 //// - `corrupted_fetch`: a message, receipt or handshake lost because a
 ////   fetch response carrying it was a lie, so the reader dropped and
 ////   acknowledged what the mailbox held intact.
+//// - `invitation_over`: a joiner's contact whose invitation was over at
+////   the inviter before a `Hello` consumed it, and the `Hello` that failed.
+////   A `Hello` that the inviter processed in time is never excused.
+////   The joiner may redeem an invitation up to the last second, and its
+////   `Hello` can then come too late. Nothing closes the contact it made. It
+////   is over if the offer expired, or if the inviter processed the `Hello`
+////   when its clock was past the offer's deadline. Both need a seed in
+////   which the machines slept (ADR-017's ops).
+//// - `failed_after_arrival`: a handshake row that says it failed, although
+////   the peer has processed its envelope. The record of its append was
+////   lost, and its deadline passed before the retry. The scheduler ends a
+////   row that is past its deadline and sends nothing
+////   (`daemon/scheduler`). It needs a sleep. Messages are not excused, and
+////   a run never reaches their deadline.
 //// - `code_run_faulted`: a code run that did not end as `code_paired` or
 ////   `code_misheard` expects, during which a fault was armed, fired or
 ////   standing (the excuse names them). A restart loses a run by design
@@ -137,6 +151,9 @@ pub type Node {
     undecodable: List(String),
     /// Every failed spoken-code confirmation it has recorded.
     failures: List(tables.Failure),
+    /// Everything it holds about published names, which
+    /// `sim/intro_ledger` checks.
+    intro: tables.Intro,
     /// Its clock, in unix seconds, when the view was read.
     now: Int,
   )
@@ -178,6 +195,9 @@ pub type Facts {
     /// Every reservation the wire shows a daemon releasing for a run that
     /// paired.
     released: List(Owed),
+    /// Envelopes on an offer's queue that were processed after the offer
+    /// had expired, or when that daemon's clock was past its deadline.
+    late: Set(BitArray),
     /// Whether any fault touched the seed at all.
     conditions: Conditions,
   )
@@ -332,6 +352,7 @@ pub fn read_node(
       decoded: dict.from_list(decoded),
       undecodable: list.append(bad_rows, bad_offers),
       failures: tables.rendezvous_failures(connection),
+      intro: tables.intro(connection),
       now:,
     )
   #(node, cache)
@@ -710,13 +731,23 @@ fn runs_on(listed: List(Owed), node: Node) -> Int {
 
 /// Each daemon holds at least `min(cap, owed)` rows. A reservation is
 /// refused only at the cap, so below it every run past a reservation
-/// without a release is a row. The window is a day and a run lasts hours
-/// of virtual time, so no owed row can have aged out.
+/// without a release is a row. The window is a day, which a seed passes
+/// only if its machines slept. A row that was seen, and has left the window
+/// since, still counts.
 fn failure_counted(view: View, facts: Facts) -> List(Violation) {
   list.filter_map([view.a, view.b], fn(node) {
     let owed = runs_on(facts.owed, node)
     let due = int.min(owed, limits.max_rendezvous_failures)
-    let counted = list.length(node.failures)
+    let since = node.now - limits.rendezvous_failure_window_seconds
+    let aged =
+      set.to_list(facts.failures_seen)
+      |> list.count(fn(seen) {
+        let #(name, row) = seen
+        name == node.name
+        && row.at <= since
+        && !list.contains(node.failures, row)
+      })
+    let counted = list.length(node.failures) + aged
 
     // Fewer rows than that is a guess the cap never saw.
     case counted < due {
@@ -815,7 +846,14 @@ fn merge(
 /// (joining, or closed) pairs with the one that sends to its inbox. The
 /// mutual rule matters when one invitation was redeemed twice: both
 /// joiners send to the inviter's queue, but the inviter answers only one.
-fn peer_of(node: Node, contact: BitArray, peer: Node) -> Option(BitArray) {
+///
+/// ## Examples
+///
+/// ```gleam
+/// oracle.peer_of(view.a, contact, view.b)
+/// // -> Some(their_contact)
+/// ```
+pub fn peer_of(node: Node, contact: BitArray, peer: Node) -> Option(BitArray) {
   let mine = dict.get(node.decoded, contact)
   let outbound = result.try(mine, outbound_queue)
   let inbound = result.map(mine, fn(found) { id.to_bytes(found.inbox.queue) })
@@ -857,7 +895,14 @@ fn closed(node: Node, contact: BitArray) -> Bool {
 }
 
 /// Whether either side of a relationship closed.
-fn either_closed(node: Node, contact: BitArray, peer: Node) -> Bool {
+///
+/// ## Examples
+///
+/// ```gleam
+/// oracle.either_closed(view.a, contact, view.b)
+/// // -> False
+/// ```
+pub fn either_closed(node: Node, contact: BitArray, peer: Node) -> Bool {
   closed(node, contact)
   || case peer_of(node, contact, peer) {
     Some(theirs) -> closed(peer, theirs)
@@ -884,6 +929,21 @@ fn outbox_settled(
         case either_closed(node, row.contact, peer), lied {
           True, _ -> acc
           False, True -> #(acc.0, [Excuse("lied_append", label), ..acc.1])
+          False, False if row.kind == "handshake" ->
+            case
+              invitation_of(node, row.contact, peer, facts),
+              arrived_late(node, peer, row)
+            {
+              Over, _ -> #(acc.0, [Excuse("invitation_over", label), ..acc.1])
+              Live, True -> #(acc.0, [
+                Excuse("failed_after_arrival", label),
+                ..acc.1
+              ])
+              Live, False -> #(
+                [Violation("outbox_settled", label <> " failed"), ..acc.0],
+                acc.1,
+              )
+            }
           False, False -> #(
             [Violation("outbox_settled", label <> " failed"), ..acc.0],
             acc.1,
@@ -896,6 +956,14 @@ fn outbox_settled(
       )
     }
   })
+}
+
+/// Whether a row is past its own deadline, and the peer has processed
+/// exactly its envelope. Its append therefore arrived, whatever the row
+/// says.
+fn arrived_late(node: Node, peer: Node, row: tables.Outbox) -> Bool {
+  row.deadline < node.now
+  && list.any(peer.processed, fn(found) { found.envelope == row.envelope })
 }
 
 /// Every committed application message arrived once and was receipted.
@@ -987,7 +1055,7 @@ fn excusable(
 ) -> #(List(Violation), List(Excuse)) {
   case transit {
     Corrupted -> #(acc.0, [Excuse("corrupted_fetch", detail), ..acc.1])
-    Intact -> #([Violation(check, detail), ..acc.0], acc.1)
+    Intact | Expired -> #([Violation(check, detail), ..acc.0], acc.1)
   }
 }
 
@@ -996,6 +1064,9 @@ fn excusable(
 type Transit {
   Intact
   Corrupted
+
+  /// It was not lost. The invitation it depended on expired first.
+  Expired
 }
 
 /// `Corrupted` when any of `envelopes` was handed to its reader inside a
@@ -1023,8 +1094,58 @@ fn corrupted_on(node: Node, contact: BitArray, facts: Facts) -> Transit {
 /// `Corrupted` when either is.
 fn either(first: Transit, second: fn() -> Transit) -> Transit {
   case first {
-    Corrupted -> Corrupted
+    Corrupted | Expired -> first
     Intact -> second()
+  }
+}
+
+/// Whether the invitation that a joiner's contact redeemed can still be
+/// consumed.
+type InvitationState {
+  Live
+
+  /// It was over at the inviter, and no `Hello` consumed it.
+  Over
+}
+
+/// Reads that from the inviter's own offer, and from when the inviter
+/// processed the joiner's `Hello`. A contact that redeemed no invitation of
+/// the peer's has none that is over.
+fn invitation_of(
+  node: Node,
+  contact: BitArray,
+  peer: Node,
+  facts: Facts,
+) -> InvitationState {
+  let hellos =
+    list.filter(node.outbox, fn(row) {
+      row.contact == contact && row.kind == "handshake"
+    })
+  let late =
+    list.any(hellos, fn(row) { set.contains(facts.late, row.envelope) })
+
+  // A `Hello` that the inviter processed in time should have consumed the
+  // offer. If the offer expired later, that is not why the contact is stuck.
+  let in_time =
+    list.any(hellos, fn(row) {
+      !set.contains(facts.late, row.envelope)
+      && list.any(peer.processed, fn(found) { found.envelope == row.envelope })
+    })
+
+  let offer = {
+    use row <- result.try(
+      list.find(node.rows, fn(row) { row.contact == contact }),
+    )
+    list.find(peer.offers, fn(offer) {
+      Some(offer.invitation) == row.invitation
+    })
+  }
+
+  // An offer that a `Hello` consumed never becomes expired.
+  case offer {
+    Ok(found) if found.phase == "expired" && !in_time -> Over
+    Ok(found) if found.phase == "open" && late -> Over
+    Ok(_) | Error(Nil) -> Live
   }
 }
 
@@ -1133,20 +1254,26 @@ fn pairings_settled(
 
         // A retried accept used to leave a second joiner here, waiting with
         // no peer; accepting an invitation twice now returns the first
-        // relationship (ADR-011), so nothing excuses it.
+        // relationship (ADR-011), so only an expired invitation excuses it.
         "awaiting", None ->
-          Ok(#(corrupted, label <> " awaiting with no peer relationship"))
+          case invitation_of(node, row.contact, peer, facts) {
+            Over -> Ok(#(Expired, label <> " awaiting an expired invitation"))
+            Live ->
+              Ok(#(corrupted, label <> " awaiting with no peer relationship"))
+          }
 
         _, _ -> Error(Nil)
       }
     })
-  let #(lost, failed) =
-    list.partition(stuck, fn(entry) { entry.0 == Corrupted })
 
-  #(
-    list.map(failed, fn(entry) { Violation("pairings_settled", entry.1) }),
-    list.map(lost, fn(entry) { Excuse("corrupted_fetch", entry.1) }),
-  )
+  // Each entry is a finding, or an excuse under the name of its cause.
+  list.fold(list.reverse(stuck), #([], []), fn(acc, entry) {
+    case entry.0 {
+      Intact -> #([Violation("pairings_settled", entry.1), ..acc.0], acc.1)
+      Corrupted -> #(acc.0, [Excuse("corrupted_fetch", entry.1), ..acc.1])
+      Expired -> #(acc.0, [Excuse("invitation_over", entry.1), ..acc.1])
+    }
+  })
 }
 
 /// Every operator call returned, and none took an input past a limit.

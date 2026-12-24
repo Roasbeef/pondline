@@ -7,12 +7,13 @@ leaked invitation, and against a set of deliberately broken variants that
 each have to produce an attack. Underneath, every primitive the profile
 uses is run against the published Wycheproof and NIST ACVP vectors through
 the `primitives` API the protocol actually calls. The sealed invitation of
-ADR-009 and pairing by spoken code (ADR-016) each have a model of their
-own, built the same way.
+ADR-009, pairing by spoken code (ADR-016) and the request to a named
+daemon (ADR-017) each have a model of their own, built the same way.
 
-The verdict: `check.sh` exits 0, with all 58 rows matching: the 30
-handshake and ticket rows, and the 28 rendezvous rows, which were added
-later and run on their own (see that section).
+The verdict: `check.sh` exits 0, with all 74 rows matching: the 30
+handshake and ticket rows, the 28 rendezvous rows and the 16 named-intro
+rows. All of them were run together at 103f5c1 on 2026-11-30, which took
+14 minutes at `-j 4`.
 
 Every property the profile claims for the handshake holds in every scenario
 where it should, and fails where it should not (a leaked invitation lets its
@@ -56,7 +57,8 @@ formal/crypto/check.sh base leak      # named rows only
 cd packages/primitives && gleam test  # the vectors, with the rest of the suite
 ```
 
-`check.sh` preprocesses `pairing.pv.in` and `ticket.pv.in` with `cpp` once
+`check.sh` preprocesses each model source (`pairing.pv.in`, `ticket.pv.in`,
+`rendezvous.pv.in` and `intro.pv.in`) with `cpp` once
 per row of its table, runs ProVerif on each, and compares the `RESULT`
 lines with the row's expectation, one letter per query: `T` must be
 proved, `F` must be refuted with a trace. An inconclusive query ("cannot
@@ -725,6 +727,197 @@ existing rows `base` and `ticket_leak_nc_no_commit` matched unchanged. Changing 
 input to a derivation is a change to the macro or the line for it (`EPRS`,
 `SESSION`, `BOUND_TH`, `BOUND_CTX`), and the mutation rows say which
 property each binding carries.
+
+## Named intro requests (ADR-017)
+
+`formal/crypto/intro.pv.in` models the request flow of ADR-017 with the seal
+of `docs/crypto-profile-v1.md` section 13, written from the profile's bytes
+before any code exists. A named daemon N holds an X25519 pair and an
+ML-KEM-1024 pair and publishes only the hash of its `IntroKey` in a name
+record. A requester Q reads the record, asks the intro mailbox for the
+document, checks its hash, mints a ticket of its own (the secret K and a
+blob at Q's mailbox, as `ticket.pv.in` does), seals `{ticket, deadline,
+description}` to the key and appends it. N opens it, stores it as pending,
+and on its operator's approval redeems the ticket: `GetBlob`, open, `Hello`.
+Q's offer accepts the `Hello`.
+
+The combiner is the profile's: one extract over `ss_m || ss_x || E || ct_m ||
+key_hash`, then one expand per label, with the header
+(`version || prefix || E || ct_m`) as the AEAD's associated data and an
+HMAC commitment to the plaintext. The attacker is the network and both
+mailboxes. It answers `GetIntroKey` and `GetBlob` with anything, may seal
+requests of its own (the seal is anonymous), runs names that honest
+requesters may contact, and may write any record for them. It does not write
+the honest daemon's record, which is what DNSSEC or the web origin vouches
+for. The rows therefore speak about a request sealed to an honest daemon's
+key (the `NKey` event in each query); a request that Q seals to a key the
+attacker published is, as the ADR says, a request to the attacker.
+
+The `Hello` is abstracted as a MAC under a key derived from the invitation,
+a value only a holder of the invitation can build. The invitation is one
+fresh secret here. That it plays this role is `pairing.pv.in`'s Q5: with
+`LEAK_INVITATION` a holder of the invitation pairs, without it nobody else
+does. This model stops where that one starts, as `ticket.pv.in` does.
+
+### Queries
+
+| | Property | Query |
+| --- | --- | --- |
+| S1 | the sealed ticket secret stays secret from the network and both mailboxes | `event(QSeals(k,d,rk,req)) && event(NKey(rk,doc)) && attacker(k)` is unreachable |
+| S2 | so does the description | the same with `attacker(d)` |
+| A1 | a `Hello` that Q's offer accepts, for a ticket sealed to an honest key, was built by that daemon | `event(QAcceptsHello(k,rk)) && event(NKey(rk,doc)) ==> event(NHello(k,rk))` |
+| O1 | no redemption before approval | `event(Redeem(k)) ==> event(Approve(k))` |
+| H1 | Q seals only to the document the honest daemon made for the record's hash | `event(QSealsTo(rk,doc)) && event(NKey(rk,doc2)) ==> doc = doc2` |
+| M1 | a request carrying an honest ticket that opens at the honest daemon is the very bytes Q sealed | `event(NOpened(k,d,rk,req)) && event(QSeals(k,d2,rk,req2)) ==> req = req2` |
+| R1 | an offer accepts an honest daemon's `Hello` | `event(QAcceptsHello(k,rk)) && event(NKey(rk,doc))`, expected reachable (`F`) |
+
+M1 is not in the brief for this model. It is the query on which the
+combiner's binding of `ct_m` could matter, and it is what finding 3 rests
+on. R1 is the vacuity check: it is `F` in every row, so the seal, the
+opening, the approval and the redemption all run, and no `T` above comes
+from an unreachable flow. A1 is not injective: a table lets one approved
+ticket be redeemed more than once, and that a ticket is redeemed once is the
+daemon's state machine (keyed by the locator), not a property of this model.
+
+### Scenarios and results
+
+| Macro | The attacker can |
+| --- | --- |
+| `BREAK_DH` | compute the X25519 agreement of any two public keys (a quantum adversary against the classical half) |
+| `BREAK_KEM` | decapsulate any ML-KEM-1024 ciphertext made to a real key |
+| `WEAK_KEM` | turn a ciphertext into a different one with the same shared secret under the same key (the KEM is not ciphertext-binding) |
+| `LEAK_INTRO` | read N's intro private keys |
+
+| Row | Macros | S1 | S2 | A1 | O1 | H1 | M1 | R1 | Seconds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `intro_base` | | T | T | T | T | T | T | F | 0 |
+| `intro_break_dh` | `BREAK_DH` | T | T | T | T | T | T | F | 0 |
+| `intro_break_kem` | `BREAK_KEM` | T | T | T | T | T | T | F | 0 |
+| `intro_weak_kem` | `WEAK_KEM` | T | T | T | T | T | T | F | 0 |
+| `intro_break_both` | `BREAK_DH BREAK_KEM` | F | F | F | T | T | F | F | 0 |
+| `intro_leak` | `LEAK_INTRO` | F | F | F | T | T | F | F | 0 |
+
+Read in protocol terms:
+
+- **The hybrid claim holds for the seal.** The ticket and the description
+  stay secret with the X25519 half broken (`intro_break_dh`, the quantum
+  adversary) and with the ML-KEM half broken (`intro_break_kem`), and fall
+  only when both are broken (`intro_break_both`). The trace is a passive
+  recording: the attacker takes `E` and `ct_m` from the appended request,
+  computes both shared secrets, the extract and the AEAD key, and reads the
+  plaintext. Each half is therefore load-bearing, and the row that breaks
+  both is what shows the two `T` rows are not vacuous.
+- **Authentication of the reached party holds** (A1): while the intro key
+  is uncompromised, a `Hello` that Q's offer accepts for a ticket sealed to
+  an honest key was built by the holder of that key, with either half broken
+  and against an attacker that owns the network and both mailboxes. It
+  fails exactly when the secrecy rows fail: the attacker who opens the
+  request redeems the ticket first, fetches the invitation, and builds the
+  `Hello` itself. That is the bearer race of the ADR's security analysis,
+  and the model reproduces it in `intro_leak` and `intro_break_both`.
+- **A leaked intro key exposes what the ADR says it exposes**: the ticket
+  and the description of every request sealed to it that the attacker also
+  holds. Nothing in the model derives any other key from the intro key,
+  which is the ADR's claim that no existing relationship is exposed; the
+  model does not show that claim, it only does not contradict it.
+
+### Broken variants
+
+| Row | Mutation | Scenario | Attack found | S1 | S2 | A1 | O1 | H1 | M1 | R1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `intro_no_hash_check` | Q seals to whatever document the mailbox serves, with no comparison to the record's hash | nothing broken | yes: the mailbox serves a document with its own keys; Q seals to them; the attacker opens the request and learns the ticket and description; and Q has sealed to a document other than the one N made for the record's hash | F | F | F | T | F | F | F |
+| `intro_no_approval` | N redeems a request as soon as it opens it | nothing broken | yes, on O1 only: `Redeem` occurs with no `Approve` before it; the secrecy and authentication rows are unaffected | T | T | T | F | T | T | F |
+| `intro_unbound` | the extract omits `ct_m` and `key_hash` (PQXDH's input, `ss_m \|\| ss_x \|\| E`) | nothing broken | no | T | T | T | T | T | T | F |
+| `intro_unbound_dh` | same | `BREAK_DH` | no | T | T | T | T | T | T | F |
+| `intro_unbound_kem` | same | `BREAK_KEM` | no | T | T | T | T | T | T | F |
+| `intro_unbound_weak_dh` | same | `WEAK_KEM BREAK_DH` | no | T | T | T | T | T | T | F |
+| `intro_unbound_weak_kem` | same | `WEAK_KEM BREAK_KEM` | no | T | T | T | T | T | T | F |
+| `intro_no_aad_weak` | the AEAD's associated data is the label alone, so the header is unauthenticated by the AEAD; the combiner is the profile's | `WEAK_KEM` | no | T | T | T | T | T | T | F |
+| `intro_unbound_no_aad` | both: the combiner omits `ct_m` and `key_hash`, and the associated data omits the header | nothing broken | no | T | T | T | T | T | T | F |
+| `intro_unbound_no_aad_weak` | both | `WEAK_KEM` | yes, on M1 only: the attacker re-encapsulates `ct_m` into a different ciphertext with the same shared secret and sends the same AEAD and commitment under the new header; N opens it to the same ticket and description, from bytes Q did not seal | T | T | T | T | T | F | F |
+
+The two leak rows above, `intro_leak` and `intro_break_both`, are the
+variants for the secrecy and authentication rows. Every query that is `T`
+in `intro_base` is `F` in at least one row: S1 and S2 in `intro_leak`, A1 in
+`intro_leak`, O1 in `intro_no_approval`, H1 in `intro_no_hash_check`, and M1
+in `intro_unbound_no_aad_weak`.
+
+### Findings
+
+1. **The model confirms the ADR's claim about what a completed pairing
+   shows** (confirmation). If Q's offer accepts a `Hello` for a ticket that
+   it sealed to an honest daemon's key, that daemon built the `Hello`, in
+   every scenario in which the intro key is not compromised and not both
+   halves are broken. ADR-017's Consequences list this claim as "argued here
+   and assumed until the ProVerif model is extended"; it is now checked, under
+   the abstractions below.
+2. **The hybrid seal is secret if either half holds** (confirmation). The
+   dual-PRF argument in profile section 13 shows up symbolically as a
+   disjunction: the attacker needs both `ss_m` and `ss_x` to reach the key.
+3. **Binding `ct_m` and `key_hash` in the extract is not load-bearing in the
+   symbolic model** (informational, and it qualifies the profile's
+   rationale). Removing both from the combiner, PQXDH-style, produces no
+   attack in any scenario: nothing broken, either half broken, and a
+   ciphertext-non-binding KEM with either half broken. The profile says "a
+   stranger's seal has no signature, so the KDF does the binding". Symbolically
+   the AEAD already does it: the header, which holds `E` and `ct_m` and the
+   key prefix, is the associated data, and `E` stays in the extract. The
+   binding of `ct_m` matters in exactly one corner, and only when it is
+   missing from both places: a KEM that is not ciphertext-binding lets the
+   attacker turn one request into another request with the same plaintext
+   (`intro_unbound_no_aad_weak`, M1 false). Leaving it out of the
+   associated data alone (`intro_no_aad_weak`) or out of the extract alone
+   (`intro_unbound_weak_dh`, `intro_unbound_weak_kem`) is safe in this
+   model, so the two bindings are redundant with each other. The attack
+   found costs the attacker nothing it does not already have (the replayed
+   request names the same ticket, and the daemon keys pending requests by
+   the ticket's locator), and ML-KEM is ciphertext-binding for honestly
+   generated keys, so this is a what-if. The case for the combiner's shape
+   is the computational one the model cannot show: X-Wing's CCA proof for a
+   KEM that does not bind its ciphertext. No row here supports or refutes
+   it, and the bytes need no change. `key_hash` in the extract is not
+   load-bearing in any row: the only way a document with a hash other than
+   the record's reaches the seal is `NO_HASH_CHECK`, and there the
+   attacker already holds the keys. The 8-byte prefix is a symbol here, so a
+   prefix collision between a daemon's current and previous key is not
+   representable.
+4. **The hash check is the one step whose removal breaks confidentiality
+   outright** (confirmation, with a caveat). Without it a mailbox that
+   serves its own document reads every request. The ADR's pin does not
+   change this for first contact, and the model has no pin. H1 and O1 are
+   close to structural in this model (H1 is the `if` on the hash, O1 is the
+   approval table), so their value is the rows that remove them and the
+   invariant they record for the code, not a proof about the code. What
+   enforces "the approval commits before the first `GetBlob`" is the
+   daemon's store, and crash points are not representable here.
+5. **The model is silent on what the ADR leaves open** (informational): the
+   deadline travels in the seal and is an opaque value here, so expiry, the
+   retention bound and late approval are the state machine's; the proof of
+   work, the postage and the rate limits are not modelled; and a replayed
+   request resolves to one pending request only through the store keyed by
+   the locator, which A1's non-injectivity leaves to the code and its tests.
+
+### What the model does not show
+
+- **Name resolution.** The record is a trusted table. DNSSEC and WebPKI
+  trust, the pin and TOFU are not modelled; what a name proves is the ADR's
+  argument, not this model's.
+- **Computational claims.** The extract's dual-PRF property, the CCA
+  security of the combiner and ML-KEM's ciphertext-binding are assumed or
+  made capabilities, as in the other models. Hashes, HKDF, HMAC and the AEAD
+  are ideal, each Extract-then-Expand is one symbol, and the AEAD key and
+  nonce are one symbol.
+- **The `Hello`** is a MAC under the invitation (above). `pairing.pv.in`
+  carries the handshake; the two models join at the invitation, by hand.
+- **The X25519 points are oriented**, as in `pairing.pv.in`: Q's ephemeral
+  key is always the left operand and the intro key the right one. The
+  all-zero check on the agreement, FIPS 203's key check and the lengths are
+  not modelled; a low-order `E` only gives the attacker its own request.
+- **Linkability at the mailbox** (what the intro mailbox sees) is a metadata
+  claim and out of scope for a secrecy and agreement model.
+
+`check.sh` runs the 16 `intro_` rows in under a second each. The earlier
+rows were not changed.
 
 ## Vectors
 

@@ -17,10 +17,11 @@
 //// wake-up, never an envelope, and the waiter's own timeout answers it.
 ////
 //// The coordinator is also where the randomness source is handed to
-//// `service.serve`, for the one request whose answer the mailbox draws: a
-//// rendezvous nameplate. Production passes `None` and the coordinator uses
-//// the system CSPRNG (`primitives.random_bytes`); a simulation passes a
-//// seeded source, so a replayed seed draws the same nameplates.
+//// `service.serve`, for what the mailbox draws: a rendezvous nameplate, and
+//// the secret written with its first intro queue. Production passes `None`
+//// and the coordinator uses the system CSPRNG (`primitives.random_bytes`);
+//// a simulation passes a seeded source, so a replayed seed draws the same
+//// values.
 ////
 //// The actor is addressed by a `Name`, which survives a restart. The caller
 //// functions below fail soft: if the coordinator is down or does not answer
@@ -83,8 +84,9 @@ pub type Config {
     notifier: Handle(notifier.Message),
     /// A fault hook for the store's transactions, or `None` in production.
     store_faults: Option(store.Faults),
-    /// Where a nameplate's random bytes come from, or `None` in production,
-    /// which is the system CSPRNG.
+    /// Where the random bytes of a nameplate and of the intro queues'
+    /// challenge secret come from, or `None` in production, which is the
+    /// system CSPRNG.
     random: Option(Random),
   )
 }
