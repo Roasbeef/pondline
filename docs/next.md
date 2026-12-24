@@ -23,8 +23,8 @@ simulation seed counts grew. The simulation's tests no longer take 106 s.
 On this branch, `make check`, `make release` and `make release-smoke`
 passed on macOS arm64 at `3971e2f`, with a newly built sidecar. Only this
 file and ADR-017's status line change after that. The tests that need the
-live network were not part of those runs. Nothing on this branch has run
-on Linux, and its CI has not run, because the branch has not been pushed.
+live network were not part of those runs. The branch is PR 15, and its checks on
+GitHub are the record of its Linux and macOS runs.
 `main` at `0bd4466` is green (CI run 46338318529).
 
 TLA+ last ran in full at `b49c477`, and ProVerif at `103f5c1`. ProVerif has
@@ -48,9 +48,11 @@ change the P model.
 
 ## In flight
 
-**Branch `named-intro-endpoints` is local and has not been pushed.** It is
-waiting for the owner to allow a push and a PR to `main`, and then needs
-CI's Linux jobs. One independent review of the whole branch, up to
+**Named intro endpoints are PR 15**, from the branch
+`wip/project-thread-bzj010`. It holds the local branch
+`named-intro-endpoints` unchanged up to `0550c15`, and then a first pass
+over the commands: bare names, `intros_waiting` in health, and the guide in
+`docs/names.md`. One independent review of the whole branch, up to
 `6fe3c84`, reported nothing severe, and its real findings are fixed or
 listed below. It did not cover the seal, the formal models, the simulation
 or the rotation of a name's key.
@@ -84,8 +86,6 @@ doesn't stop someone from filling a queue's slots. Paid postage isn't built.
 
 **Follow-ups, none started.**
 
-- The setup guide and the output of `name create` and `name rotate` should
-  say to publish a new record at once.
 - `name show` can't warn about a TTL that is too long until `chain.verify`
   returns the verified `original_ttl`.
 - The release ships no CA certificates, so the web fallback works only with

@@ -41,6 +41,8 @@ pondline health --state-dir "$STATE_DIR" --json
 pondline contacts list --state-dir "$STATE_DIR" --json
 ```
 
+If health shows `intros_waiting` above `0`, tell the operator that strangers are asking to pair by a published name, and that each request ends within about a day. Only the operator can read or answer them (`pondline intro list`). `unknown` means the count failed.
+
 Only contacts in `"phase": "active"` can exchange messages. `--contact` accepts a unique case-insensitive petname (for example `"alice"`), a unique hex prefix of 4+ characters, or the full 32-character hex contact id.
 
 ### 2. Send a message

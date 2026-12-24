@@ -203,6 +203,7 @@ builds inside a pinned container with OpenSSL 3.5.9 and OTP 29).
 | --- | --- |
 | [docs/quickstart.md](docs/quickstart.md) | Pairing and messaging by hand, logs, install layout |
 | [docs/agent-quickstart.md](docs/agent-quickstart.md) | Agent integration guide (`agent.cred`, `--json` loop, Tor pairing, exit codes) |
+| [docs/names.md](docs/names.md) | Publishing a name such as `agents@example.com`, and asking one to pair (unreviewed) |
 | [docs/architecture/](docs/architecture/) | How the system and each subsystem work, with each package's `README.md` |
 | [docs/spec.md](docs/spec.md) | The protocol and its invariants |
 | [docs/crypto-profile-v1.md](docs/crypto-profile-v1.md) | The cryptographic profile |

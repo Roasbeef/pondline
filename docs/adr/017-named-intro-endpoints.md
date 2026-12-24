@@ -1117,3 +1117,14 @@ included.
   It uses the packaged release, Tor, and a DNSSEC-signed domain that the
   operator controls. Until then, pairing by name is tested only in process,
   by the daemon's tests and the simulation, with a test root.
+
+### What a first pass over the commands changed
+
+*2026-12-24.* The `name` commands also take the name as a bare word, as
+`intro request` does: `pondline name create agents@example.com`. `--name`
+still works, and giving both is refused. `health` now has `intros_waiting`,
+the number of requests that wait for the operator. Without it, an operator
+who did not think to run `intro list` would never learn of a request before
+its deadline. It is a number alone, so the agent's credential may read it. It
+is `unknown` when it cannot be counted, because a wrong zero would hide a
+request. `docs/names.md` is the guide for both sides.

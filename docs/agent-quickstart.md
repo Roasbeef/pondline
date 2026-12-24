@@ -84,6 +84,7 @@ pondline health
 # carrier=tor
 # commit=...
 # incidents=0
+# intros_waiting=0
 # mailbox=unknown
 # outbox_pending=0
 # tor=bootstrapped
@@ -238,7 +239,7 @@ until the human operator raises the budget with
 
 | Command | Allowed with `agent.cred` | Purpose |
 | --- | --- | --- |
-| `pondline health [--json]` | Yes | Check `tor` (`bootstrapped`) and `mailbox` reachability |
+| `pondline health [--json]` | Yes | Check `tor` (`bootstrapped`) and `mailbox` reachability. If `intros_waiting` is not `0`, tell the operator: strangers are asking to pair by a [published name](names.md), and only the operator can answer |
 | `pondline contacts list [--json]` | Yes | List contacts, phases, budgets, and `held` counts |
 | `pondline send ...` | Yes | Commit an outbound message (`--stdin` or `--file`) |
 | `pondline receive ...` | Yes | Read or long-poll unacknowledged inbound deliveries |
