@@ -213,6 +213,34 @@ first attempt is in flight or has succeeded.
   spend what the node holds. Operators should use a node or account that
   holds only what they are willing to lose, and the setup guide must say so.
 
+### Every invoice is blinded
+
+An ordinary invoice is signed by the node that will be paid, so it would tie
+the mailbox's onion address to that node. **A mailbox therefore sells only
+through blinded BOLT 11 invoices** (bLIP-39). They are signed with a throwaway
+key and carry encrypted paths that start at another node, called the
+introduction node.
+
+- **There is no fallback to an ordinary invoice.** If the node finds no
+  blinded path, `IntroInvoice` and `CapacityInvoice` answer `Unavailable`. The
+  adapter always sets `is_blinded` on LND's `/v1/invoices`.
+- **The mailbox checks each invoice before it sends it.** It must have at
+  least one blinded path, no route hint and no named payee. No introduction
+  node may be the mailbox's own node, and the signing key must not be that
+  node's key either. Otherwise the invoice is discarded and logged as a fault.
+- **At least two real hops come before the mailbox's node**
+  (`min_blinded_hops`). LND's default is one, which makes the introduction
+  node a direct channel peer of the node being hidden. The adapter sets this
+  for each invoice and doesn't depend on `lnd.conf`.
+- **The daemon refuses an invoice that isn't blinded**, before any money is
+  reserved. A mailbox that leaks its own node by mistake is then noticed.
+- **The payee key proves nothing**, because it is made for one invoice. The
+  onion channel says who sent the invoice, and the daemon's Stoa policy must
+  say that it relies on that alone.
+
+The payer's node must support paying to blinded paths. The daemon checks
+that when L402 is turned on, and not at the first payment.
+
 ### Limits
 
 These are starting values for `core/limits`. None is measured.
@@ -227,6 +255,7 @@ These are starting values for `core/limits`. None is measured.
 | `intro_credential_seconds` | 90,000 | The 24-hour invitation window and an hour of clock difference |
 | `capacity_credential_seconds` | 2,592,000 | Thirty days, so a payment stuck on its route for two weeks can still be redeemed |
 | `max_intro_payments` | 3 | Attempts for one request, each only after the last failed for good |
+| `min_blinded_hops` | 2 | Real hops before the mailbox's node. One would name a channel peer; each more costs fees and reliability |
 | `max_postage_invoice_bytes` | 7,089 | Stoa's own limit on invoice text; a test must keep the two equal |
 
 ADR-017 asked for its sizes to be checked. A macaroon is at most 4,096 bytes
@@ -262,6 +291,9 @@ operator, and nothing funds the storage.
 - *Ecash or other blinded tokens.* They are the real answer to payer privacy
   and add a mint, new cryptography and another party to trust. They would be
   another kind of offer.
+- *Ordinary invoices from a separate node.* This needs no change to Stoa's
+  parser. It leaves the operator's privacy to a warning in a guide, and one
+  mistake can't be taken back.
 - *An embedded Lightning node.* It would remove a dependency and make
   Pondline responsible for channel state, whose loss is loss of money.
 
@@ -272,20 +304,21 @@ append or delete a lease, and a preimage proves payment, not storage. The
 loss is bounded by the operator's maximum. This is the trust §2.3 already
 gives a mailbox, now with a price on it.
 
-**Selling postage links the mailbox's onion to a Lightning node.** An invoice
-is signed by the node that will be paid, and anyone who does the work can ask
-for one. That node may have public channels and a public address. A mailbox
-operator who needs the onion's location hidden must run a separate node that
-is itself only on Tor, or not sell postage. Blinded paths would help, but LND
-leaves the payment secret out of a blinded invoice and Stoa requires one, so
-they can't be used yet.
+**Blinded invoices don't name the mailbox's node, but they narrow it down.** Anyone who does the work can collect invoices. Each one shows its
+introduction nodes, and the mailbox's node is a few hops from all of them. A
+node with one or two channels has few possible paths, so many invoices, or
+probing payments, may be enough to guess it. The introduction node and the
+hops after it also carry the payment. An operator whose safety depends on the
+onion's location should run a separate node that is itself only on Tor, or not
+sell postage.
 
-**What a payment says about the payer.** ADR-017 left this open, and it is
+**What a payment says about the payer.** Blinding hides who is paid, not who
+pays. ADR-017 left payer privacy open, and it is
 **accepted here and not solved**:
 
 - The mailbox sees that a request was paid, when, and the payment hash. It
-  does not learn the payer's node from the invoice, but a payer with a direct
-  channel to the mailbox's node is easy to guess.
+  does not learn the payer's node from the payment, but a payer close to the
+  mailbox's node is easier to guess.
 - Every node on a payment's route sees the same payment hash, so two of them
   can link it, and can match its time to the append. A custodial wallet sees
   everything.
@@ -309,7 +342,10 @@ and proof-of-work places are unaffected.
 - **Status.** Nothing here is implemented or tested. The claims about the
   postage interface were read from the named endpoints branch at `0550c15`,
   and those about Stoa from its `main` at `ad37291`.
-- **Stoa comes first.** It needs an onion channel, a token and preimage form
+- **Stoa comes first.** `bolt11` must read bLIP-39's `b` field. It refuses
+  these invoices today, because they have no payment secret. Its type should
+  hold either a payment secret with route hints or blinded paths, never both
+  or neither. Stoa also needs an onion channel, a token and preimage form
   that isn't a header, and the `stoa` package's spending policy and payment
   states, none of which exist. Its ADRs must accept them. Its `l402` design is
   itself still a proposal.
@@ -323,16 +359,19 @@ and proof-of-work places are unaffected.
   needs one for its payments and budget.
 - The mailbox now holds token root keys. A copy of its database doesn't let
   anyone forge a paid credential without a preimage from the node.
-- Revisit if fees are lost to full queues in practice, if Stoa reads blinded
-  paths, or if MPP gets a Lightning method that is stable off TLS.
+- Revisit if fees are lost to full queues in practice, if L402
+  gains a form on BOLT 12, which would replace bLIP-39, or if MPP gets a
+  Lightning method that is stable off TLS.
 
 **Build order**, each its own change:
 
-1. The changes to Stoa above.
+1. The changes to Stoa above, blinded invoices first. bLIP-39's own example is
+   the first test vector.
 2. The profile of the binding in the spec, with the new codecs in `core`.
 3. The `lightning` package and its LND adapter. First, a spike on regtest that
    shows OTP's `ssl` can pin LND's certificate, what the narrowest macaroons
-   are, and what LND answers after a lost send.
+   are, what LND answers after a lost send, and that one LND node can pay
+   another's blinded invoice before its paths expire.
 4. The mailbox's side of intro postage, with the two pools.
 5. The daemon's side, with its budget. *Exit:* a stranger pays and is
    delivered end to end on regtest, and `make check` still needs no node.
@@ -341,7 +380,8 @@ and proof-of-work places are unaffected.
 **Tests that must be able to fail.** A crash at any commit never pays twice or
 loses a preimage. Concurrent requests never exceed the budget. One token never
 admits two requests or extends a lease twice, across a clock set back. Cheap
-proofs never take a paid place. No credential, preimage or node macaroon
+proofs never take a paid place. An invoice that names the mailbox's node is
+never sent. No credential, preimage or node macaroon
 reaches a log. Each needs a mutant that breaks it. The payment and redemption
 order should also get a TLA+ model, as intro admission did.
 
