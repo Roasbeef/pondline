@@ -330,9 +330,13 @@ fn call(
       request,
       provisioner.create_timeout_ms,
     )
+
   // One report for each call, whichever way it ended.
+  let cell = config.status
+  let queue = name.queue
+  let revision = name.revision
   let report = fn(reached, trouble) {
-    status.set_name(config.status, reached, name.queue, name.revision, trouble)
+    status.set_name(cell, reached, queue, revision, trouble)
   }
 
   // Whether the answer confirms the work is the caller's to say, because

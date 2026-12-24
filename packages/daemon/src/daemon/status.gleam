@@ -208,9 +208,9 @@ fn handle(state: Snapshot, message: Message) -> actor.Next(Snapshot, Message) {
 
     SetMailbox(status:) -> actor.continue(Snapshot(..state, mailbox: status))
 
-    // A confirmed call removes the name's entry, and a removed name's last
-    // call is a confirmed deletion, so entries do not outlive their names.
     SetName(mailbox:, queue:, revision:, trouble:) -> {
+      // A confirmed call removes the name's entry, and a removed name's last
+      // call is a confirmed deletion, so entries do not outlive their names.
       let names = case trouble {
         Some(trouble) -> dict.insert(state.names, queue, #(revision, trouble))
         None -> dict.delete(state.names, queue)
