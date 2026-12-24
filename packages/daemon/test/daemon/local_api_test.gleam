@@ -261,6 +261,7 @@ pub fn every_name_and_intro_op_round_trips_test() {
   let assert Ok([held]) =
     decode.run(shown, decode.at(["names"], decode.list(decode.dynamic)))
   assert string_at(held, ["status"]) == "rotating"
+  assert string_at(held, ["trouble"]) == "grant_used_up"
   assert decode.run(
       held,
       decode.at(["record"], decode.optional(decode.dynamic)),

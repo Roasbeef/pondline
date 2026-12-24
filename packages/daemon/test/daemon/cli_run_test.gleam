@@ -4,6 +4,7 @@ import daemon/cli_run.{type Outcome}
 import daemon/internal/ffi_local_system
 import daemon/local_api_fixture as fixture
 import daemon/local_api_types
+import daemon/name_trouble
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
@@ -124,6 +125,10 @@ pub fn name_commands_print_the_record_to_publish_test() {
   let shown = run(f, ["name", "show"])
   assert shown.status == 0
   assert string.contains(stdout(shown), "status rotating\n")
+  assert string.contains(
+    stdout(shown),
+    "trouble " <> name_trouble.describe(name_trouble.GrantUsedUp) <> "\n",
+  )
   assert string.contains(stdout(shown), "previous-key ")
   assert !string.contains(stdout(shown), "txt-")
 

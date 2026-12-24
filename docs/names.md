@@ -45,8 +45,9 @@ well-known-url https://example.com/.well-known/pondline/agents
 well-known-body pondline:v=1;mb=<onion>:80;q=<queue>;ik=<hash>
 ```
 
-If it exits with 6, the mailbox has not confirmed the key yet. Run it again
-to resume.
+If it exits with 6, the mailbox has not confirmed the key yet.
+`pondline name show` says what is in the way. Run `name create` again to
+resume.
 
 By default every request waits for you. `--auto-approve` pairs with anyone
 who pays the postage, up to 16 a day, and gives each of them a budget of 10
@@ -77,9 +78,19 @@ pondline name show agents@example.com
 | `live MISSING` | The zone answered with a signature, and there is no usable record. |
 | `live UNKNOWN` | The lookup failed, so nothing was checked. `live-reason` says why. |
 
-A status that stays `publishing` means that the mailbox has not accepted the
-name's queue or key. The daemon's log says why: look for
-`component=name_keeper event=refused`.
+A status that stays `publishing` means that the mailbox has not confirmed the
+name's queue and key. The `trouble` line under it says what the last attempt
+met. The daemon keeps trying in every case, but only some end on their own:
+
+| `trouble` in `--json` | What to do |
+| --- | --- |
+| `unreachable`, `busy` | Wait. If it lasts, check `mailbox` in `pondline health`. |
+| `grant_used_up` | Ask the mailbox's operator for a grant with more queues. |
+| `not_authorized` | The grant is wrong or no longer valid, or the mailbox lost the name's queue. Ask its operator. |
+| `not_understood` | The mailbox may be older than published names. Ask its operator to update it. |
+| `refused` | The daemon's log has the mailbox's reason: `component=name_keeper event=refused`. |
+
+No `trouble` line means that no attempt has ended yet.
 
 ### 4. Answer requests
 
