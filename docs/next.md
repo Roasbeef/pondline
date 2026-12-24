@@ -168,6 +168,8 @@ DANE.
 
 Optional L402 and MPP postage, through [Stoa](https://github.com/Roasbeef/stoa),
 behind the postage interface that ADR-017 set. **Its own ADR comes first.**
+That is ADR-019, proposed and not accepted. It leaves MPP out for now, adds
+capacity leases, and puts changes to Stoa first.
 "Adding the paid methods needs its own ADR" in ADR-017 lists what it must
 cover. It must also check its real formats against `max_intro_offer_bytes`
 and `max_intro_admission_bytes`. *Exit:* a paid admission passes end to end
