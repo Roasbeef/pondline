@@ -241,6 +241,46 @@ introduction node.
 The payer's node must support paying to blinded paths. The daemon checks
 that when L402 is turned on, and not at the first payment.
 
+### BOLT 12 is the successor, and waits for LND to pay offers
+
+LND 0.22 can receive payments to a BOLT 12 offer but, by its own release
+notes, has no BOLT 12 payer. So the first version uses blinded BOLT 11
+invoices, which LND can both make and pay. BOLT 12 is then added as kind 3,
+beside L402, because it removes the most awkward part of the design:
+
+```text
+once     M's node creates one blinded offer; M serves it with its terms
+Q        asks M whether there is room, then pays the offer from its own node,
+         with SHA-256(label || queue || request digest) as the payer note
+M        hears of the settled payment from its node, and records the hash
+         and the note
+Q        IntroAppend(request, { payment hash, preimage })
+```
+
+- **No invoice is made through the mailbox.** `IntroInvoice`, its work, the
+  token and the unpaid records all go. LND stores nothing when it answers an
+  invoice request.
+- **The payer note takes the token's place** in binding the payment to one
+  request. LND reports at most 64 bytes of a note, exactly the length of a
+  SHA-256 in hex. This is not L402, which is defined on BOLT 11 and a macaroon.
+- **Judging still makes no network call.** A background task follows the
+  node's settled invoices into the database. An append that arrives before its
+  payment is recorded is refused without being spent, and is sent again.
+- **Everything else stays**: the two pools, blinded paths of at least
+  `min_blinded_hops`, single use, the daemon's budget, and the lease rules. A
+  renewal fits it well, since the offer doesn't change.
+- **It doesn't end flooding.** LND 0.22 answers ten invoice requests a second
+  for the whole node, and one peer can use them all. The queue can also fill
+  between Q's question and its payment, as it can now.
+- LND derives BOLT 12 preimages from its node key, so the mailbox's macaroon
+  must never carry `signer:generate`.
+
+A blinded offer is unlikely to fit the 128 bytes of `max_intro_offer_bytes`,
+so kind 3 will carry the price and the offer's hash, and the offer itself will
+be fetched separately. **No limit in ADR-017 has to change for this.** It is
+built when a released LND can pay an offer. A daemon on another node that
+already can, such as Core Lightning, could come sooner, as a second adapter.
+
 ### Limits
 
 These are starting values for `core/limits`. None is measured.
@@ -286,8 +326,8 @@ operator, and nothing funds the storage.
   first thing to try if lost fees turn out to matter.
 - *A payment for each message.* Every send would wait for a payment and leave
   a payment record. A lease has neither cost.
-- *BOLT 12 offers.* They would avoid an invoice per stranger. LND 0.22 can
-  receive to an offer but can't pay one, and L402 is defined on BOLT 11.
+- *BOLT 12 from the start.* It is the better fit, and no daemon with LND could
+  pay. "BOLT 12 is the successor", above, says what waits and for what.
 - *Ecash or other blinded tokens.* They are the real answer to payer privacy
   and add a mint, new cryptography and another party to trust. They would be
   another kind of offer.
@@ -304,8 +344,9 @@ append or delete a lease, and a preimage proves payment, not storage. The
 loss is bounded by the operator's maximum. This is the trust §2.3 already
 gives a mailbox, now with a price on it.
 
-**Blinded invoices don't name the mailbox's node, but they narrow it down.** Anyone who does the work can collect invoices. Each one shows its
-introduction nodes, and the mailbox's node is a few hops from all of them. A
+**Blinded invoices don't name the mailbox's node, but they narrow it down.**
+Anyone who does the work can collect invoices. Each one shows its introduction
+nodes, and the mailbox's node is a few hops from all of them. A
 node with one or two channels has few possible paths, so many invoices, or
 probing payments, may be enough to guess it. The introduction node and the
 hops after it also carry the payment. An operator whose safety depends on the
@@ -359,9 +400,10 @@ and proof-of-work places are unaffected.
   needs one for its payments and budget.
 - The mailbox now holds token root keys. A copy of its database doesn't let
   anyone forge a paid credential without a preimage from the node.
-- Revisit if fees are lost to full queues in practice, if L402
-  gains a form on BOLT 12, which would replace bLIP-39, or if MPP gets a
-  Lightning method that is stable off TLS.
+- Revisit if fees are lost to full queues in practice, or if MPP gets a
+  Lightning method that is stable off TLS. **Build kind 3 when a
+  released LND can pay a BOLT 12 offer.** Whether kind 2 is then retired is
+  decided at that point.
 
 **Build order**, each its own change:
 
@@ -376,6 +418,7 @@ and proof-of-work places are unaffected.
 5. The daemon's side, with its budget. *Exit:* a stranger pays and is
    delivered end to end on regtest, and `make check` still needs no node.
 6. Capacity leases.
+7. BOLT 12, once LND can pay an offer. Stoa has no BOLT 12 code yet.
 
 **Tests that must be able to fail.** A crash at any commit never pays twice or
 loses a preimage. Concurrent requests never exceed the budget. One token never
