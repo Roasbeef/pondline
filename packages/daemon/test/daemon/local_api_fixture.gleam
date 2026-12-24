@@ -21,6 +21,7 @@ import daemon/local_api
 import daemon/local_api_types.{
   type Backend, type Delivery, type Event, Backend, Delivery, Health,
 }
+import daemon/name_trouble
 import gleam/bit_array
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -416,6 +417,7 @@ pub fn backend(fake: Fake) -> Backend {
             age_seconds: 100_000_090,
           )),
           record: None,
+          trouble: Some(name_trouble.GrantUsedUp),
         ),
       ])
     },
@@ -512,6 +514,7 @@ pub fn name_view(name: name_record.Name) -> local_api_types.NameView {
     previous: None,
     overlap_left: None,
     record: Some(made),
+    trouble: None,
   )
 }
 

@@ -840,11 +840,17 @@ fn name_decoder() -> decode.Decoder(#(String, Option(String))) {
     decode.optional(decode.string),
   )
   use live <- decode.optional_field("live", [], live_decoder())
+  use trouble <- decode.optional_field(
+    "trouble_text",
+    None,
+    decode.optional(decode.string),
+  )
 
   // A line whose value is absent is left out.
   let shown = [
     Some("name " <> name),
     Some("status " <> status),
+    option.map(trouble, fn(text) { "trouble " <> text }),
     Some("approval " <> approval),
     Some("key " <> current),
     option.map(previous, fn(key) { "previous-key " <> key }),

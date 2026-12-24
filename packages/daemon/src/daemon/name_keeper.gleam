@@ -48,11 +48,13 @@ import daemon/engine
 import daemon/intro
 import daemon/mail.{type Handle}
 import daemon/mailbox_client
+import daemon/name_trouble
 import daemon/provisioner
 import daemon/status
 import daemon/transport.{type Dialer}
 import gleam/erlang/process.{type Name, type Subject}
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
@@ -312,7 +314,8 @@ fn ensure_queue(
 
 /// One mailbox call, and whether its answer is the one `confirms` accepts.
 /// A refusal is logged with the queue's prefix and its own tag, as the
-/// provisioner logs one. The name is not logged.
+/// provisioner logs one. The name is not logged. The operator reads the cause
+/// from the status cell, through `api.name_show`.
 fn call(
   config: Config,
   name: intro.Name,
@@ -327,17 +330,21 @@ fn call(
       request,
       provisioner.create_timeout_ms,
     )
-  status.set_mailbox(config.status, case answer {
-    Ok(_) -> status.MailboxReachable
-    Error(_) -> status.MailboxUnreachable
-  })
+  // One report for each call, whichever way it ended.
+  let report = fn(reached, trouble) {
+    status.set_name(config.status, reached, name.queue, name.revision, trouble)
+  }
 
   // Whether the answer confirms the work is the caller's to say, because
   // one refusal confirms a deletion.
   case result.map(answer, fn(response) { #(confirms(response), response) }) {
-    Ok(#(True, _)) -> Ok(Nil)
+    Ok(#(True, _)) -> {
+      report(status.MailboxReachable, None)
+      Ok(Nil)
+    }
 
     Ok(#(False, protocol.Refused(reason:))) -> {
+      report(status.MailboxReachable, Some(name_trouble.of_refusal(reason)))
       log.warning("name_keeper", "refused", [
         field.id("queue", name.queue),
         field.tag("reason", reason),
@@ -345,6 +352,15 @@ fn call(
       Error(Nil)
     }
 
-    Ok(#(False, _)) | Error(_) -> Error(Nil)
+    // An answer to some other request.
+    Ok(#(False, _)) -> {
+      report(status.MailboxReachable, Some(name_trouble.NotUnderstood))
+      Error(Nil)
+    }
+
+    Error(error) -> {
+      report(status.MailboxUnreachable, Some(name_trouble.of_error(error)))
+      Error(Nil)
+    }
   }
 }

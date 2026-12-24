@@ -552,6 +552,7 @@ fn name_view(view: api.NameView) -> local_api_types.NameView {
     previous: option.map(view.previous, key_view),
     overlap_left: view.overlap_left,
     record: view.record,
+    trouble: view.trouble,
   )
 }
 

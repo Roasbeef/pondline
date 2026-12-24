@@ -104,6 +104,7 @@ import daemon/local_api_types.{
   type Event, type Health, type Incident, type IntroView, type KeyView,
   type MessageState, type NameView, type PairingOutcome,
 }
+import daemon/name_trouble
 import daemon/resolver
 import daemon/resolver/explain.{type Explanation}
 import gleam/bit_array
@@ -1721,7 +1722,8 @@ fn incident_json(found: Incident) -> Json {
 /// serves the key it names. It then holds both forms an operator can
 /// publish: the TXT record's owner name, TTL and string, and the well-known
 /// document's URL and body. `publish_now` is there whenever it is, and says
-/// why it must be published at once.
+/// why it must be published at once. `trouble` is a word for why the mailbox
+/// has not confirmed the name yet, and `trouble_text` says it in full.
 fn name_fields(view: NameView) -> List(#(String, Json)) {
   [
     #("name", json.string(name_record.name_to_string(view.name))),
@@ -1742,6 +1744,18 @@ fn name_fields(view: NameView) -> List(#(String, Json)) {
     #(
       "publish_now",
       json.nullable(view.record, fn(_) { json.string(publish_now) }),
+    ),
+    #(
+      "trouble",
+      json.nullable(view.trouble, fn(trouble) {
+        json.string(name_trouble.to_text(trouble))
+      }),
+    ),
+    #(
+      "trouble_text",
+      json.nullable(view.trouble, fn(trouble) {
+        json.string(name_trouble.describe(trouble))
+      }),
     ),
   ]
 }
