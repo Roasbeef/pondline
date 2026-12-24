@@ -435,6 +435,14 @@ pub fn name_and_intro_commands_test() {
   assert rotate == cli.RotateName(name)
   assert action(["name", "remove", ..named]) == cli.RemoveName(name)
 
+  // The bare name means the same as the option, before any other option.
+  let bare = "agents@example.com"
+  assert action(["name", "create", bare, "--auto-approve"])
+    == cli.CreateName(name, AutoApprove)
+  assert action(["name", "show", bare]) == cli.ShowNames(Some(name))
+  assert action(["name", "rotate", bare]) == cli.RotateName(name)
+  assert action(["name", "remove", bare]) == cli.RemoveName(name)
+
   assert action(["intro", "list"]) == cli.ListIntros(limit: 50, skip: 0)
   assert action(["intro", "list", "--limit", "100", "--skip", "200"])
     == cli.ListIntros(limit: 100, skip: 200)
@@ -483,6 +491,9 @@ pub fn bad_name_and_intro_command_lines_are_usage_errors_test() {
     ["name", "create", "--name", "agents@example.com", marker],
     ["name", "create", "--name", "agents@example.com", "--" <> marker],
     ["name", "show", "--name", marker],
+    ["name", "show", marker],
+    ["name", "remove", "agents@example.com", marker],
+    ["name", "remove", "agents@example.com", "--name", "agents@example.com"],
     ["name", "rotate"],
     ["name", "remove", "--name", "agents@example.com", "--name", marker],
     ["intro"],
