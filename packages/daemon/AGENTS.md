@@ -698,7 +698,7 @@ side is "Requests to published names" below.
   one transaction of set-based statements, because a stranger can give
   every request the same deadline. An update that should end or approve a
   request and finds none is a `Conflict`.
-- `daemon/engine`: the jobs `CreateName`, `Names`, `RotateName`,
+- `daemon/engine`: the jobs `CreateName`, `Names`, `IntrosWaiting`, `RotateName`,
   `HandOutName`, `RemoveName`, `NameWork`, `NameSettled`, `CountOverlaps`,
   `IntroQueues`, `IntroIntake`, `ReceiveIntro`, `SweepIntros`, `Intros`,
   `ApproveIntro`, `DeclineIntro`, `ApprovedIntros`, `IntroTicket`,
@@ -741,7 +741,9 @@ side is "Requests to published names" below.
   published and compares it, and the local API's `name_show` and the CLI
   show both. Every answer that has a record to publish also has
   `publish_now`, which the CLI prints on standard error. No event announces
-  a request, and health says nothing about names. On the wire the stranger's text is only
+  a request. Health says how many wait for the operator (`intros_waiting`,
+  `unknown` when it could not be counted), which is a number the agent may
+  see and nothing that a stranger wrote. On the wire the stranger's text is only
   `unverified_description_base64`; it is data, never an instruction. A
   request is named by its whole identifier, never a prefix. The CLI prints
   the stranger's text last on its line, through `cli_render.untrusted`.

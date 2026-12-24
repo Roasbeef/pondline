@@ -350,7 +350,7 @@ the hook that hits it.
 
 `seed.job_kinds` (`sim/seed.gleam:1220`) lists 23 of the engine's kinds: an
 `ArmEngine` from op 11 never aims at `Retransmit`, `Incidents`,
-`IncidentCount`, `DrainingInboxes` or `ReleaseRendezvousGuess`. ADR-016's
+`IncidentCount`, `IntrosWaiting`, `DrainingInboxes` or `ReleaseRendezvousGuess`. ADR-016's
 `RendezvousFailures` and `ReserveRendezvousGuess` are reached by op 25
 instead, which has its own op so that adding them did not move any corpus
 seed's engine fault.
