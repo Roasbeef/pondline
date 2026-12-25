@@ -105,3 +105,22 @@ open Pondline
 #print axioms Elligator2.mapToCurve_range
 #print axioms Elligator2.mapToCurve_neg
 #print axioms Elligator2.mapToCurve_periodic
+
+-- Rooms: encodings, agreement, attribution and the roster.
+#print axioms Room.Entry.bytes_injective
+#print axioms Room.Entry.signed_injective
+#print axioms Room.agree_or_collide
+#print axioms Room.verified_of_writtenBy
+#print axioms Room.mem_writtenBy
+#print axioms Room.replay_sound
+#print axioms Room.removed_is_gone
+#print axioms Room.gone_stays_gone
+
+-- Rooms: the symbolic key schedule.
+#print axioms RoomKeys.learns_iff
+#print axioms RoomKeys.forward_secrecy
+#print axioms RoomKeys.heals
+#print axioms RoomKeys.stays_healed
+#print axioms RoomKeys.removed
+#print axioms RoomKeys.one_stale_key_blocks_healing
+#print axioms RoomKeys.leaked_newcomer_key
