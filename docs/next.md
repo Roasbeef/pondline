@@ -43,6 +43,19 @@ reach `archive.ubuntu.com` (an outage, not the branch). It has cleared:
 `main` at `6b6c326` is green on every job (CI run 46247403993, and the
 Pages build).
 
+**Rooms (encrypted groups and forums)** are at the specification stage on
+branch `wip/project-thread-smsnfg`: no Gleam yet. `formal/lean/Pondline/Room.lean`
+specifies the log a room's members replay, and two claims are proved over it.
+`agree_or_collide` (core Lean) says two members with the same head hash hold
+the same entries and roster unless the hash collides, and `unforgeable_le_min`
+(`formal/lean-vcv`, VCVio) says a forged entry needs both Ed25519 and ML-DSA-65
+forged. The design note (flat keys, the epoch schedule, the build order) is not in
+the tree yet; `docs/formal/lean.md` ("Rooms") and
+`docs/formal/lean-vcv.md` cover the proofs and what is still open. The next
+theorem joins the two: instantiate the room's `verify` with the hybrid scheme.
+Before any Gleam, the design needs an ADR (the log, the key schedule, the
+mailbox's role), and the spec a section.
+
 Branch `dst-depth` is unmerged, unreviewed and still uses the old name: 14 commits
 of harness fixes and uncommitted doc edits, with its campaign logs in a session
 scratch directory. Its first recall run found 6 of 10, and its mutation labels
@@ -310,7 +323,8 @@ package's tests, `make lint` (errors gate) and `make doc-check`. Set
 cargo build in a worktree. `make formal` runs the formal checks (they need Lean, P,
 TLC and ProVerif; ProVerif is at `~/tools/proverif-2.05` on this machine, not on
 `PATH` by default, and the TLA+ and ProVerif runs take about 25 minutes each).
-`make release release-smoke` checks the shipped tree.
+`formal/lean-vcv/check.sh` needs `cache.mathlib.org` for Mathlib's prebuilt files
+(about 5 GB cold). `make release release-smoke` checks the shipped tree.
 
 Hazards that have cost real time here:
 
