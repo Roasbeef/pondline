@@ -47,8 +47,10 @@ toolchain gap, not a wrong proof; it builds on 4.34.1. Moving `formal/lean` to
 
 ### The hybrid signature (`Security/Hybrid.lean`, ADR-005)
 
-Pondline signs with Ed25519 and ML-DSA-65 together and accepts a signature
-only if both verify. `scheme a b` is that construction over any two
+A room entry is signed with libp521's P-521 Schnorr and with ML-DSA-65, and
+a member accepts it only if both verify. Rooms do not use Ed25519. The
+pairwise identities of ADR-005 pair Ed25519 with ML-DSA-65 in the same way,
+and the theorem, being generic, covers them as well. `scheme a b` is that construction over any two
 `SignatureAlg`s: keygen runs `a` then `b`, signing signs with both, and
 verification is `va && vb`.
 
@@ -84,6 +86,13 @@ Two mutations were run to check the theorems can fail: verifying with
   `verified_of_writtenBy` to a statement about a room: "an adversary who
   makes an entry attributed to an honest member that member never signed
   wins the hybrid game". That is the next theorem.
+- libp521 proves its P-521 Schnorr EUF-CMA secure down to discrete log, in
+  the random-oracle model and at the wire encoding (`p521_euf_cma`,
+  `wire_euf_cma` in its `lean-vcv`). Chaining that into `unforgeable_le_min`
+  would end the bound in discrete log on P-521. It needs two things first:
+  `scheme` generalised from `ProbComp` to signatures that query a random
+  oracle, and the two workspaces on one VCVio revision (libp521 pins
+  `a67dc14`, this one `0607939`).
 - Collision resistance of the log hash is an assumption the pure side makes
   explicit (`agree_or_collide` returns the collision) but no game states it.
 - The epoch key schedule and the sealed boxes have only the symbolic model in

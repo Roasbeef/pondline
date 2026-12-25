@@ -6,8 +6,10 @@ import VCVio.OracleComp.QueryTracking.LoggingOracle.Relabel
 /-!
 # A hybrid signature is as hard to forge as each of its halves
 
-Pondline signs with Ed25519 and ML-DSA-65 together, and a check needs both
-halves (ADR-005). This file proves what that buys, for any two schemes over
+A room entry is signed twice, with libp521's P-521 Schnorr and with
+ML-DSA-65, and a check needs both halves. (Pondline's pairwise identities
+pair Ed25519 with ML-DSA-65 the same way, ADR-005; the theorem covers that
+too.) This file proves what that buys, for any two schemes over
 the same messages: a forger against the pair is turned into a forger against
 either half, with at least the same success. So an adversary who forges the
 pair has broken both schemes, and the pair is at least as strong as the
@@ -18,7 +20,7 @@ query by asking its own signing oracle for one half and signing the other
 half locally, and it submits its half of the forgery. The signing queries it
 makes are exactly the pair forger's, so a fresh message stays fresh.
 
-Nothing about Ed25519 or ML-DSA is assumed here; that is what the theorems
+Nothing about Schnorr or ML-DSA is assumed here; that is what the theorems
 quantify over. What links this to the bytes Pondline signs is
 `Pondline.Room.verified_of_writtenBy` in `formal/lean`.
 -/

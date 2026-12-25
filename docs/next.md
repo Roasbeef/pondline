@@ -48,8 +48,8 @@ branch `wip/project-thread-smsnfg`: no Gleam yet. `formal/lean/Pondline/Room.lea
 specifies the log a room's members replay, and two claims are proved over it.
 `agree_or_collide` (core Lean) says two members with the same head hash hold
 the same entries and roster unless the hash collides, and `unforgeable_le_min`
-(`formal/lean-vcv`, VCVio) says a forged entry needs both Ed25519 and ML-DSA-65
-forged. The design note (flat keys, the epoch schedule, the build order) is not in
+(`formal/lean-vcv`, VCVio) says a forged entry needs both halves of its signature
+forged: libp521's P-521 Schnorr and ML-DSA-65. Rooms do not use Ed25519. The design note (flat keys, the epoch schedule, the build order) is not in
 the tree yet; `docs/formal/lean.md` ("Rooms") and
 `docs/formal/lean-vcv.md` cover the proofs and what is still open. The next
 theorem joins the two: instantiate the room's `verify` with the hybrid scheme.
