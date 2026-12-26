@@ -32,8 +32,9 @@ def digestBytes : Nat := 32
 identity keys of ADR-005 still do, and a room key is a separate key. -/
 def signingBytes : Nat := 2018
 
-/-- A room sealing key: X25519 (32) then ML-KEM-1024 (1568). -/
-def sealingBytes : Nat := 1600
+/-- A room sealing key: a packed P-521 point for libp521's ECDH (66) then an
+ML-KEM-1024 key (1568). Like the signing key, it uses no Curve25519. -/
+def sealingBytes : Nat := 1634
 
 /-- The most members a room holds. A key change carries one sealed box per
 member, and this many still fit the largest ciphertext bucket. -/
