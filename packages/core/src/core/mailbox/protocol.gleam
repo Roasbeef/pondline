@@ -22,6 +22,24 @@
 //// mailbox tells the sides apart only by which stored hash a presented
 //// capability matches. The bodies are opaque to the mailbox: it never holds
 //// the pairing code's words, a key or an identity.
+////
+//// An intro queue (ADR-017) is where strangers ask for pairing. Its name is
+//// published, so a secret append capability would be no secret, and it has
+//// none. `CreateIntroQueue` is a request of its own, not a mode of
+//// `CreateQueue`, so that no value of the type can ask for an intro queue
+//// with an append capability. The only write it takes is `IntroAppend`,
+//// which is admitted by postage (`Admission`) and names no envelope: the
+//// mailbox derives the identifier from the request
+//// (`intro_pow.envelope_id`), so one proof cannot admit the same bytes
+//// twice. Its owner reads it with the ordinary `Fetch` and `Ack`.
+////
+//// Postage is an interface with one method built, proof of work. A queue
+//// lists what it accepts as `Offer`s and a request carries one
+//// `Admission`, each with a kind. A kind this build does not know still
+//// decodes, as a variant of its own, so a requester can use the offer
+//// beside it and a mailbox can refuse the admission as it would any other
+//// that does not admit. Neither grants anything, and neither keeps the
+//// body.
 
 import core/capability.{
   type Admin, type Append, type Capability, type Provision, type Read,
@@ -29,8 +47,10 @@ import core/capability.{
 }
 import core/envelope.{type Padded, type StoredEnvelope}
 import core/id.{type Blob, type Envelope, type Id, type Queue, type Rendezvous}
+import core/intro_key.{type IntroKey}
 import core/nameplate.{type Nameplate}
 import core/time.{type Instant}
+import gleam/option.{type Option}
 
 /// The protocol version this build speaks.
 pub const version = 1
@@ -141,6 +161,87 @@ pub type Request {
   /// Delete the slot and every message in it. Either side's read
   /// capability may close it.
   CloseRendezvous(rendezvous: Id(Rendezvous), read: Capability(Read))
+
+  /// Register an intro queue under a provisioning allowance (ADR-017's
+  /// `CreateQueue` in intro mode). It has no append capability, and the
+  /// mailbox sets its proof-of-work difficulty. Idempotent for an identical
+  /// request; any other queue under the identifier, ordinary or intro, is a
+  /// conflict. Answered with `QueueCreated`.
+  CreateIntroQueue(
+    provision: Capability(Provision),
+    queue: Id(Queue),
+    read: Capability(Read),
+    admin: Capability(Admin),
+  )
+
+  /// Replace an intro queue's key documents with these, as one change. The
+  /// same documents again change nothing. Until the first one, the queue is
+  /// closed: `GetIntroKey` and `IntroAppend` answer as if it did not exist.
+  PutIntroKey(queue: Id(Queue), admin: Capability(Admin), keys: IntroKeys)
+
+  /// Return an intro queue's key documents and its postage offers. Anyone
+  /// may ask, so it carries no capability.
+  GetIntroKey(queue: Id(Queue))
+
+  /// Append one sealed request to an intro queue. `request` is exactly
+  /// `limits.intro_request_bytes`, sent without padding: the mailbox pads
+  /// it for storage, so no byte a client chooses escapes the digest that
+  /// the admission and the envelope's identifier are over. The same request
+  /// bytes are one append whatever the deadline or the admission. Answered
+  /// with `Appended`, whose digest is the SHA-256 of the unpadded
+  /// `request`.
+  IntroAppend(
+    queue: Id(Queue),
+    request: BitArray,
+    retention_deadline: Instant,
+    admission: Admission,
+  )
+}
+
+/// An intro queue's key documents, current first. `previous` is the rotated
+/// out key while requests sealed to it may still arrive. The shape holds
+/// one or two (`limits.max_intro_keys`), never none.
+pub type IntroKeys {
+  IntroKeys(current: IntroKey, previous: Option(IntroKey))
+}
+
+/// One kind of postage an intro queue accepts. A queue makes at least one
+/// offer, at most `limits.max_intro_offers`, and at most one of each kind.
+/// Their order means nothing. A requester uses one that it supports and its
+/// operator allows.
+pub type Offer {
+  /// A proof of work (`core/intro_pow`) over this challenge, with at least
+  /// `difficulty` leading zero bits. The difficulty is as the mailbox sent
+  /// it: `intro_pow.solve` refuses one out of range, with an error of its
+  /// own that a decoding failure would hide.
+  ProofOfWorkOffer(challenge: BitArray, difficulty: Int)
+
+  /// An offer of a kind this build does not know, which a requester skips.
+  /// The kind is kept for two uses: the decoder refuses two offers of one
+  /// kind, and a requester with nothing it can use can report what the
+  /// mailbox asked for. Nothing could read the body, so it is dropped when
+  /// decoded. A mailbox never makes one. It encodes with an empty body, and
+  /// its kind must not be one this build knows.
+  UnknownOffer(kind: Int)
+}
+
+/// The postage that admits an `IntroAppend`. It grants nothing else. A
+/// later kind of postage is another variant, matching one of `Offer`.
+pub type Admission {
+  /// A proof of work (`core/intro_pow`): the nonce, of
+  /// `intro_pow.nonce_bytes`. It names no challenge, because the mailbox
+  /// tries both that it accepts, the current epoch's and the previous
+  /// one's.
+  ProofOfWork(nonce: BitArray)
+
+  /// An admission of a kind this build does not know. It never admits
+  /// anything, and it is judged in its turn like any other, so every
+  /// earlier check is answered first. The refusal is the same whatever the
+  /// kind, so the kind is dropped when decoded. The body is dropped too,
+  /// because it may be a paid credential, and what is not kept cannot reach
+  /// a log, an error or the database. It encodes as the reserved kind 0
+  /// with no body.
+  UnknownAdmission
 }
 
 /// The mailbox's evidence that it accepted an envelope (spec §6.4). It
@@ -201,6 +302,14 @@ pub type Response {
   /// The rendezvous slot and its messages are gone.
   RendezvousClosed
 
+  /// The intro queue now serves the key documents sent.
+  IntroKeyStored
+
+  /// An intro queue's key documents and its postage offers. For one set of
+  /// offers, the answer encodes to one size whether the queue holds one
+  /// document or two.
+  IntroKeyServed(keys: IntroKeys, offers: List(Offer))
+
   /// The request was not carried out.
   Refused(reason: Refusal)
 }
@@ -208,7 +317,9 @@ pub type Response {
 /// Why a request was refused. A missing queue and a wrong capability are
 /// both `Unauthorized`, so the mailbox is not an oracle for which queues
 /// exist; the same holds for a missing, expired or already claimed
-/// rendezvous slot.
+/// rendezvous slot. An operation the queue's kind does not take, and
+/// either public operation on an intro queue with no key yet, are
+/// `Unauthorized` as well.
 pub type Refusal {
   /// The capability does not grant this operation on this queue or slot.
   Unauthorized
@@ -216,7 +327,8 @@ pub type Refusal {
   /// Same identifier, different content.
   Conflict
 
-  /// Byte, envelope or operation quota exhausted.
+  /// Byte, envelope or operation quota exhausted. For an `IntroAppend`, the
+  /// hourly rate or the pending bound: new postage does not help.
   QuotaExceeded
 
   /// A body or batch larger than `core/limits` allows.
@@ -233,4 +345,12 @@ pub type Refusal {
 
   /// The mailbox is temporarily unable to serve; retry later.
   Unavailable
+
+  /// The admission of an `IntroAppend` does not admit it. The queue does not
+  /// offer its kind, or it is not valid: a proof of work may not meet the
+  /// difficulty, or may be for another queue, request or challenge, perhaps
+  /// one that has expired. Nothing was stored and nothing counted. The
+  /// requester fetches the offers again and makes a new admission for the
+  /// same request bytes.
+  BadAdmission
 }

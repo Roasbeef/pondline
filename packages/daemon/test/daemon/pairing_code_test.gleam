@@ -564,37 +564,91 @@ pub fn a_failed_release_leaves_the_pairing_and_the_row_test() {
 /// A daemon stopped mid-run loses the run: after a restart the run is
 /// unknown, the store holds no rendezvous rows but the failure count, and
 /// nothing in the database's files spells the code or its words.
+///
+/// Dozens of the list's words, such as "state", are in every daemon's
+/// files, because SQLite stores the text of its schema. `unlike` therefore
+/// draws a code with none of the words that a second daemon's files hold
+/// after the same steps. Every word of the code is then searched for, and
+/// finding one means a leak.
 pub fn a_restart_mid_run_leaves_nothing_of_the_run_test() {
-  let mailbox = support.start_mailbox()
-  let #(a, settings) = support.start_daemon(mailbox)
-
-  let assert Ok(invited) = api.invite_code(a, "restarted", offer.AutoApprove, 5)
-  let _ = node.stop(a)
-  let assert Ok(again) = node.start(settings)
+  let #(control, _, control_database) = restarted_mid_run()
+  let common = files(control_database)
+  let _ = node.stop(control)
+  let #(again, invited, database) = unlike(common, 10)
 
   assert api.await_code(again, invited.run) == Error(api.NotFound)
-  let database = settings.state_dir <> "/daemon.db"
   assert rows(database, "rendezvous_failures") == 0
 
-  let spelled = text(invited.code)
-  let assert [_, ..words] = string.split(spelled, "-")
   let needles = [
-    spelled,
-    string.join(words, "-"),
-    ..list.filter(words, fn(word) { string.length(word) >= 4 })
+    text(invited.code),
+    string.join(spoken(invited.code), "-"),
+    ..long_words(invited.code)
   ]
 
-  list.each([database, database <> "-wal"], fn(path) {
-    case simplifile.read_bits(path) {
-      Ok(bytes) ->
-        list.each(needles, fn(needle) {
-          assert !bit_array_contains(bytes, <<needle:utf8>>)
-        })
-      Error(_) -> Nil
-    }
+  let held = files(database)
+  list.each(needles, fn(needle) {
+    assert !bit_array_contains(held, <<needle:utf8>>)
   })
 
   let _ = node.stop(again)
+}
+
+/// Starts a daemon, stops it mid-run and starts it again, with a mailbox of
+/// its own. Returns it with the run it lost and its database's path.
+fn restarted_mid_run() -> #(api.Daemon, api.CodeInvite, String) {
+  let #(daemon, settings) = support.start_daemon(support.start_mailbox())
+  let assert Ok(invited) =
+    api.invite_code(daemon, "restarted", offer.AutoApprove, 5)
+  let _ = node.stop(daemon)
+  let assert Ok(again) = node.start(settings)
+
+  #(again, invited, settings.state_dir <> "/daemon.db")
+}
+
+/// `restarted_mid_run` with a code that has no long word in `common`. About
+/// one code in twelve has one, so ten tries in a row do not fail by chance.
+fn unlike(
+  common: BitArray,
+  tries: Int,
+) -> #(api.Daemon, api.CodeInvite, String) {
+  assert tries > 0
+  let #(daemon, invited, database) = restarted_mid_run()
+
+  let shared =
+    list.any(long_words(invited.code), fn(word) {
+      bit_array_contains(common, <<word:utf8>>)
+    })
+
+  // A shared word could be found with nothing leaked.
+  case shared {
+    False -> #(daemon, invited, database)
+
+    True -> {
+      let _ = node.stop(daemon)
+      unlike(common, tries - 1)
+    }
+  }
+}
+
+/// A database's bytes and then its log's, if it has one.
+fn files(database: String) -> BitArray {
+  let assert Ok(main) = simplifile.read_bits(database)
+
+  case simplifile.read_bits(database <> "-wal") {
+    Ok(log) -> <<main:bits, log:bits>>
+    Error(_) -> main
+  }
+}
+
+/// A code's words, without its nameplate.
+fn spoken(code: Secret) -> List(String) {
+  let assert [_, ..words] = string.split(text(code), "-")
+  words
+}
+
+/// The words of a code that are long enough to search for alone.
+fn long_words(code: Secret) -> List(String) {
+  list.filter(spoken(code), fn(word) { string.length(word) >= 4 })
 }
 
 /// Whether `haystack` holds `needle` anywhere, byte for byte.

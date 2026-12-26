@@ -103,3 +103,36 @@ harness. Nothing about the method changed; what it needed:
 - **Mutation.** Each wire and store property was shown to catch a one-line
   mutant in production code on a named seed (the package's `CLAUDE.md`
   and the change's report list them).
+
+## Published names (ADR-017)
+
+Added after spoken codes. This is the exit criterion that the plan set:
+"the sim runs an intro request under faults; oracle: no redeem before
+approval, none past the deadline." The method is the same:
+
+- **Ops**, at the end of the table (`seed.op_count` 26 to 38), for both
+  sides' operators, for time and clocks, and for faults. The faults aim at
+  one job, at one kind of exchange, or at one point in the middle of an
+  attempt. An op that names something that is not there acts on what is.
+- **No production change.** `config.adjust_resolver` already let a test
+  change the root anchors. The mailbox has no setting for a queue's
+  difficulty, so a trigger in the simulated database sets it. The daemon's
+  own tests change the same column.
+- **Real evidence.** An operator supplies an RFC 9102 chain with real
+  Ed25519 signatures, and production's verifier checks it against the
+  simulation's anchor. An approval of a change is the text that a daemon
+  showed.
+- **Time.** A deadline is 23 hours away, so the machines can sleep. Every
+  wall clock moves and no timer fires. Time never moves back, not even in
+  the heal.
+- **Order.** Several attempts can start in one step, so each is named by
+  what its first parcel carries.
+- **Properties.** There are 18 safety checks on the wire and the stores, and
+  5 liveness checks after the heal. `sim/intro_ledger`'s module doc has the
+  exact rule of each. A request that is far enough from its deadline that
+  no wrong clock can have ended it must finish. One that is past its
+  deadline must end.
+- **Coverage.** A run counts what it reached. The swarm prints the totals,
+  and the corpus test requires each group of seeds to cover its part.
+- **Mutation.** `docs/architecture/sim.md` has the results. The unscripted
+  swarm ran first, and the fixed seeds were counted apart.

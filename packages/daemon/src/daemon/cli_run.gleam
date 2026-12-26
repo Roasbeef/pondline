@@ -62,6 +62,7 @@ import daemon/node
 import daemon/pairing
 import daemon/service
 import gleam/bit_array
+import gleam/bool
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -221,6 +222,7 @@ fn run_init(command: cli.InitCommand) -> Outcome {
       command.setup,
       command.carrier,
       command.tor_bin,
+      command.lookups,
     ))
     use _credentials <- result.map(
       credential.ensure(command.state_dir)
@@ -271,10 +273,19 @@ fn resolve_daemon_options(
   // ExplicitMailbox and GrantMailbox validate and persist fresh config first.
   case command.setup {
     SavedMailbox -> {
-      use saved <- result.map(load_daemon_config(command.state_dir))
+      use saved <- result.try(load_daemon_config(command.state_dir))
+      use given <- result.try(absolute_roots(command.lookups))
       let chosen_carrier = option.unwrap(command.carrier, saved.carrier)
       let chosen_tor = option.or(command.tor_bin, saved.tor_bin)
-      DaemonOptions(..saved, carrier: chosen_carrier, tor_bin: chosen_tor)
+      let lookups = prefer_given(given, saved.lookups)
+      use Nil <- result.map(check_lookups(lookups, given:))
+
+      DaemonOptions(
+        ..saved,
+        carrier: chosen_carrier,
+        tor_bin: chosen_tor,
+        lookups:,
+      )
     }
 
     ExplicitMailbox(..) | GrantMailbox(..) -> {
@@ -288,6 +299,7 @@ fn resolve_daemon_options(
         command.setup,
         chosen_carrier,
         command.tor_bin,
+        command.lookups,
       )
     }
   }
@@ -301,6 +313,7 @@ fn materialize_and_save_config(
   setup: cli.MailboxSetup,
   chosen_carrier: Carrier,
   tor_bin: Option(String),
+  given: cli.LookupOptions,
 ) -> Result(cli.DaemonOptions, Outcome) {
   // Decode and validate capability bytes in memory before touching disk.
   use #(mailbox_text, cap_bytes) <- result.try(case setup {
@@ -318,22 +331,30 @@ fn materialize_and_save_config(
     chosen_carrier,
   ))
   use Nil <- result.try(check_state_dir_unlocked(state_dir))
+
+  // A service that names its mailbox on every start writes this file every
+  // time. A lookup setting that is not given again must survive that, or
+  // turning exit streams off would last until the next restart.
+  use given <- result.try(absolute_roots(given))
+  use saved <- result.try(saved_lookups(state_dir))
+  let lookups = prefer_given(given, saved)
+  use Nil <- result.try(check_lookups(lookups, given:))
+
   use Nil <- result.try(prepare_private_state_dir(state_dir))
   let provision_file = state_dir <> "/provision.cap"
   use Nil <- result.try(write_private_state_file(provision_file, cap_bytes))
-  use Nil <- result.map(write_config_file(
-    state_dir,
-    canonical_mailbox,
-    chosen_carrier,
-    tor_bin,
-  ))
-  DaemonOptions(
-    state_dir:,
-    mailbox: canonical_mailbox,
-    provision_file:,
-    carrier: chosen_carrier,
-    tor_bin:,
-  )
+  let options =
+    DaemonOptions(
+      state_dir:,
+      mailbox: canonical_mailbox,
+      provision_file:,
+      carrier: chosen_carrier,
+      tor_bin:,
+      lookups:,
+    )
+  use Nil <- result.map(write_config_file(options))
+
+  options
 }
 
 /// Verifies `state_dir` is not currently held by a running daemon before mutating files.
@@ -453,28 +474,167 @@ fn admit_mailbox_for_carrier(
   endpoint.to_string(admitted)
 }
 
-/// Writes `<state_dir>/config.json` atomically with mode 0600.
-fn write_config_file(
-  state_dir: String,
-  mailbox: String,
-  chosen_carrier: Carrier,
-  tor_bin: Option(String),
-) -> Result(Nil, Outcome) {
-  // Store an explicit `--tor-bin` only when supplied, leaving auto-discovery dynamic.
-  let tor_json = case tor_bin {
-    Some(path) -> json.string(path)
-    None -> json.null()
-  }
-
+/// Writes `<state_dir>/config.json` atomically with mode 0600. A setting
+/// that has not been set is written as null, so its default can change.
+fn write_config_file(options: cli.DaemonOptions) -> Result(Nil, Outcome) {
+  let lookups = options.lookups
   let payload =
     json.object([
       #("v", json.int(1)),
-      #("mailbox", json.string(mailbox)),
-      #("carrier", json.string(carrier_name(chosen_carrier))),
-      #("tor_bin", tor_json),
+      #("mailbox", json.string(options.mailbox)),
+      #("carrier", json.string(carrier_name(options.carrier))),
+      #("tor_bin", json.nullable(options.tor_bin, json.string)),
+      #(
+        "exit_streams",
+        json.nullable(lookups.exit_streams, fn(choice) {
+          json.string(case choice {
+            cli.ExitStreamsOn -> "on"
+            cli.ExitStreamsOff -> "off"
+          })
+        }),
+      ),
+      #(
+        "dns_resolvers",
+        json.nullable(lookups.dns_resolvers, json.array(_, json.string)),
+      ),
+      #("web_roots", json.nullable(lookups.web_roots, json.string)),
     ])
     |> json.to_string
-  write_private_state_file(state_dir <> "/config.json", <<payload:utf8, "\n">>)
+  write_private_state_file(options.state_dir <> "/config.json", <<
+    payload:utf8,
+    "\n",
+  >>)
+}
+
+/// The lookup settings in `config.json`. A file from before they existed
+/// has none of them, and each then has its default. One that is there must
+/// be valid, so a mistyped value is never read as the default.
+fn lookups_decoder() -> decode.Decoder(cli.LookupOptions) {
+  let exit_streams = {
+    use text <- decode.then(decode.string)
+
+    // The same two words as on the command line, and no others.
+    case cli.parse_exit_streams(text) {
+      Ok(choice) -> decode.success(choice)
+      Error(Nil) -> decode.failure(cli.ExitStreamsOff, "on or off")
+    }
+  }
+
+  // The daemon may be started in any directory, so a relative path would
+  // mean a different file each time.
+  let absolute = {
+    use text <- decode.then(decode.string)
+
+    // An absolute path starts with a slash.
+    case string.starts_with(text, "/") {
+      True -> decode.success(text)
+      False -> decode.failure("", "an absolute path")
+    }
+  }
+
+  use exit_streams <- decode.optional_field(
+    "exit_streams",
+    None,
+    decode.optional(exit_streams),
+  )
+  use dns_resolvers <- decode.optional_field(
+    "dns_resolvers",
+    None,
+    decode.optional(decode.list(decode.string)),
+  )
+  use web_roots <- decode.optional_field(
+    "web_roots",
+    None,
+    decode.optional(absolute),
+  )
+  decode.success(cli.LookupOptions(exit_streams:, dns_resolvers:, web_roots:))
+}
+
+/// The lookup settings already saved in a state directory, if any. A file
+/// that is not there, or is not JSON, has none. One that has a setting that
+/// cannot be read is refused, because writing over it would lose a choice
+/// that the operator made.
+fn saved_lookups(state_dir: String) -> Result(cli.LookupOptions, Outcome) {
+  let path = state_dir <> "/config.json"
+  let parsed =
+    simplifile.read(path)
+    |> result.replace_error(Nil)
+    |> result.try(fn(text) {
+      json.parse(text, decode.dynamic) |> result.replace_error(Nil)
+    })
+
+  // Only a file that is JSON can hold a setting to keep.
+  case parsed {
+    Error(Nil) -> Ok(cli.no_lookup_options)
+    Ok(saved) ->
+      decode.run(saved, lookups_decoder())
+      |> result.map_error(fn(errors) { bad_lookups(path, errors) })
+  }
+}
+
+/// The refusal of a saved lookup setting. It names the first one that is
+/// wrong and what it should be, and does not repeat its value.
+fn bad_lookups(path: String, errors: List(decode.DecodeError)) -> Outcome {
+  // The first element of an error's path is the setting's name.
+  let reason = case errors {
+    [decode.DecodeError(expected:, path: [name, ..], ..), ..] ->
+      name <> " must be " <> expected
+    [decode.DecodeError(expected:, ..), ..] -> "it must hold " <> expected
+    [] -> "a setting is malformed"
+  }
+
+  failure(
+    cli.exit_unavailable,
+    "a name lookup setting in " <> path <> " is not valid: " <> reason,
+  )
+}
+
+/// Each setting that was given, and the saved one otherwise.
+fn prefer_given(
+  given: cli.LookupOptions,
+  saved: cli.LookupOptions,
+) -> cli.LookupOptions {
+  cli.LookupOptions(
+    exit_streams: option.or(given.exit_streams, saved.exit_streams),
+    dns_resolvers: option.or(given.dns_resolvers, saved.dns_resolvers),
+    web_roots: option.or(given.web_roots, saved.web_roots),
+  )
+}
+
+/// Makes a certificate file given on the command line absolute, because a
+/// later start may be in another directory.
+fn absolute_roots(
+  given: cli.LookupOptions,
+) -> Result(cli.LookupOptions, Outcome) {
+  case given.web_roots {
+    None -> Ok(given)
+
+    // An empty path would become the current directory.
+    Some("") -> Error(failure(cli.exit_usage, "--web-roots must name a file"))
+
+    Some(path) ->
+      Ok(
+        cli.LookupOptions(
+          ..given,
+          web_roots: Some(ffi_local_system.absolute_path(path)),
+        ),
+      )
+  }
+}
+
+/// Refuses lookup settings that the daemon could not start with, and a
+/// certificate file that this command names and that cannot be used.
+fn check_lookups(
+  lookups: cli.LookupOptions,
+  given given: cli.LookupOptions,
+) -> Result(Nil, Outcome) {
+  local_api_backend.check_lookups(lookups, given:)
+  |> result.map_error(fn(reason) {
+    failure(
+      cli.exit_unavailable,
+      "the name lookup settings cannot be used: " <> reason,
+    )
+  })
 }
 
 /// Loads `<state_dir>/config.json` and verifies `<state_dir>/provision.cap` exists.
@@ -529,6 +689,7 @@ pub fn load_daemon_config(
     mailbox,
     chosen_carrier,
   ))
+  use lookups <- result.try(saved_lookups(state_dir))
   use _cap <- result.map(
     simplifile.read_bits(cap_path)
     |> result.map_error(fn(_) { Nil })
@@ -543,6 +704,7 @@ pub fn load_daemon_config(
     provision_file: cap_path,
     carrier: chosen_carrier,
     tor_bin:,
+    lookups:,
   )
 }
 
@@ -1083,6 +1245,8 @@ fn read_input(
         }
       })
 
+    cli.InputChainFile(path) -> read_chain_file(path)
+
     InputFile(path) -> {
       use info <- result.try(
         simplifile.file_info(path)
@@ -1098,6 +1262,38 @@ fn read_input(
           |> result.map_error(unreadable(path, _))
       }
     }
+  }
+}
+
+/// Reads a DNSSEC chain from a file. It must be an ordinary file, because a
+/// pipe or a device has no size to check and may never end. It is also
+/// checked after it is read, in case it grew in between. What the bytes
+/// mean is for the daemon's verifier to say.
+fn read_chain_file(path: String) -> Result(BitArray, Outcome) {
+  let refused = fn(reason) {
+    Error(failure(cli.exit_refused, "the chain file " <> reason))
+  }
+
+  use info <- result.try(
+    simplifile.file_info(path) |> result.map_error(unreadable(path, _)),
+  )
+  use <- bool.lazy_guard(
+    simplifile.file_info_type(info) != simplifile.File,
+    fn() { refused("is not an ordinary file") },
+  )
+  use <- bool.lazy_guard(info.size > limits.max_dnssec_chain_bytes, fn() {
+    refused("is longer than a chain may be")
+  })
+  use bytes <- result.try(
+    simplifile.read_bits(path) |> result.map_error(unreadable(path, _)),
+  )
+
+  // What was read is what will be sent, so its own length decides.
+  case bit_array.byte_size(bytes) {
+    0 -> refused("is empty")
+    size if size > limits.max_dnssec_chain_bytes ->
+      refused("is longer than a chain may be")
+    _ -> Ok(bytes)
   }
 }
 
@@ -1139,7 +1335,11 @@ pub fn echo_policy(input: Input, stdin: StdinKind) -> EchoPolicy {
   case input, stdin {
     cli.InputPrompt, StdinTerminal -> HideEcho
     cli.InputPrompt, StdinStream -> KeepEcho
-    NoInput, _ | cli.InputFile(..), _ | cli.InputStdin, _ -> KeepEcho
+    NoInput, _
+    | cli.InputFile(..), _
+    | cli.InputChainFile(..), _
+    | cli.InputStdin, _
+    -> KeepEcho
   }
 }
 
@@ -1226,11 +1426,29 @@ fn failed(
 ) -> Outcome {
   let status = cli.exit_code(category)
 
-  // JSON mode repeats the response line for a program, and human mode prints one line on standard error.
-  case output {
-    JsonOutput -> Outcome(status, <<line:utf8, "\n">>, "")
+  let summary = protocol.category_name(category) <> ": " <> message
 
-    _ -> failure(status, protocol.category_name(category) <> ": " <> message)
+  // JSON mode repeats the response line for a program. Human mode prints a
+  // message on standard error. For a change that needs approval, everything
+  // the operator has to compare follows it, and one that cannot be read
+  // leaves nothing to approve.
+  case output, category {
+    JsonOutput, _ -> Outcome(status, <<line:utf8, "\n">>, "")
+
+    HumanOutput, protocol.ApprovalNeeded ->
+      case cli_render.change(line) {
+        Ok(text) -> failure(status, summary <> "\n" <> text)
+        Error(reason) -> failure(status, summary <> "\n" <> reason)
+      }
+
+    HumanOutput, protocol.Unauthorized
+    | HumanOutput, protocol.Forbidden
+    | HumanOutput, protocol.NotFound
+    | HumanOutput, protocol.Invalid
+    | HumanOutput, protocol.Refused
+    | HumanOutput, protocol.Unavailable
+    | HumanOutput, protocol.TooLarge
+    -> failure(status, summary)
   }
 }
 

@@ -19,10 +19,11 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
 | Mailbox tree (`mailbox/node`: coordinator, notifier, sweeper, `service`, the long poll, the rendezvous slots) | all of it | the nameplate draw's randomness, from the seed through `node.Config.random` |
 | Operator and agent | `daemon/api` calls from op processes, spoken codes included (`invite_code`, `await_code`, `accept_code`) | which calls, from the seed; how a code was heard |
 | A stranger on a nameplate (ADR-016) | `daemon/pairing.run_joiner` and `mailbox_client` over a dialer of its own (node `s`) | its capabilities and guessed words, from the seed |
+| Published names (ADR-017) | the keeper, intro fetcher, redeemer, sender, solver, pin code and chain verifier, and the mailbox's intro queue and postage checks, all through `daemon/api` | the zone and its anchor (`sim/zone`, with real Ed25519 signatures); what people publish, copy and decide; each intro queue's difficulty, which a trigger sets to 16 bits |
 | HTTP | the client's framing (`mailbox_client`, `core/http1`) and the mailbox codec | mist; `sim/net` frames the server side as `mailbox/http` does |
 | Network | `transport.Dialer` seam | `world.dialer`: requests and responses park with the runner |
 | Stores | SQLite with full strictness | shared-cache in-memory databases kept alive by a keeper connection |
-| Clocks and timers | weft's `Injected` timer source, `weft/poll` | one virtual clock in `atomics`, a timer wheel in the runner |
+| Clocks and timers | weft's `Injected` timer source, `weft/poll` | one virtual clock in `atomics`, a timer wheel in the runner, and the time the machines slept, which moves the wall clocks alone |
 | Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, X25519, Ed25519, the whole CPaceOQUAKE run and Kemeleon | `sim/suite`: entropy from seed and counter; fake ML-KEM (keys that pass FIPS 203's modulus check, so Kemeleon round-trips them) and ML-DSA at real sizes |
 | Cross-actor mail | `daemon/mail`, `mailbox/mail` handles | interceptors park every parcel |
 
@@ -32,7 +33,7 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
   (`% 4`: approval × budget), bytes 1–2 a little-endian fault mask over
   `FaultClass` (`StoreDaemon`, `StoreMailbox`, `Engine`, `NetLoss`,
   `NetDelay`, `MailboxDown`, `Byzantine`, `Skew`, `Peer`, `Limits`,
-  `Restarts`, `Kills`, `Restore`), then two-byte ops (`op % 26`, argument).
+  `Restarts`, `Kills`, `Restore`), then two-byte ops (`op % 38`, argument).
   A masked op is an honest send or a short advance. `mask_off` clears
   classes. New ops only ever go on the end of the table: `op_count` went
   from 20 to 21 for `RestoreMailbox` (every corpus op byte then below 20)
@@ -46,8 +47,17 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
   `Engine` class's fault on the two rendezvous jobs (`RendezvousFailures`,
   `ReserveRendezvousGuess`), which has its own op because `job_kinds` is
   indexed by the argument and adding them there would have moved every
-  corpus seed's engine fault. Only op 25 is gated: a code op is an
-  operator's or a stranger's, not a fault.
+  corpus seed's engine fault. Of these, only op 25 is gated: a code
+  op is an operator's or a stranger's, not a fault. It went from 26 to 38 for
+  published names (ADR-017, every corpus op byte then below 26): 26
+  `Publish`, 27 and 28 `Ask`, 29 and 30 `Decide`, 31 `Rotate`, `Unpublish` or
+  `Move`, 32 `AcceptChange` or `Race`, 33 `Sleep` or a wide `SetSkew`, 34
+  `ArmJob`, 35 `ArmExchange`, 36 `Interrupt` or a `Kill`, and 37 `ArmJob` on
+  a job that writes. Faults are gated by their own class. What an operator
+  does, and a sleep, are not. The lists that 34 to 37 index
+  (`intro_job_kinds`, `exchange_faults`, `points`, `commit_kinds`) are part
+  of what a seed means. Adding an entry or changing the order changes every
+  seed that uses them.
 - `sim/code_ledger` (ADR-016): what the runner knows about every code
   run, keyed by its slot identifier, and the checks that read the wire.
   The runner feeds it at dispatch (`dispatched`, with a `Start`: the cap,
@@ -59,6 +69,15 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
   counting rule turns on (the inviter handed `m3`, its `m4`, its close; the
   joiner's `m3`, the `m4` it opens), and gives the oracle `runs`,
   `pairings`, `owed` and `released`.
+- `sim/intro_ledger` (ADR-017): everything the runner knows about requests
+  to published names, every check on them, their excuses, and the coverage
+  counts (`mark`, `marks`). Its module doc has each check's exact rule. The
+  evidence is the wire, both databases before and after each step that
+  wrote, and what the simulated people did. `observe` compares the
+  databases. `written`, `solving` and `delivered` follow the wire.
+  `liveness` judges the end of a run.
+- `sim/zone` (ADR-017): `chain` and `forged_chain` sign a record as an RFC
+  9102 chain, and `trusting` gives a daemon the matching anchor.
 - `sim/restore`: the `Restore` class. `install` adds a `sim_backup` table
   and a trigger to the mailbox's database before the node starts, so
   every envelope the mailbox inserts is copied inside its own
@@ -73,9 +92,9 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
   code, sent while the op waits for its run), the `Outcome` an op ends
   with (`Coded(CodeEnding)` for a code run), and one builder per seam.
 - `sim/runner`: `run(seed, Options) -> Report` (violations, excuses, the
-  snapshot, steps, virtual time).
+  snapshot, steps, virtual time, time slept, coverage).
 - `sim/oracle`: `View`, `Facts`, `safety`, `liveness`, `Violation`, `Excuse`.
-- `sim`: `double_run`, `corpus`, `regressions`.
+- `sim`: `double_run`, `corpus`, `intro_corpus`, `regressions`.
 - `sim/swarm`, `sim/replay`: the campaign and replay entry points.
 
 ## Relationships
@@ -102,9 +121,8 @@ inside its step.
 
 - **Exact replay.** Every corpus and regression seed runs twice and the
   snapshots (event trace, op outcomes, log lines, a digest of every row of
-  the nine daemon and six mailbox tables `runner.snapshot` lists, which
-  include `rendezvous_failures`, `rendezvous` and `rendezvous_messages`
-  and leave out `fingerprints`, `incidents`, `attempts`, `send_keys` and
+  the fourteen daemon and nine mailbox tables `runner.snapshot` lists,
+  which include the spoken-code and published-name tables and leave out `fingerprints`, `incidents`, `attempts`, `send_keys` and
   `blobs`) must be identical (`test/sim/corpus_test.gleam`);
   `sim/swarm --double` does the same over a campaign.
 - **Quiescence is confirmed over every process.**
@@ -126,6 +144,21 @@ inside its step.
   request ids are assigned at release. Two parcels with one stem from two
   processes are the same message to the same target, so their numbering
   cannot change a run.
+- **An attempt is named by what its first parcel carries.** A redeemer or
+  an intro sender can start four attempts in one step, all with their
+  actor's role, each about another request. `runner.task_tag` names the
+  process by `ffi_vm.content_digest` of that parcel, so its order cannot be
+  the BEAM's. Without the name, the seed with seventeen attempts
+  diverged in 2 of 212 runs, and with it in none. The first difference was
+  two `intro_ticket` parcels that had swapped numbers
+  (`docs/architecture/sim.md`).
+- **Only the engine and one attempt draw in a step.** Intro attempts seal
+  and start their proofs from the daemon's `suite`, so the engine is not the
+  only process that draws. A step wakes one of them, and the engine has
+  finished its draws before it answers.
+- **A sleep moves wall clocks and nothing else.** `sleep_until` never moves
+  time back and never fires a timer. A run sleeps for at most
+  `max_sleep_seconds` (four days), which is less than a message lives.
 - **One sender's parcels in program order.** Only the head of each sender's
   queue is ready.
 - **The heal phase only stops misbehaving.** It clears armed faults, brings
@@ -138,7 +171,14 @@ inside its step.
   its reader in a lied-about fetch response, which the reader dropped and
   acknowledged), and `code_run_faulted` (a spoken-code run held to an
   ending that did not reach it while a fault was armed, fired or standing,
-  the excuse naming them: ADR-016's run is lost with its daemon by design).
+  the excuse naming them: ADR-016's run is lost with its daemon by design),
+  `invitation_over` (a joiner's contact, or its failed `Hello`, whose
+  invitation was over at the inviter before a `Hello` consumed it. One
+  processed in time is never excused, and this needs a sleep),
+  `failed_after_arrival` (a handshake row past its deadline that says it
+  failed, although the peer has processed its envelope, which also needs a
+  sleep), and three of `sim/intro_ledger`'s: `intro_untimely`, `intro_too_far` and
+  `intro_proofs_spent`.
   `sim/oracle`'s module doc is the reference. Removed as
   fixed: `h4_retried_send` and `h4_retried_accept` (ADR-011; the ops send
   each payload tag as its idempotency key with `api.send_with_key`, and an
@@ -155,6 +195,12 @@ inside its step.
   and `failures_kept` (rows lost inside the window at most the releases
   the wire shows). The counting rule is the daemon's reserve-then-release
   (`sim/code_ledger`'s module doc).
+- **Requests to published names are checked by `sim/intro_ledger`.** Its
+  checks are named `intro_*`. An intro queue's acknowledgements have no
+  `processed` rows, so `ack_processed` leaves them to `intro_acked`. A due
+  request has at least `margin_seconds` (12,000) left, which is more than
+  any skew and the heal together. No wrong clock can therefore have ended
+  it, and liveness needs no excuse for one that did.
 - **Kill budget.** At most two kills per daemon incarnation and two on the
   mailbox, so the supervisors' wall-clock restart intensity never decides a
   run.
@@ -166,8 +212,22 @@ gleam test                                          # corpus + regressions, each
 gleam run -m sim/swarm -- --seed 1 --runs 1000      # stop at the first failure
 gleam run -m sim/swarm -- --seed 1 --runs 1000 --keep-going --without skew,peer
 gleam run -m sim/swarm -- --seed 1 --runs 200 --double   # determinism campaign
+gleam run -m sim/swarm -- --seed 1 --runs 1000 --focus intro # two ops in three are ADR-017's
 gleam run -m sim/replay -- <seed hex>               # every event and log line
 ```
+
+**Set `ERL_FLAGS="+P 8192"` for anything longer than one seed.** `make test`,
+`make test-sim` and `make check-sim` set it. A bare `gleam` does not. Quiescence
+reads `erlang:processes()` twice a step, and that scans the whole process
+table. OTP 29's default table has 1,048,576 slots, and scanning it took 0.55
+ms a time, which was over 80% of a run. With 8,192 slots it takes a few
+microseconds. The corpus then runs about 15 times faster, and every snapshot
+is identical. One scheduler for each VM (`+S 1:1`) is as fast as sixteen when
+four campaigns run side by side.
+
+`--focus intro` only changes how op bytes are drawn. It scripts nothing. At
+the end, the swarm prints what the campaign covered (`covered ...`), how
+many of its seeds were different, and how many steps and how much time ran.
 
 `--from N` starts at run index N of the generator, so a campaign shards over
 several VMs (`erl ... -eval "'sim@@main':run('sim@swarm')" -extra ...`). Long
@@ -233,15 +293,29 @@ commands):
 - the same function prunes every row: two misheard runs,
   `failure_counted` and `failures_kept`.
 
+## Published-name mutants
+
+`docs/architecture/sim.md` has a table of 28 production mutants, with what
+caught each one. On generator seeds that had not been used before, the
+unscripted focused swarm finds 26 of them within 600 seeds, and the
+unfocused one finds 18 within 300. The fixed seeds find all 28. The focused
+swarm misses a limit of 1,000 proofs, and a sweep that expires approved
+requests.
+
 ## Known gaps
 
+- Published names (ADR-017): `docs/architecture/sim.md` lists what is not
+  driven or reached. The main gaps are network lookups and their gate, the
+  web origin, two different mailboxes, the end of the key overlap, and the
+  deletion of old sent requests.
 - Not driven: the Tor carrier (`tor: None`; the dialer is overridden), the
   local API socket and CLI, mist, `node.stop`'s lock wait (the runner kills
-  the supervisor itself), the sweeper's expiry of envelopes (virtual time
-  never reaches retention).
-- Pairing by ticket (ADR-009) is driven only as a spoken code's hand-off:
-  `invite_code` stores the blob and `accept_code` fetches it. No op pairs
-  by `invite create --ticket` alone.
+  the supervisor itself), the sweeper's expiry of message envelopes (a run
+  never reaches their retention).
+- Pairing by ticket (ADR-009) is driven only as a spoken code's or a
+  published name's hand-off: `invite_code` or the intro sender stores the
+  blob, and `accept_code` or the redeemer fetches it. No op pairs by
+  `invite create --ticket` alone.
 - Spoken codes (ADR-016): the runner hands a code across only to the other
   daemon's own mailbox (no `--rendezvous`); a byzantine mailbox can
   corrupt, truncate or replace one answer but cannot serve two different

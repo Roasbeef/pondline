@@ -4,6 +4,7 @@
 //// ```text
 //// supervisor (rest_for_one)
 //// ├── lock          the state directory's ownership lock
+//// ├── lookups       counts the name lookups that are running
 //// ├── status        Tor and mailbox observations
 //// ├── events        subscribers for adapter wake
 //// ├── carrier       the Tor sidecar and the onion dialer (state machine)
@@ -11,13 +12,22 @@
 //// ├── scheduler     sends committed outbox rows (actor, runs of sends)
 //// ├── provisioner   creates committed queues at the mailbox (state machine)
 //// ├── fetch_manager one fetcher per live inbound queue (actor; each fetcher
-//// │                 is a state machine linked to it)
+//// │                 is a state machine linked to it), and one intro fetcher
+//// │                 per published name (ADR-017)
+//// ├── name_keeper   tells the mailbox what each published name should hold
+//// ├── redeemer      redeems approved intro requests (actor, runs)
+//// ├── solver        does all the hashing for proofs of work
+//// ├── intro_sender  sends requests to published names (actor, runs)
 //// └── pairing       owns each inviter's spoken-code run (actor, ADR-016)
 //// ```
 ////
 //// The pairing registry is last so that its restart touches nothing else;
 //// a run it held is lost with it and its slot is left to the mailbox's
 //// expiry. It runs offline too, where the code calls fail at the mailbox.
+////
+//// The lookup gate is near the front for a different reason. Lookups run in
+//// their callers' processes, which a restarted worker does not end, so the
+//// count of them must not be reset when the engine or a worker restarts.
 ////
 //// The order is the dependency order and the supervisor is `rest_for_one`:
 //// a crash of the engine restarts the three workers that call it, and a
@@ -38,7 +48,8 @@
 //// ## Starting
 ////
 //// `start` checks what can be checked without a process (the mailbox is
-//// admitted by the carrier policy, the provisioning capability file reads),
+//// admitted by the carrier policy, the provisioning capability file reads,
+//// and `name_resolver` can use the lookup settings),
 //// prepares the state directory with its modes (`0700` directory, `0600`
 //// files), then starts the tree. A second daemon on the same directory is
 //// refused by the lock. `start_offline` is the same tree without the three
@@ -62,7 +73,8 @@
 ////
 //// ## Flow
 ////
-//// 1. `start` calls `check_config`, `prepare_directory` and `launch`.
+//// 1. `start` calls `check_config`, `name_resolver`, `prepare_directory` and
+////    `launch`.
 //// 2. `launch` builds the children and starts the supervisor.
 //// 3. `route_notice` turns the engine's notices into nudges.
 //// 4. `stop` ends the tree and waits for the lock to be released.
@@ -76,11 +88,18 @@ import daemon/config.{type Config}
 import daemon/engine
 import daemon/events
 import daemon/fetch_manager
+import daemon/intro_sender
 import daemon/lock
+import daemon/lookups
 import daemon/mail
+import daemon/name_keeper
 import daemon/pairing
+import daemon/postage
 import daemon/provisioner
+import daemon/redeemer
+import daemon/resolver
 import daemon/scheduler
+import daemon/solver
 import daemon/status
 import daemon/store
 import daemon/transport
@@ -124,6 +143,9 @@ pub type StartError {
   /// The provisioning capability file is missing or not 32 bytes.
   BadProvisioning
 
+  /// The settings for looking up names cannot be used.
+  BadLookupSettings(error: resolver.ConfigError)
+
   /// A process of the tree failed to start: the database, the Tor sidecar or
   /// the supervisor.
   StartupFailed
@@ -132,6 +154,8 @@ pub type StartError {
 /// The names of the tree's processes.
 type Names {
   Names(
+    lookups: process.Name(lookups.Message),
+    solver: process.Name(solver.Message),
     status: process.Name(status.Message),
     events: process.Name(events.Message(api.Event)),
     carrier: process.Name(carrier.Message),
@@ -139,6 +163,9 @@ type Names {
     scheduler: process.Name(scheduler.Message),
     provisioner: process.Name(provisioner.Message),
     fetch_manager: process.Name(fetch_manager.Message),
+    name_keeper: process.Name(name_keeper.Message),
+    redeemer: process.Name(redeemer.Message),
+    intro_sender: process.Name(intro_sender.Message),
     pairing: process.Name(pairing.Message),
   )
 }
@@ -173,12 +200,50 @@ fn start_with(
   network: Network,
 ) -> Result(api.Daemon, StartError) {
   use provision <- result.try(check_config(config))
+
+  // The names come first, because the resolver asks the carrier for the
+  // sidecar by its name. Nothing is asked until a name is looked up.
+  let names = fresh_names()
+  use found <- result.try(
+    name_resolver(config, names)
+    |> result.map_error(BadLookupSettings),
+  )
+
   use Nil <- result.try(prepare_directory(config))
   use Nil <- result.try(probe(config))
-  use daemon <- result.try(launch(config, network, provision))
+  use daemon <- result.try(launch(config, network, provision, names, found))
 
   log.info("node", "started", [])
   Ok(daemon)
+}
+
+/// The resolver the operator's settings describe, or why there cannot be
+/// one. A test's `adjust_resolver` may replace anything but the choice
+/// about exit streams. The sidecar is given that choice from the same
+/// field, so the two cannot differ.
+fn name_resolver(
+  config: Config,
+  names: Names,
+) -> Result(resolver.Config, resolver.ConfigError) {
+  let carried = address(config, names.carrier, "resolver", "carrier")
+  let settings = config.lookups
+
+  // The certificate file is not read here. Only the optional web path
+  // needs it, and that fails by itself when the file is missing.
+  use built <- result.map(resolver.new(
+    fn() { carrier.sidecar(carried) },
+    config.clock,
+    settings.exit_streams,
+    settings.resolvers,
+    settings.web_roots,
+  ))
+
+  // Production changes nothing.
+  case config.adjust_resolver {
+    None -> built
+    Some(adjust) ->
+      resolver.Config(..adjust(built), exit_streams: settings.exit_streams)
+  }
 }
 
 /// Checks what needs no process: the mailbox against the carrier policy and
@@ -281,23 +346,33 @@ fn private_file(path: String) -> Result(Nil, StartError) {
   |> result.replace_error(StateDirUnusable)
 }
 
+/// A fresh name for every process of one tree.
+fn fresh_names() -> Names {
+  Names(
+    lookups: process.new_name("daemon_lookups"),
+    solver: process.new_name("daemon_solver"),
+    status: process.new_name("daemon_status"),
+    events: process.new_name("daemon_events"),
+    carrier: process.new_name("daemon_carrier"),
+    engine: process.new_name("daemon_engine"),
+    scheduler: process.new_name("daemon_scheduler"),
+    provisioner: process.new_name("daemon_provisioner"),
+    fetch_manager: process.new_name("daemon_fetch_manager"),
+    name_keeper: process.new_name("daemon_name_keeper"),
+    redeemer: process.new_name("daemon_redeemer"),
+    intro_sender: process.new_name("daemon_intro_sender"),
+    pairing: process.new_name("daemon_pairing"),
+  )
+}
+
 /// Builds the children and starts the supervisor.
 fn launch(
   config: Config,
   network: Network,
   provision: capability.Capability(capability.Provision),
+  names: Names,
+  found: resolver.Config,
 ) -> Result(api.Daemon, StartError) {
-  let names =
-    Names(
-      status: process.new_name("daemon_status"),
-      events: process.new_name("daemon_events"),
-      carrier: process.new_name("daemon_carrier"),
-      engine: process.new_name("daemon_engine"),
-      scheduler: process.new_name("daemon_scheduler"),
-      provisioner: process.new_name("daemon_provisioner"),
-      fetch_manager: process.new_name("daemon_fetch_manager"),
-      pairing: process.new_name("daemon_pairing"),
-    )
   let directory = config.state_dir
   let dialer = network_dialer(config, names)
   let notices = notice_routes(config, names)
@@ -312,10 +387,16 @@ fn launch(
       let sched = address(config, names.scheduler, "carrier", "scheduler")
       let fetch =
         address(config, names.fetch_manager, "carrier", "fetch_manager")
+      let keeper = address(config, names.name_keeper, "carrier", "name_keeper")
+      let redeem = address(config, names.redeemer, "carrier", "redeemer")
+      let send = address(config, names.intro_sender, "carrier", "intro_sender")
       fn() {
         provisioner.nudge(prov)
         scheduler.nudge(sched)
         fetch_manager.nudge(fetch)
+        name_keeper.nudge(keeper)
+        redeemer.reconnected(redeem)
+        intro_sender.reconnected(send)
       }
     }
   }
@@ -323,6 +404,7 @@ fn launch(
   let base =
     static_supervisor.new(static_supervisor.RestForOne)
     |> static_supervisor.add(lock.supervised(directory <> "/" <> lock_file))
+    |> static_supervisor.add(lookups.supervised(names.lookups))
     |> static_supervisor.add(status.supervised(names.status, tor_status(config)))
     |> static_supervisor.add(events.supervised(names.events))
     |> static_supervisor.add(carrier.supervised(
@@ -331,6 +413,7 @@ fn launch(
       on_bootstrapped,
       config.tor,
       directory,
+      config.lookups.exit_streams,
       config.timer,
     ))
     |> static_supervisor.add(engine.supervised(
@@ -382,6 +465,42 @@ fn launch(
           dialer:,
           engine: address(config, names.engine, "fetch_manager", "engine"),
           status: address(config, names.status, "fetch_manager", "status"),
+          suite: config.suite,
+          timer: config.timer,
+        ),
+      ))
+      |> static_supervisor.add(name_keeper.supervised(
+        names.name_keeper,
+        name_keeper.Config(
+          dialer:,
+          engine: address(config, names.engine, "name_keeper", "engine"),
+          status: address(config, names.status, "name_keeper", "status"),
+          provision:,
+          now: config.poll_clock.now,
+          timer: config.timer,
+        ),
+      ))
+      |> static_supervisor.add(redeemer.supervised(
+        names.redeemer,
+        redeemer.Config(
+          dialer:,
+          engine: address(config, names.engine, "redeemer", "engine"),
+          suite: config.suite,
+          now: config.poll_clock.now,
+          timer: config.timer,
+        ),
+      ))
+      |> static_supervisor.add(solver.supervised(names.solver))
+      |> static_supervisor.add(intro_sender.supervised(
+        names.intro_sender,
+        intro_sender.Config(
+          dialer:,
+          engine: address(config, names.engine, "intro_sender", "engine"),
+          solver: address(config, names.solver, "intro_sender", "solver"),
+          suite: config.suite,
+          postage: postage.default_policy(),
+          clock: config.clock,
+          now: config.poll_clock.now,
           timer: config.timer,
         ),
       ))
@@ -416,6 +535,10 @@ fn launch(
         dialer,
         address(config, names.pairing, "api", "pairing"),
         rendezvous,
+        api.Lookups(
+          resolver: found,
+          gate: address(config, names.lookups, "api", "lookups"),
+        ),
       ))
 
     Error(_) -> Error(classify_failure(directory))
@@ -446,6 +569,9 @@ type Routes {
     provisioner: mail.Handle(provisioner.Message),
     events: mail.Handle(events.Message(api.Event)),
     fetch_manager: mail.Handle(fetch_manager.Message),
+    name_keeper: mail.Handle(name_keeper.Message),
+    redeemer: mail.Handle(redeemer.Message),
+    intro_sender: mail.Handle(intro_sender.Message),
   )
 }
 
@@ -461,6 +587,9 @@ fn notice_routes(config: Config, names: Names) -> Routes {
       "engine",
       "fetch_manager",
     ),
+    name_keeper: address(config, names.name_keeper, "engine", "name_keeper"),
+    redeemer: address(config, names.redeemer, "engine", "redeemer"),
+    intro_sender: address(config, names.intro_sender, "engine", "intro_sender"),
   )
 }
 
@@ -513,6 +642,9 @@ fn route_notice(routes: Routes, notice: engine.Notice) -> Nil {
       events.publish(routes.events, api.ContactChanged(contact))
 
     engine.Topology -> fetch_manager.nudge(routes.fetch_manager)
+    engine.NamesChanged -> name_keeper.nudge(routes.name_keeper)
+    engine.IntroApproved -> redeemer.nudge(routes.redeemer)
+    engine.IntroSending -> intro_sender.nudge(routes.intro_sender)
   }
 }
 

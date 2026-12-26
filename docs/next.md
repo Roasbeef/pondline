@@ -6,19 +6,30 @@ so nobody re-litigates them, what is deliberately left open, and how to
 verify a change. Rewrite it when you finish a body of work.
 
 It is deliberately not a history; the git log and the commit bodies carry
-how each change was reviewed. This edition was written 2026-11-29, after
-PR #11 (spoken pairing codes, ADR-016, and the named intro endpoint
-decision, ADR-017) merged into `main` as `5cb3f96`. It positions the next
-body of work: building ADR-017, Roasbeef/pondline#9.
+how each change was reviewed. This edition was written 2026-11-30 on the
+branch `named-intro-endpoints`, baselined against its commit `3971e2f`. It
+builds ADR-017 (Roasbeef/pondline#9) on `main` at `0bd4466`. The state of
+the tree and what is next were checked again. Older rulings were kept.
+
+The previous edition is wrong in these places now. ADR-017 is built, and
+not just decided. Its step for `make release-smoke` can't be done as
+written, and ADR-017's last addendum says why. The TLA+, ProVerif and
+simulation seed counts grew. The simulation's tests no longer take 106 s.
 
 ---
 
 ## Where the tree is
 
-`make check` and `make release-smoke` exit 0 on Gleam 1.19.2. `make formal` runs
-Lean, P, TLC and ProVerif; each check last passed on the code it models. The
-P and TLA+ checks were rerun after the spoken-code failure count changed
-(ADR-016, addendum of 2026-11-28); the P check takes about 20 minutes now.
+On this branch, `make check`, `make release` and `make release-smoke`
+passed on macOS arm64 at `3971e2f`, with a newly built sidecar. Only this
+file and ADR-017's status line change after that. The tests that need the
+live network were not part of those runs. The branch is PR 15, and its checks on
+GitHub are the record of its Linux and macOS runs.
+`main` at `0bd4466` is green (CI run 46338318529).
+
+TLA+ last ran in full at `b49c477`, and ProVerif at `103f5c1`. ProVerif has
+not run since the sealed-deadline fix (`4b19cad`). This branch did not
+change the P model.
 
 | Body of work | Where it stands |
 | --- | --- |
@@ -28,28 +39,65 @@ P and TLA+ checks were rerun after the spoken-code failure count changed
 | Daemon (`packages/daemon`) | Engine, scheduler, fetchers, provisioner, carrier, local API, CLI. ADRs 006, 008, 009, 010, 011. |
 | Logging (`packages/telemetry`) | Typed logfmt over `logger`; OTP's reports are rebuilt from their shape; send payloads and invitation files travel as `Secret` (ADR-012). |
 | Tor (`packages/tor`, `native/pondline-tor`) | Arti sidecar over an Erlang port (ADR-001). |
-| Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay, spoken-code pairings under faults (29 corpus seeds). Judged; see item 1 below and `docs/architecture/sim.md`. |
+| Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay, spoken-code pairings and requests to published names under faults (29 general and 30 named-intro corpus seeds). Judged; see item 3 below and `docs/architecture/sim.md`. |
 | Packaging | Self-contained release, install, dist, `pondline-update` and CI/release workflows (ADR-003). macOS arm64 and Linux x86_64 built and smoke-tested. |
-| Formal (`docs/formal/README.md`) | Lean, P (delivery and the spoken-code rendezvous), TLA+ (39 configurations, 21 of them the rendezvous) and ProVerif (58 rows, 28 of them the spoken-code exchange). Mutants fail as expected in each. |
+| Formal (`docs/formal/README.md`) | Lean, P (delivery and the spoken-code rendezvous), TLA+ (131 configurations, 92 of them named intro endpoints) and ProVerif (74 rows, 28 of them the spoken-code exchange). Mutants fail as expected in each. |
 | Spoken pairing codes (ADR-016) | `invite create --code` and `invite accept --code`: a six-digit nameplate and three words, the password of the CPaceOQUAKE hybrid PAKE, run over a rendezvous slot at the inviter's mailbox, handing off a ticket. Merged; unreviewed by an outside cryptographer, so not recommended. See "Spoken pairing codes" below. |
-| Named intro endpoints (ADR-017) | Decided, nothing built. Item 1 of "What to do next". |
+| Named intro endpoints (ADR-017) | Built on this branch, with proof of work as the only postage. Not merged, not released, and never tried end to end over live Tor. See item 1 of "What to do next". Not recommended until an outside cryptographer has reviewed it and paid postage exists. |
 | Docs | Every package has an architecture `README.md`; `docs/architecture/system.md` covers the whole. The top README and `docs/quickstart.md` are for outside readers. |
 
 ## In flight
 
-Nothing. PR #11 merged with CI green except the bare Ubuntu 24.04
-release-smoke step, which failed twice because `apt-get update` could not
-reach `archive.ubuntu.com` (an outage, not the branch). It has cleared:
-`main` at `6b6c326` is green on every job (CI run 46247403993, and the
-Pages build).
+**Named intro endpoints are PR 15**, from the branch
+`wip/project-thread-bzj010`. It holds the local branch
+`named-intro-endpoints` unchanged up to `0550c15`, and then a first pass
+over the commands: bare names, `intros_waiting` in health, and the guide in
+`docs/names.md`. One independent review of the whole branch, up to
+`6fe3c84`, reported nothing severe, and its real findings are fixed or
+listed below. It did not cover the seal, the formal models, the simulation
+or the rotation of a name's key.
 
-Branch `dst-depth` is unmerged, unreviewed and still uses the old name: 14 commits
-of harness fixes and uncommitted doc edits, with its campaign logs in a session
-scratch directory. Its first recall run found 6 of 10, and its mutation labels
-contradict their own results, so read those numbers as unverified. Merge `main`
-into it before going on; item 2 below is what it is working towards. The
-branch `formal/rendezvous-p-model-wip` on the remote is superseded by PR #11
-and can be deleted by the owner.
+Branch `dst-depth` is local, unmerged and unreviewed, and still uses the old
+name. It is 14 commits of harness fixes, and its tip is `3ae1bd4`. Its
+worktree's record points to the old `reedwire` path, so git can't use that
+worktree as it is. An earlier edition said that it held uncommitted doc
+edits and that its campaign logs were in a session's scratch directory.
+Neither was checked again. **Look in `.worktrees/dst-depth` before pruning or
+removing anything.** Its first recall run found 6 of 10, and its mutation
+labels contradict their own results, so treat those numbers as unverified.
+Merge `main` into it before going on; item 3 below is what it is working
+towards. The remote branch `formal/rendezvous-p-model-wip` is superseded by
+PR #11, and the owner can delete it.
+
+## Named intro endpoints: state and follow-ups
+
+ADR-017 and its addendum are the decision, with a section for what each
+part established. The packages' `CLAUDE.md` files, `docs/formal/` and
+`docs/architecture/sim.md` say what is built and how it is tested. Pairing
+by name is tested end to end in process, with a test DNS root, by the
+daemon's tests and the simulation. The packaged program is tested only for
+refusals: `make release-smoke` checks that it refuses loopback mailboxes and
+a chain from an untrusted root. The TLA+ model found that a contact could be
+made after the request's sealed deadline. That is fixed and has a test.
+
+**Assumed, and why it is not recommended yet.** No outside cryptographer has
+read the seal (crypto profile §13) or the DNSSEC verifier. Proof of work
+doesn't stop someone from filling a queue's slots. Paid postage isn't built.
+
+**Follow-ups, none started.**
+
+- `name show` can't warn about a TTL that is too long until `chain.verify`
+  returns the verified `original_ttl`.
+- The release ships no CA certificates, so the web fallback works only with
+  `--web-roots FILE`. Shipping them needs a choice of source and the
+  owner's approval.
+- Closing a contact doesn't delete its mailbox queue.
+- If the mailbox refuses a name's queue or key, for example because it is
+  an older version or the grant is used up, only the log says so. `name
+  show` says `publishing` while the daemon keeps trying.
+- In the live run, watch for a resolver that closes its connection after
+  one answer. All of a chain's queries use one connection, so that fails
+  the attempt with that resolver.
 
 ## Spoken pairing codes: state and follow-ups
 
@@ -88,112 +136,46 @@ single-use code. No outside cryptographer has read any of it.
   spends that code.
 - The Elligator 2 map and Kemeleon run on BEAM bignums. A native helper,
   beside the Tor sidecar, is the remedy if review asks; it needs its own ADR.
-- The simulation's stricter idle check made `packages/sim`'s tests about
-  seven times slower (14 s to 106 s). Registered processes plus the run's
-  own would be about 20 % cheaper if campaigns need it.
+- The simulation's idle check reads the VM's whole process table. Its tests
+  run with a smaller table (`+P 8192`, in the Makefile), and with
+  telemetry's they take about 38 s. A campaign run by hand needs the same
+  `ERL_FLAGS`.
 
 ## What to do next
 
 In order.
 
-### 1. Build named intro endpoints (ADR-017, Roasbeef/pondline#9)
+### 1. Finish named intro endpoints (ADR-017, Roasbeef/pondline#9)
 
-An operator who opts in publishes `agents@example.com`. A stranger's daemon
-resolves it to an intro endpoint (a mailbox onion, an intro queue, and a
-hybrid X25519 + ML-KEM-1024 intro key), mints its own one-use ticket as
-`invite create --ticket` does, and appends the ticket, a deadline and a
-description sealed to the intro key, paying postage. The named daemon's
-operator approves, and only then does it redeem the ticket, as joiner, on
-the existing ticket path. Read ADR-017 whole before starting: its Decision
-section is the specification until the spec is amended, and its Security
-analysis says what each piece is for.
-
-**The order is fixed by "Where decisions live": ADR, then crypto profile
-and spec, then code.** Each step below has an exit; do not start a code
-slice whose profile or spec text has not landed.
-
-1. **Settle ADR-017's open questions that block code**, as an addendum
-   inside it: the limits (pending requests per intro queue, appends per
-   hour per name, the key rotation overlap's floor, with the reasoning
-   beside each as ADR-016's table has it), the proof-of-work function and
-   how the mailbox advertises difficulty without becoming an amplifier,
-   and the well-known document's schema (and whether it carries the RFC
-   9102 chain too). Payer privacy and name-to-rendezvous stay deferred.
-   *Exit:* the addendum is merged and the limits have names that
-   `core/limits` will take.
-2. **Amend the crypto profile (§13) for the sealed box.** PQXDH's HKDF does
-   not bind the KEM ciphertext or the recipient key, so the seal's combiner
-   must be X-Wing-shaped at the ML-KEM-1024 level: the shared secret binds
-   both ciphertexts and the recipient's public keys. Write it byte for
-   byte, with test vectors generated by an independent script, and say
-   what the seal does not give (no sender authentication; a stolen intro
-   key opens pending requests). *Exit:* the profile text and vectors are
-   merged.
-3. **Extend the ProVerif model** (`formal/crypto`, `docs/formal/crypto.md`)
-   with the seal and the request flow. ADR-017 argues, and the model must
-   check, that a completed pairing shows the requester reached the intro
-   key's holder, and that the sealed ticket stays secret while the intro
-   key does. Broken variants (an unbound ciphertext, a leaked intro key)
-   must each yield their attack; a row that cannot fail does not count.
-   *Exit:* the new rows pass and every variant fails.
-4. **Amend the spec**, as ADR-017's Consequences list: §4.1 (a name
-   resolves to a place to ask, never to an invitation), §4.3 (the named
-   party is the joiner and approves before redeeming), §6.1 and §6.2
-   (resolution is not a mailbox operation; the intro queue and its
-   requests), §2.3 and §11.2 (what the intro mailbox sees), §11.3 (the
-   limits), Appendix A.1 (an `Append` admitted by postage without a
-   capability).
-5. **Tor exit streams, behind their own gate.** The sidecar today accepts
-   only `CONNECT <v3>.onion` (`native/pondline-tor/src/connect.rs`,
-   `is_v3_onion`). Name resolution needs a separate exit-circuit command,
-   isolated from every mailbox circuit group, usable only by the resolver.
-   That widens ADR-001's sidecar contract, so it needs an addendum there
-   first. Spike: whether OTP `ssl` runs over the stream the sidecar hands
-   back (needed for DNS over HTTPS and the well-known fallback), and which
-   certificate store the release carries.
-6. **Code slices**, each with its tests, its mutants and its package docs:
-   - `core`: the name record codec (the TXT fields: version, onion, queue
-     id, SHA-256 of the intro key) and the per-name pin; the intro request
-     and its seal over the `Suite`; the intro queue requests and their
-     codec; the named party's state machine (pending, approved, redeemed,
-     expired); the limits. All pure, all total decoders.
-   - **The DNSSEC verifier**: an RFC 9102 chain checked against the root
-     trust anchor in the release, RFC 4034 canonical ordering, RSA/SHA-256,
-     ECDSA P-256 and Ed25519 through OTP's `crypto`, signature validity
-     windows against the injected clock. It is new code no outside reader
-     has seen, so test it against captured real chains (signed and
-     tampered), the RFCs' examples and Wycheproof's signature vectors.
-     Where the pure parts live (`core`) and where the signature checks
-     enter (the `Suite`) follows the existing split.
-   - `mailbox`: the intro queue (an append mode admitted by postage with no
-     capability), the public key document, the per-name limits, and
-     postage: L402 where Appendix A.1 places it, or proof of work. A new
-     migration.
-   - `daemon`: resolution over exit circuits (chain first, well-known
-     fallback, unsigned refused), the pin and its change warning, the
-     request flow for the stranger, the pending list and approval for the
-     named party, redemption through `accept_ticket`, and the CLI and
-     local API (`pondline name publish|show`, `pondline intro request
-     <name>`, `pondline intro list|approve|decline`; names to be settled
-     in the addendum). Secrets stay out of argv and logs as elsewhere.
-   - `sim`: an intro request run through the real daemons and mailbox
-     under faults; the oracle checks that nothing redeems before approval
-     and that a request past its deadline is never redeemed.
-   - `scripts/release-smoke.sh`: a named pairing over loopback with a
-     fixture chain, so the shipped bundle proves the path.
-7. **Formal, beyond ProVerif.** Consider a P or TLA+ model of the intro
-   queue's admission and limits and the named party's approve-then-redeem
-   ordering under crashes, as the rendezvous got; it found a real bug
-   there.
+1. **Land the branch.** Once the owner agrees, push it and open a PR to
+   `main`. CI's macOS and Linux jobs both
+   run the new smoke step. *Exit:* the PR is merged with every job green.
+2. **Pair by name for real, once.** Use the packaged release, Tor, and a
+   domain that the owner controls and that is signed with DNSSEC. Resolve
+   the name over exit streams and not from a chain file, then request,
+   approve, and send a message each way. If the web fallback will be
+   offered, try it too. *Exit:* what was run and what happened is recorded
+   in ADR-017. No release includes names before that.
+3. **Get an outside review** of the seal and the DNSSEC verifier, together
+   with ADR-016's. *Exit:* its findings are recorded in those ADRs. Until
+   then neither feature is recommended.
 
 *Cut:* no hold invoices or refunds (ADR-017 rejects them for v1), no
 name-to-rendezvous for spoken codes, no anonymous payment credentials, no
-DANE. *Exit for the whole item:* a stranger pairs with a named daemon end
-to end in `make release-smoke` and in the simulation; `make check` and the
-formal checks pass; the outside review question is recorded beside
-ADR-016's, since this is new cryptography too.
+DANE.
 
-### 2. Make the swarm exercise what it claims
+### 2. Paid postage for named intro endpoints
+
+Optional L402 and MPP postage, through [Stoa](https://github.com/Roasbeef/stoa),
+behind the postage interface that ADR-017 set. **Its own ADR comes first.**
+"Adding the paid methods needs its own ADR" in ADR-017 lists what it must
+cover. It must also check its real formats against `max_intro_offer_bytes`
+and `max_intro_admission_bytes`. *Exit:* a paid admission passes end to end
+on regtest, and proof of work still works with no Lightning node. *Cut:* no
+payment without the operator's policy, and no invoice made in
+`GetIntroKey`.
+
+### 3. Make the swarm exercise what it claims
 
 `docs/review/2026-11-02-dst-harness-review.md` has the findings, and
 `docs/architecture/sim.md` the measurements (recall 7 of 10, core mutation 29
@@ -209,7 +191,7 @@ into the arch doc. *Cut:* no driving of the real carrier or mist in the swarm,
 and no nightly job. Expect new production bugs; triage each as production,
 harness or policy.
 
-### 3. Close the core test gaps
+### 4. Close the core test gaps
 
 The survivors name them: the `<=` limits on payload, description and
 content type (R-class refusal exactly at a limit passes), the receipt in
@@ -217,7 +199,7 @@ content type (R-class refusal exactly at a limit passes), the receipt in
 deadline, `recognise_retry`, `check_names`. Note that 18 of 62 written
 mutants were cut unrun. **Exit:** those mutants die in `packages/core`.
 
-### 4. Rewrite this file
+### 5. Rewrite this file
 
 At the end of each body of work, and as each step of item 1 lands: a
 session can end at any point, so record what landed and what is next
@@ -265,6 +247,15 @@ the stranger who asks brings its own ticket, sealed to a hybrid intro key;
 the record is a DNSSEC-signed TXT verified from an RFC 9102 chain, with an
 HTTPS well-known fallback shown as such and unsigned DNS refused; admission
 is postage (L402 or proof of work), never approval** (ADR-017).
+**Every change to a pinned record needs the operator to type its identifier,
+and the web origin needs permission for each request** (ADR-017, addendum).
+**No contact is made after a request's sealed deadline, and a copy that is
+not timely keeps nothing, even as a repeat** (ADR-017, addendum). Don't
+"fix" the second by keeping the locator longer. A stranger chooses that
+deadline.
+**`make release-smoke` checks refusals for names and never pairs by name,
+because no release setting may change the trusted root** (ADR-017,
+addendum).
 **The license is MIT, and security reports go through GitHub's private reporting**
 (`LICENSE`, `SECURITY.md`).
 **One agent per daemon, a per-pairing message budget, a plaintext audit log, HTTP
@@ -296,6 +287,15 @@ None of these is unfinished work somebody forgot.
 - **Release signing and `linux-aarch64`.** `darwin-arm64` and `linux-x86_64`
   ship self-contained bundles on GitHub Releases (`v0.1.1`), without code
   signing, notarization, or `linux-aarch64` yet.
+- **A failed `Accept` isn't reported.** It is tried for seven days. If it
+  still fails, or is refused for good, the inviter shows `active` while the
+  joiner stays `awaiting_accept` with no trouble, because its `Hello`
+  arrived. It is older than ADR-017.
+- **A failed row may have been delivered.** The scheduler fails a row whose
+  deadline passes, even if its append arrived and only the answer was lost.
+  A receipt from the peer corrects a message's state. For a `Hello`, the
+  contact says `trouble=hello_failed` and is never closed for it, because an
+  answer can still make it active.
 - **Known operational gaps.** `raise_budget` is relative, so retrying it after a
   lost answer doubles the grant (ADR-011); `incidents` and `attempts` rows are never
   pruned (ADR-010); blobs have no `DeleteBlob` (ADR-009); cold Tor onion rendezvous budgets on `invite` and `ticket` calls match `provisioner` (`120 s`), while automated Tor CI stays opt-in (`PONDLINE_TOR_NETWORK=1`); a clock that jumps back stalls retries until it catches up
@@ -317,13 +317,19 @@ Hazards that have cost real time here:
 - **`gleam` on this machine's `PATH` may be Loom's older copy**, which now refuses
   the tree with a version error. Put `~/tools/gleam-1.19.2` first. Don't
   `brew upgrade gleam` casually: it also moves Erlang and OpenSSL for every project.
-- **`sim/swarm` exits 0 whatever it finds.** Read its census, until item 2 fixes it.
+- **`sim/swarm` exits 0 whatever it finds.** Read its census, until item 3 fixes it.
 - **A divergence in the corpus is a harness bug until shown otherwise.** The
   one seen on CI came from the idle probe (`sim_ffi:quiesce`), which now
   scans every process twice; a new process type, a dirty NIF or a seam that
   sends outside the runner's view is where to look next. Stress a seed with
   busy loops loading every core, and write the loop's output straight to a
   file: a `| tail` killed by `timeout` loses all of it.
+- **`make release-smoke` can use only files under `scripts/`.** The release
+  workflow copies only that directory into the container that runs it, so
+  a test file kept anywhere else breaks the release but not CI.
+- **Lint rule R6 doesn't check `gleam.toml` when the checkout's own path
+  contains `/src/`.** This one's does. Run lint again on a copy somewhere
+  else before relying on it.
 - **CI's bare Ubuntu step needs `archive.ubuntu.com`.** It failed twice on
   2026-11-29 for that reason alone; read the log before blaming the branch.
 - **`site/build.sh` needs a recent pandoc** (`--syntax-highlighting`); this

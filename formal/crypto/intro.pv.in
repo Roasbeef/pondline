@@ -1,0 +1,354 @@
+(* Pondline named intro requests (ADR-017, docs/crypto-profile-v1.md section
+ * 13), modelled from the profile's bytes before any code exists.
+ *
+ * A named daemon N holds an intro key, an X25519 pair and an ML-KEM-1024
+ * pair, and publishes only its hash in a name record. A requester Q
+ * resolves the name to (mailbox, queue, key_hash), fetches the IntroKey
+ * document from the intro mailbox, checks its hash, mints a ticket of its
+ * own (the secret K and a blob at Q's own mailbox, as in ticket.pv.in),
+ * seals {ticket, deadline, description} to the intro key and appends the
+ * request. N opens it, shows it to its operator, and on approval redeems the
+ * ticket exactly as a joiner does: GetBlob, open, Hello. Q's offer accepts
+ * the Hello.
+ *
+ *   resolve      Q:  name -> (key_hash)             trusted: DNSSEC or WebPKI
+ *   GetIntroKey  Q -> mailbox:  queue               the mailbox answers anything
+ *   PutBlob      Q -> its mailbox: locator, retrieve capability, blob
+ *   IntroAppend  Q -> mailbox:  request             the mailbox is the attacker
+ *   Fetch        N <- mailbox:  request             and so is the network
+ *   approval     N's operator, then GetBlob, then Hello
+ *
+ * The seal is profile section 13 byte for byte, with one symbol per KDF
+ * call that the profile spells as an Extract and an Expand:
+ *
+ *   ss_x   = X25519(e, x_pub)
+ *   ct, ss_m = Encaps(mlkem_ek)
+ *   PRK    = Extract("Pondline_IntroSeal_v1", ss_m || ss_x || E || ct || key_hash)
+ *   key    = Expand(PRK, "...IntroSealKey_v1")    (the key and nonce, one symbol)
+ *   ck     = Expand(PRK, "...IntroSealCommitment_v1")
+ *   header = version || kprefix(key_hash) || E || ct
+ *   request = header || HMAC(ck, plaintext) || AEAD(key, "...IntroRequest_v1" || header, plaintext)
+ *
+ * The attacker is the network and both mailboxes: it sees every message,
+ * answers GetIntroKey and GetBlob with anything, forges requests as any
+ * stranger may (the seal is anonymous by design), runs names of its own that
+ * honest requesters may contact, and may write any name record for them.
+ * It does not write the honest daemon's record: that is what the DNSSEC
+ * chain or the WebPKI origin vouches for (ADR-017, "How a record is
+ * trusted"), and what a name proves is outside this model.
+ *
+ * The Hello is abstracted as a value only a holder of the invitation can
+ * build. The invitation is the bundle of pairing.pv.in, whose public keys
+ * are known only to whoever opened the sealed blob; pairing.pv.in's Q5 with
+ * LEAK_INVITATION is exactly the statement that a holder of the invitation
+ * can pair and a non-holder cannot. Here the invitation is one fresh secret
+ * and the Hello a MAC under a key derived from it, so this model stops
+ * where that one starts, as ticket.pv.in does.
+ *
+ * Scenario macros (adversary capabilities):
+ *   BREAK_DH      the attacker computes any X25519 agreement from two public
+ *                 keys: a quantum adversary against the classical half.
+ *   BREAK_KEM     the attacker decapsulates any ML-KEM ciphertext made to a
+ *                 real key: the lattice half broken.
+ *   WEAK_KEM      the KEM is not ciphertext-binding: the attacker turns a
+ *                 ciphertext into a different one with the same shared
+ *                 secret under the same key.
+ *   LEAK_INTRO    N's intro private keys reach the attacker.
+ *
+ * Mutation macros (protocol defects, each checked for an attack):
+ *   UNBOUND_COMBINER  the extract omits ct and key_hash (PQXDH's HKDF
+ *                     input: ss_m || ss_x || E).
+ *   UNBOUND_AAD       the AEAD's associated data is the label alone: the
+ *                     header is not authenticated by the AEAD.
+ *   NO_HASH_CHECK     Q seals to whatever IntroKey the mailbox serves,
+ *                     without comparing its hash with the record's.
+ *   NO_APPROVAL       N redeems a request the moment it opens it.
+ *)
+
+set attacker = active.
+set ignoreTypes = false.
+
+type xsk.      (* X25519 secret *)
+type xpk_t.    (* X25519 public *)
+type kemsk.    (* ML-KEM-1024 decapsulation key *)
+type kempk_t.  (* ML-KEM-1024 encapsulation key *)
+type rand.     (* encapsulation randomness *)
+
+free c: channel.
+
+(* The name records are the one trusted channel: a table that honest
+ * daemons insert into and honest requesters read, with the attacker's own
+ * names added by a process below. N's approval queue is local state, a
+ * table the attacker cannot reach. *)
+table records(bitstring, bitstring).   (* name, key_hash *)
+table pending(bitstring, bitstring).   (* key_hash of the intro key, ticket secret *)
+table approved(bitstring, bitstring).
+
+const version: bitstring.
+const label_seal: bitstring.        (* Pondline_IntroSeal_v1 *)
+const label_sealkey: bitstring.     (* Pondline_IntroSealKey_v1 *)
+const label_sealcommit: bitstring.  (* Pondline_IntroSealCommitment_v1 *)
+const label_request: bitstring.     (* Pondline_IntroRequest_v1 *)
+const label_locator: bitstring.     (* Pondline_TicketLocator_v1 *)
+const label_capability: bitstring.  (* Pondline_TicketCapability_v1 *)
+const label_key: bitstring.         (* Pondline_TicketKey_v1 *)
+const label_commitment: bitstring.  (* Pondline_TicketCommitment_v1 *)
+const label_blob: bitstring.        (* Pondline_TicketBlob_v1 *)
+const label_hello: bitstring.       (* the Hello, from the invitation *)
+
+(* --------------------------------------------------------------- X25519 *)
+
+(* The oriented encoding of pairing.pv.in: an agreement is dhpk(L, R), L the
+ * public key on the requester's side and R the one on the named daemon's,
+ * computed from either secret. The requester's ephemeral key is always the
+ * left operand and the intro key always the right one, so no honest
+ * computation flips orientation. dhpk is private: the attacker reaches an
+ * agreement only through a secret it holds or through BREAK_DH. *)
+fun xpk(xsk): xpk_t.
+fun dhpk(xpk_t, xpk_t): bitstring [private].
+fun dhl(xsk, xpk_t): bitstring
+reduc forall a: xsk, y: xpk_t; dhl(a, y) = dhpk(xpk(a), y).
+fun dhr(xsk, xpk_t): bitstring
+reduc forall b: xsk, x: xpk_t; dhr(b, x) = dhpk(x, xpk(b)).
+
+#ifdef BREAK_DH
+fun breakdh(xpk_t, xpk_t): bitstring
+reduc forall x: xpk_t, y: xpk_t; breakdh(x, y) = dhpk(x, y).
+#endif
+
+(* ----------------------------------------------------------- ML-KEM-1024 *)
+
+fun kempk(kemsk): kempk_t.
+fun encap(kempk_t, rand): bitstring.   (* the ciphertext *)
+fun kemss(kempk_t, rand): bitstring.   (* the shared secret it carries *)
+
+(* Implicit rejection: a ciphertext that was not made to this key
+ * decapsulates to a value that depends on the secret key and the
+ * ciphertext, never to an error. *)
+fun implicit_reject(kemsk, bitstring): bitstring.
+
+#ifdef WEAK_KEM
+fun reencap(bitstring): bitstring.
+#endif
+
+fun decap(kemsk, bitstring): bitstring
+reduc forall k: kemsk, r: rand; decap(k, encap(kempk(k), r)) = kemss(kempk(k), r)
+#ifdef WEAK_KEM
+otherwise forall k: kemsk, r: rand; decap(k, reencap(encap(kempk(k), r))) = kemss(kempk(k), r)
+#endif
+otherwise forall k: kemsk, ct: bitstring; decap(k, ct) = implicit_reject(k, ct).
+
+#ifdef BREAK_KEM
+fun kembreak(kempk_t, bitstring): bitstring
+reduc forall k: kemsk, r: rand; kembreak(kempk(k), encap(kempk(k), r)) = kemss(kempk(k), r).
+#endif
+
+(* ------------------------------------------- hash, HKDF, HMAC and AEAD *)
+
+fun h(bitstring): bitstring.                          (* SHA-256 *)
+fun kprefix(bitstring): bitstring.                     (* key_hash[0:8] *)
+fun hextract(bitstring, bitstring): bitstring.         (* HKDF-Extract: salt, ikm *)
+fun hexpand(bitstring, bitstring): bitstring.          (* HKDF-Expand: prk, label *)
+fun kdf(bitstring, bitstring): bitstring.             (* the ticket's labelled derivation *)
+fun hmac(bitstring, bitstring): bitstring.
+
+fun aead(bitstring, bitstring, bitstring): bitstring.  (* key, aad, plaintext *)
+fun adec(bitstring, bitstring, bitstring): bitstring
+reduc forall k: bitstring, ad: bitstring, m: bitstring; adec(k, ad, aead(k, ad, m)) = m.
+
+(* IntroKey = version || x25519_public || mlkem1024_ek, a data constructor:
+ * anyone can assemble a document, including one that mixes an honest half
+ * with a half of its own. *)
+fun introkey(xpk_t, kempk_t): bitstring [data].
+
+(* The combiner's input, as profile section 13 fixes it. *)
+#ifdef UNBOUND_COMBINER
+#define COMBINE(ss_m, ss_x, E, ct, kh) hextract(label_seal, (ss_m, ss_x, E))
+#else
+#define COMBINE(ss_m, ss_x, E, ct, kh) hextract(label_seal, (ss_m, ss_x, E, ct, kh))
+#endif
+
+#ifdef UNBOUND_AAD
+#define REQ_AAD(header) label_request
+#else
+#define REQ_AAD(header) (label_request, header)
+#endif
+
+(* ----------------------------------------------------------------- events *)
+
+(* The named daemon made an intro key: its hash and the document. *)
+event NKey(bitstring, bitstring).
+(* Q sealed ticket secret K and a description to the key the record names
+ * (the record's hash), as the request bytes. *)
+event QSeals(bitstring, bitstring, bitstring, bitstring).
+(* Q sealed to the document it fetched, under the hash the record gave. *)
+event QSealsTo(bitstring, bitstring).
+(* N, holder of the intro key with this hash, opened a request carrying
+ * this ticket secret and description, from these bytes. *)
+event NOpened(bitstring, bitstring, bitstring, bitstring).
+(* N's operator approved the request for this ticket secret. *)
+event Approve(bitstring).
+(* N began redeeming the ticket, then built the Hello, under the intro key
+ * with this hash. *)
+event Redeem(bitstring).
+event NHello(bitstring, bitstring).
+(* Q's offer accepted a Hello for the ticket whose request went to the key
+ * with this hash. *)
+event QAcceptsHello(bitstring, bitstring).
+
+(* ---------------------------------------------------------------- queries *)
+
+(* S1 the sealed ticket secret stays secret from the network and both
+ * mailboxes, when it was sealed to an honest daemon's key. *)
+query k: bitstring, d: bitstring, rk: bitstring, req: bitstring, doc: bitstring;
+  event(QSeals(k, d, rk, req)) && event(NKey(rk, doc)) && attacker(k).
+
+(* S2 the same for the description. *)
+query k: bitstring, d: bitstring, rk: bitstring, req: bitstring, doc: bitstring;
+  event(QSeals(k, d, rk, req)) && event(NKey(rk, doc)) && attacker(d).
+
+(* A1 authentication of the reached party: if Q's offer accepts a Hello for
+ * a ticket it sealed to an honest daemon's key, that daemon built the
+ * Hello. *)
+query k: bitstring, rk: bitstring, doc: bitstring;
+  event(QAcceptsHello(k, rk)) && event(NKey(rk, doc)) ==> event(NHello(k, rk)).
+
+(* O1 no redemption before approval. *)
+query k: bitstring;
+  event(Redeem(k)) ==> event(Approve(k)).
+
+(* H1 a substituted IntroKey document is caught: Q seals only to the
+ * document the honest daemon made for the hash in the record. *)
+query rk: bitstring, doc: bitstring, doc2: bitstring;
+  event(QSealsTo(rk, doc)) && event(NKey(rk, doc2)) ==> doc = doc2.
+
+(* M1 a request that carries an honest ticket and opens at the honest
+ * daemon is the very bytes Q sealed: the request is not malleable. *)
+query k: bitstring, d: bitstring, d2: bitstring, rk: bitstring, req: bitstring, req2: bitstring;
+  event(NOpened(k, d, rk, req)) && event(QSeals(k, d2, rk, req2)) ==> req = req2.
+
+(* R1 sanity: a requester's offer accepts a Hello from an honest daemon.
+ * Reachable ("false"), so F is the expected letter; it shows that the
+ * seal, the opening, the approval and the redemption all run, so that no
+ * T above is vacuous. *)
+query k: bitstring, rk: bitstring, doc: bitstring;
+  event(QAcceptsHello(k, rk)) && event(NKey(rk, doc)).
+
+(* ----------------------------------------------------------------- Q *)
+
+let requester() =
+  (* The record, vouched for by DNSSEC or the web origin. *)
+  get records(nm, rk) in
+  (* GetIntroKey: the mailbox answers any document. *)
+  out(c, nm);
+  in(c, doc: bitstring);
+#ifndef NO_HASH_CHECK
+  if h(doc) = rk then
+#endif
+  let introkey(X, EK) = doc in
+  (* The ticket, as ticket.pv.in mints it, and its blob at Q's own mailbox. *)
+  new secret_k: bitstring;
+  new invitation: bitstring;
+  let locator = kdf(secret_k, label_locator) in
+  let retrieve = kdf(secret_k, label_capability) in
+  let key = kdf(secret_k, label_key) in
+  let commit_key = kdf(secret_k, label_commitment) in
+  let blob = (version, hmac(commit_key, invitation), aead(key, (label_blob, locator), invitation)) in
+  out(c, (locator, retrieve, blob));
+  (* The seal. *)
+  new description: bitstring;
+  new deadline: bitstring;
+  new e: xsk;
+  new r: rand;
+  let ss_x = dhl(e, X) in
+  let ct = encap(EK, r) in
+  let ss_m = kemss(EK, r) in
+  let ee = xpk(e) in
+  let prk = COMBINE(ss_m, ss_x, ee, ct, rk) in
+  let seal_key = hexpand(prk, label_sealkey) in
+  let seal_commit = hexpand(prk, label_sealcommit) in
+  let header = (version, kprefix(rk), ee, ct) in
+  let plaintext = (secret_k, deadline, description) in
+  let request = (header, hmac(seal_commit, plaintext),
+                 aead(seal_key, REQ_AAD(header), plaintext)) in
+  event QSeals(secret_k, description, rk, request);
+  event QSealsTo(rk, doc);
+  out(c, request);
+  (* Q's offer, once N redeems: it accepts a Hello built from the invitation. *)
+  in(c, (joiner: bitstring, tag: bitstring));
+  if tag = hmac(kdf(invitation, label_hello), joiner) then
+  event QAcceptsHello(secret_k, rk).
+
+(* ----------------------------------------------------------------- N *)
+
+(* Fetch, then open: the order of profile section 13. *)
+let open_requests(xs: xsk, ks: kemsk, rk: bitstring) =
+  in(c, request: bitstring);
+  let (header: bitstring, commitment: bitstring, sealed: bitstring) = request in
+  let (=version, =kprefix(rk), ee: xpk_t, ct: bitstring) = header in
+  let ss_x = dhr(xs, ee) in
+  let ss_m = decap(ks, ct) in
+  let prk = COMBINE(ss_m, ss_x, ee, ct, rk) in
+  let seal_key = hexpand(prk, label_sealkey) in
+  let seal_commit = hexpand(prk, label_sealcommit) in
+  let plaintext = adec(seal_key, REQ_AAD(header), sealed) in
+  if hmac(seal_commit, plaintext) = commitment then
+  let (secret_k: bitstring, deadline: bitstring, description: bitstring) = plaintext in
+  event NOpened(secret_k, description, rk, request);
+  insert pending(rk, secret_k)
+#ifdef NO_APPROVAL
+  ; insert approved(rk, secret_k)
+#endif
+  .
+
+(* The operator's decision, taken on the stored request. *)
+let approve(rk: bitstring) =
+  get pending(=rk, secret_k) in
+  event Approve(secret_k);
+  insert approved(rk, secret_k).
+
+(* Redemption is ADR-009's and ADR-013's, unchanged: GetBlob at the
+ * ticket's mailbox, open (AEAD first, then the commitment), Hello. *)
+let redeem(rk: bitstring) =
+  get approved(=rk, secret_k) in
+  event Redeem(secret_k);
+  let locator = kdf(secret_k, label_locator) in
+  let retrieve = kdf(secret_k, label_capability) in
+  let key = kdf(secret_k, label_key) in
+  let commit_key = kdf(secret_k, label_commitment) in
+  out(c, (locator, retrieve));
+  in(c, blob: bitstring);
+  let (=version, commitment: bitstring, sealed: bitstring) = blob in
+  let invitation = adec(key, (label_blob, locator), sealed) in
+  if hmac(commit_key, invitation) = commitment then
+  new joiner: bitstring;
+  event NHello(secret_k, rk);
+  out(c, (joiner, hmac(kdf(invitation, label_hello), joiner))).
+
+let named_daemon() =
+  new xs: xsk;
+  new ks: kemsk;
+  let doc = introkey(xpk(xs), kempk(ks)) in
+  let rk = h(doc) in
+  event NKey(rk, doc);
+  (* The record, and PutIntroKey: the document is public. *)
+  new nm: bitstring;
+  insert records(nm, rk);
+  out(c, (nm, doc));
+#ifdef LEAK_INTRO
+  out(c, (xs, ks));
+#endif
+  (!open_requests(xs, ks, rk)) | (!approve(rk)) | (!redeem(rk)).
+
+(* ----------------------------------------------------------- the rest *)
+
+(* A name the attacker runs, with any record it likes: honest requesters
+ * may contact it, and then the attacker is simply the named party. *)
+let attacker_name() =
+  in(c, rk: bitstring);
+  new nm: bitstring;
+  insert records(nm, rk);
+  out(c, nm).
+
+process
+  (!named_daemon()) | (!requester()) | (!attacker_name())

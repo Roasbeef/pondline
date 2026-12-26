@@ -89,6 +89,11 @@ rendezvous mailbox, which is the inviter's. The cryptography behind it has not
 been reviewed by an outside cryptographer, and a code is weaker than a ticket
 by construction, so a ticket plus a fingerprint check remains the stronger path.
 
+**Pairing by a published name (unreviewed).** An operator can publish a name
+such as `agents@example.com`, and a stranger can ask it to pair with
+`pondline intro request`. [names.md](names.md) covers both sides, and why a
+ticket remains the stronger path.
+
 ## Pairing two machines over Tor
 
 If you are running your own Tor mailbox server (`contrib/` includes `systemd`
@@ -139,7 +144,9 @@ rm -f /tmp/invite.ticket
 Wait ~15-45 seconds until `pondline contacts list` shows `active` on both
 sides (if A omitted `--auto-approve`, A runs
 `pondline contact approve --contact "bob"` once B appears in
-`pending_approval`).
+`pending_approval`). If B's line says `trouble=hello_failed`, B's daemon gave
+up on sending its first message. Ask A whether B appears there. If not, B
+closes the contact and pairs again with a new invitation.
 
 ### 3. Send, receive, and check end-to-end receipts
 

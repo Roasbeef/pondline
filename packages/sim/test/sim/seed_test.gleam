@@ -1,7 +1,9 @@
 //// The seed decoder and the deterministic suite, which every run and every
 //// replay rests on.
 
+import daemon/engine
 import gleam/bit_array
+import gleam/int
 import gleam/list
 import sim/rng
 import sim/seed
@@ -103,4 +105,75 @@ pub fn a_masked_seed_keeps_its_code_ops_test() {
   let script = seed.decode(<<0, 0, 0, 21, 1, 25, 1>>)
 
   assert script.ops == [seed.CodeInvite(party: seed.B), seed.Advance(ms: 60)]
+}
+
+/// The published-name ops sit past every byte the other corpora use
+/// (ADR-017), so op bytes below 26 keep their meaning.
+pub fn the_published_name_ops_decode_past_the_old_table_test() {
+  let script =
+    seed.decode(<<
+      0, 255, 255, 25, 0, 26, 2, 27, 1, 29, 16, 31, 4, 32, 1, 33, 40, 36, 1,
+    >>)
+
+  assert script.ops
+    == [
+      seed.ArmEngine(
+        party: seed.A,
+        kind: engine.RendezvousFailures,
+        fate: engine.ApplyThenFail,
+      ),
+      seed.Publish(party: seed.A, desk: seed.Unstaffed),
+      seed.Ask(
+        party: seed.B,
+        desk: seed.Staffed,
+        evidence: seed.Current,
+        keying: seed.Keyed,
+        count: 1,
+      ),
+      seed.Decide(party: seed.A, count: 1, decision: seed.ApproveUnnamed),
+      seed.Rotate(party: seed.A, desk: seed.Staffed),
+      seed.AcceptChange(party: seed.B, desk: seed.Staffed, copied: seed.Newest),
+      seed.Sleep(pick: 0, offset: 0),
+      seed.Interrupt(
+        party: seed.B,
+        point: seed.AfterJob(engine.StartIntroSend),
+        what: seed.Crash,
+      ),
+    ]
+}
+
+/// What an operator does and the time a world sleeps are not faults, so
+/// masking every class leaves them. A job fault, an exchange fault, a crash
+/// and a wrong clock all become honest ops.
+pub fn a_masked_seed_keeps_its_published_name_ops_test() {
+  let script =
+    seed.decode(<<0, 0, 0, 26, 1, 33, 40, 34, 1, 35, 1, 36, 1, 37, 1, 33, 1>>)
+  let honest = seed.Advance(ms: 60)
+
+  assert script.ops
+    == [
+      seed.Publish(party: seed.B, desk: seed.Staffed),
+      seed.Sleep(pick: 0, offset: 0),
+      honest,
+      honest,
+      honest,
+      honest,
+      honest,
+    ]
+}
+
+/// Every intro job can be the one that a fault hits, whatever the engine
+/// adds to the end of its own list.
+pub fn every_intro_job_can_meet_a_fault_test() {
+  let armed =
+    int.range(from: 0, to: 256, with: [], run: fn(acc, arg) {
+      case seed.decode(<<0, 255, 255, 34, arg>>).ops {
+        [seed.ArmJob(kind:, ..)] -> [kind, ..acc]
+        _ -> acc
+      }
+    })
+
+  let unarmed =
+    list.filter(seed.intro_job_kinds(), fn(kind) { !list.contains(armed, kind) })
+  assert unarmed == []
 }

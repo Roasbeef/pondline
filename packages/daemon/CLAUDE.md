@@ -74,7 +74,7 @@ this before changing any of them.
   `dev/embed_schema.gleam` embeds in `daemon/schema` (`version`,
   `migrations`); the statements are named queries in `src/daemon/sql/*.sql`
   (`state`, `outbox`, `inbound`, `agent`, `meta`, `incident`, `send_key`,
-  `rendezvous`),
+  `rendezvous`, `intro`, `intro_send`),
   which parrot generates into `daemon/sql`. The store's `query`, `write` and `bind` bridge binds the
   generated parameters as sqlight values; only the pragmas, the transaction
   statements and the migration runner are hand-written. After editing any
@@ -200,8 +200,11 @@ this before changing any of them.
   onion `Dialer` asks it for the handle on every dial.
 - `daemon/node`: the `rest_for_one` tree (`lock`, `status`, `events`,
   `carrier`, `engine`, `scheduler`, `provisioner`, `fetch_manager`,
-  `pairing`), the directory preparation and `route_notice`, the only
-  engine-to-worker wiring. `start_offline` omits the three network workers
+  `name_keeper`, `redeemer`, `solver`, `intro_sender`, `pairing`, with
+  `lookups` right after `lock`; "Published names" and "Requests to
+  published names" below have the newer ones), the directory preparation
+  and `route_notice`, the only engine-to-worker wiring. `start_offline`
+  omits the network workers (`scheduler` to `intro_sender`)
   and keeps `pairing`, whose code calls then fail at the mailbox.
   `pairing` is last, so its restart touches nothing else, but a crash of
   any child before it restarts it too. `launch` builds the `api.Rendezvous`
@@ -212,7 +215,12 @@ this before changing any of them.
   `contacts`, `approve`, `decline`, `close`, `raise_budget`, `send`,
   `send_with_key`, `receive`, `acknowledge`, `status`, `audit`, `incidents`,
   `subscribe`, `health`, and ADR-016's `invite_code`, `await_code` and
-  `accept_code`; health counts incidents). `invite` waits for
+  `accept_code`; health counts incidents). A `ContactView` that still waits
+  for an answer has `trouble: Some(HelloFailed)` when its `Hello` was given
+  up on (`store.failed_hellos`). This is read from the outbox and never
+  stored. The contact is never closed for it, because a failed row may have
+  arrived: its answer may be lost and its deadline then pass. An answer
+  still makes the contact active. `invite` waits for
   its queue with `weft/poll` (a durable row landing, probed every
   `invite_poll_ms` for at most `invite_wait_ms`). `invite_ticket` and
   `accept_ticket` (ADR-009) are the only calls that reach a mailbox
@@ -571,6 +579,423 @@ Invariants:
   its own engine fault op, not `seed.job_kinds`; no outside cryptographer
   has reviewed the exchange.
 
+## Name resolver (ADR-017)
+
+`daemon/resolver` turns a published name into its record and says who vouched
+for it. It keeps no state, writes no log line, and touches neither the store
+nor a mailbox. `daemon/api` makes the only calls of it. Its module doc has
+the full decision table.
+
+- `resolve(config, name, policy)` asks each configured resolver
+  (`default_resolvers` is 1.1.1.1 and then 9.9.9.9) for a DNSSEC chain. If
+  none settles the name, `policy` decides. Under `WebOriginAllowed` it asks
+  the web origin, first for the `.dnssec` file and then for the document.
+  Under `DnssecOnly` it never contacts the origin or reads the certificate
+  file, and returns `FallbackNotAllowed` with every resolver's failure. The
+  policy is one request's permission, so it is an argument with no default
+  and never part of `Config`. It is separate from `name_record.ChangeId`,
+  which approves one pin change. Read each from its own flag.
+  `from_chain(trust, name, bytes)` verifies a chain the operator supplies.
+  `Trust` has nothing that can open a stream, so that call cannot reach a
+  network or fall back.
+- `Resolution` is `Dnssec(record, source)` or `WebOrigin(without, record)`.
+  The records are in different positions on purpose. Gleam therefore allows
+  no `.record` on either, and a caller has to match to get one. `without`
+  says why there was no verified chain. A caller must show the difference.
+  `finding(name, resolution)` makes the `name_record.Finding` for
+  `check_pin`, so who vouched is never chosen by hand.
+- **A verified chain always ends the search, and nothing else ends it
+  early.** If its TXT RRset holds no `pondline:` record, several, or a
+  malformed one, the answer is `SignedRecordUnusable`, with no further
+  resolver and no web fetch. Everything short of verification counts as no
+  answer, NXDOMAIN and aliases included. Every chain goes through `judge`,
+  wherever it came from.
+- The `.dnssec` file is fetched before the document, and the document is not
+  fetched if the chain settles the name, so the two are never compared. An
+  unverified chain file leaves the document to vouch alone, as ADR-017 says.
+  Anyone who can block the DNS path, or a wrong clock, can force the web
+  path when the request allows it.
+- `resolver/dial` is the only way out. `resolver.new` takes the sidecar and
+  builds the Tor dialer itself, so production has no other dialer. Tests
+  replace `Config.dialer`. Its `Stream` is not a `transport.Connection`,
+  which keeps `tor/exit`'s wall between resolution and mailbox traffic. Lint
+  R23 lets only `daemon/resolver` and the modules under it import `tor/exit`,
+  `tor/exit/tls` or `resolver/dial`. `carrier.sidecar` gives the running
+  sidecar.
+- `resolver/explain` turns every nested error into a problem, details and
+  next steps, for a CLI that R23 stops from naming those types. Its text
+  holds only its own words, a resolver's place in the list and HTTP status
+  numbers. A date problem puts the clock first. Only `FallbackNotAllowed`
+  names `--allow-web-origin`, as its last step.
+- Each resolver attempt and each fetch opens its own stream, and each
+  stream has its own circuit (ADR-001). The exact-call tests count them.
+- `resolver/dns` runs one conversation on one stream, around
+  `core/dns/assembly`. `resolver/web` makes one `GET` with four fixed header
+  lines, read by `core/http1`. Only a 200 is accepted, no redirect is
+  followed, and a chunked response is refused.
+- `Config.exit_streams` is the operator's `tor.with_exit_streams` choice.
+  Under `ExitStreamsRefused`, nothing is opened. `node` takes the choice
+  from `config.LookupSettings.exit_streams` and gives it to both the sidecar
+  (through `carrier`) and the resolver, so the two cannot differ. A test's
+  `adjust_resolver` cannot change it. `name_record.parse_name` refuses the domains
+  that must never be looked up, so nothing here checks for them again.
+  `NotAnOrigin` remains for a last label with digits and hyphens but no
+  letter, such as `1-2`, which an exit does not accept.
+- `Config.resolvers` is a `Resolvers(first, rest)`, so it is never empty.
+  `new` takes the list as text and returns `NoResolvers` or
+  `BadResolver(position)`. An empty list never means the defaults.
+- `Config.web_roots` is the path of a PEM file, with no default. The release
+  ships none yet, so without one the web path is `NoRootsConfigured` while
+  the DNS path works. The host's certificate store is never used.
+  A command that names a file is refused if the file cannot be used
+  (`resolver.check_web_roots`), so a bad one is never saved. `node.start`
+  does not read it, so a file deleted later cannot stop the daemon. The
+  file is read again at each fallback that the policy allows, and if it
+  has gone bad by then, only the web path fails. Configuring a file does
+  not allow the fallback.
+- Each resolver and each fetch is its own `weft` run (45 s each), inside one
+  for the whole lookup (180 s), all on `Config.timer`. A run that is out of
+  time is killed with its worker, and the worker owns its stream. The scopes
+  are linked from the caller down, so a caller's death cancels the lookup.
+- `test/daemon/resolver_test` covers every row of the table with the exact
+  calls made, and fires deadlines by hand. `resolver_support` signs its zone
+  with a stand-in for a signature, so a test can choose what the zone says.
+  `resolver_network_test` is opt-in (`PONDLINE_TOR_NETWORK=1`, through
+  `daemon_slow_test.erl`). It fetches and verifies a real chain through an
+  exit from each default resolver, and prints how long each stream took.
+  `daemon_trace_ffi` observes file reads with call tracing, which is how a
+  test knows that the certificate file was not read.
+
+## Published names
+
+The named party's side of ADR-017: creating a name, receiving strangers'
+sealed requests, and redeeming the ones that are approved. The requester's
+side is "Requests to published names" below.
+
+- `daemon/intro` (pure): the rules. A `Name` is a queue, its capabilities, a
+  `current` and an optional `previous` `Key`, `revision`, `settled`,
+  `overlap_left`, and the automatic-approval window. `work` says what the
+  mailbox is owed (`Publish` or `Delete`) whenever `settled < revision`.
+  `settle`, `rotate`, `hand_out`, `remove` and `count_down` are its
+  transitions, and `record` gives a record only while the mailbox has
+  confirmed the current keys. `open(suite, held, padded)` unpads, opens and
+  reads the ticket into an `Arrival(locator, ticket, description,
+  deadline)`, or answers `Error(Nil)`. `is_timely` judges a deadline,
+  `generated_description` is the default contact name, `is_taken` compares
+  names as `cli.resolve_contact_ref` does, and `judge(Trouble, deadline,
+  now)` decides when a failed redemption is over. `intro.Request` is the
+  kind of a request's identifier, which this daemon draws. It is not the
+  locator, because the requester could search for a locator it likes.
+- Schema 7 (`sql/007_intro.sql`, queries in `sql/intro.sql`):
+  `intro_names`, keyed by queue, with one live row for each name text
+  (partial unique index); `intro_requests`, unique by locator and by
+  identifier; and `intro_floor`, one row. CHECKs say what each request
+  state may hold, so a finished row cannot keep its ticket or description
+  and a redeemed one cannot lack its contact.
+  `store.approved_intro_ticket` is the only read of a ticket, and only
+  while the request is approved. `store.IntroRedeemed` is the commit that
+  makes the relationship and ends the request. `sweep_intro_requests` is
+  one transaction of set-based statements, because a stranger can give
+  every request the same deadline. An update that should end or approve a
+  request and finds none is a `Conflict`.
+- `daemon/engine`: the jobs `CreateName`, `Names`, `IntrosWaiting`, `RotateName`,
+  `HandOutName`, `RemoveName`, `NameWork`, `NameSettled`, `CountOverlaps`,
+  `IntroQueues`, `IntroIntake`, `ReceiveIntro`, `SweepIntros`, `Intros`,
+  `ApproveIntro`, `DeclineIntro`, `ApprovedIntros`, `IntroTicket`,
+  `RedeemIntro` and `FailIntro`. The notice `NamesChanged` nudges the
+  keeper, and `IntroApproved` the redeemer. No job opens a request.
+- `daemon/name_keeper` (`weft/state_machine`, one state, as the
+  provisioner): does each piece of `name_work` (`CreateIntroQueue` then
+  `PutIntroKey`, or `DeleteQueue`) and reports it with the revision it was
+  for (`name_settled`). `Unauthorized` confirms a deletion. It counts
+  overlaps on `Config.now`, the monotonic clock: every `count_ms` (60 s) it
+  reports the elapsed seconds for the overlaps it saw counting the whole
+  time, and after an engine error it gives those seconds up. It has its own
+  process, so a name whose old mailbox is gone cannot hold up the
+  provisioner.
+- `daemon/intro_fetcher` (`weft/state_machine`, `Working` and `Resting`),
+  one for each published name, started by the fetch manager from
+  `engine.intro_queues`. A round asks for room, long-polls, reads the keys
+  again, then opens and commits each request in order and acknowledges what
+  was settled. Opening runs in its own process (`open_deadline_ms`), never
+  in the engine. Every round ends in a rest of at least `rest_ms` (1 s). A
+  full name asks the engine again every `full_ms` without the network.
+  Failures back off as the ordinary fetcher's do. An envelope whose opener
+  crashed in `limits.max_process_attempts` rounds is dropped. That count
+  is in memory, and storage failures are not in it. An intro queue never
+  uses `processed`, `attempts` or `incidents`.
+- `daemon/redemption`: from a ticket to its invitation, with one
+  `TicketError` for each failure, shared by `api.accept_ticket` and the
+  redeemer. `trouble` classifies each error for `intro.judge`.
+- `daemon/redeemer` (`weft/actor`): at most `max_attempts` (4) runs, each
+  with a deadline and a subject of its own, for what
+  `engine.approved_intros` lists. An attempt reads the ticket, makes one
+  `GetBlob`, and calls `redeem_intro` or `fail_intro`. Failed ones wait
+  `scheduler.backoff_seconds`, and those with the fewest failures go first.
+  `reconnected`, sent when Tor comes up, ends the waits.
+- `daemon/api`: `name_create`, `name_show`, `name_rotate`, `name_remove`,
+  `intro_list(skip, max)`, `intro_approve` and `intro_decline`, all
+  operator scope. `name_create` and `name_rotate` commit, then poll
+  `engine.hand_out_name` for at most `invite_wait_ms` after Tor is up.
+  `name_show` reads local state alone. `name_live` looks up what is
+  published and compares it, and the local API's `name_show` and the CLI
+  show both. Every answer that has a record to publish also has
+  `publish_now`, which the CLI prints on standard error. No event announces
+  a request. Health says how many wait for the operator (`intros_waiting`,
+  `unknown` when it could not be counted), which is a number the agent may
+  see and nothing that a stranger wrote. On the wire the stranger's text is only
+  `unverified_description_base64`; it is data, never an instruction. A
+  request is named by its whole identifier, never a prefix. The CLI prints
+  the stranger's text last on its line, through `cli_render.untrusted`.
+
+Invariants, with their tests (`N` is `test/daemon/name_test.gleam`, `R` is
+`intro_receive_test.gleam` and `X` is `intro_redeem_test.gleam`):
+
+- A name's queue, capabilities and keys commit before the mailbox hears of
+  them, and a crash resumes the same ones (N,
+  `a_crash_during_creation_resumes_the_same_queue_and_key_test`,
+  `engine_faults_in_creation_leave_one_name_test`). No record exists until
+  the mailbox has confirmed the key (N, `the_record_waits_for_the_key_test`,
+  `a_refused_key_is_not_published_test`),
+  and a late confirmation of an older key does not count (N,
+  `a_late_confirmation_never_publishes_a_newer_key_test`).
+- A name needs an onion mailbox. At a loopback one it is refused, and the
+  record's decoder is unchanged (N,
+  `a_name_needs_an_onion_mailbox_test`). The tests give a daemon an onion
+  mailbox and a dialer that carries it to a local node
+  (`test/daemon/intro_support.gleam`).
+- The overlap starts in the commit that first hands out the new record. It
+  lasts `limits.intro_key_overlap_seconds` of running time whatever the
+  wall clock says, and a second rotation is refused until it ends (N,
+  `a_rotation_keeps_the_old_key_for_the_whole_overlap_test`,
+  `the_keeper_counts_running_time_and_not_the_wall_clock_test`,
+  `only_observed_time_counts_towards_an_overlap_test`,
+  `handing_the_record_out_again_does_not_restart_the_overlap_test`,
+  `a_crash_during_rotation_resumes_the_same_key_test`).
+- Removing a name stops its fetching and declines its pending requests in
+  one commit, and leaves its approved ones. The row keeps the keys and the
+  admin capability until the overlap is over and the mailbox has confirmed
+  a second deletion (N,
+  `a_removed_name_deletes_its_queue_and_later_its_keys_test`,
+  `a_crash_during_removal_never_strands_the_queue_test`; X,
+  `a_removed_name_still_finishes_its_approved_request_test`).
+- A request is committed and then acknowledged, and no storage failure
+  ever drops one (R, `a_request_is_stored_before_it_is_acknowledged_test`,
+  `a_storage_failure_never_drops_a_request_test`,
+  `a_crash_after_the_commit_gives_one_request_once_test`). One that does
+  not open is acknowledged and leaves nothing (R,
+  `bad_requests_are_acknowledged_and_leave_nothing_test`).
+- The keys are read after the batch arrives (R,
+  `a_key_made_during_the_poll_opens_what_ends_it_test`).
+- A locator is one request for all of a daemon's names, and no copy
+  changes a held one. `keep_until` is the latest deadline of the copies
+  that were timely when they came, and the row is kept until then. Once it
+  is deleted, `intro_floor` refuses each of those copies even if the clock
+  is set back. A copy that was not timely keeps nothing, because a stranger
+  chose its deadline, so it can be stored as new after the deletion (R,
+  `a_repeat_never_changes_or_revives_a_request_test`, and the property test
+  `receiving_and_deciding_follow_the_model_property_test`).
+- At most `limits.max_pending_intro_requests` are pending for each name. A
+  full name does not poll, and resumes after a decision or an expiry (R,
+  `a_full_name_leaves_requests_at_the_mailbox_test`,
+  `a_running_fetcher_rests_while_full_and_resumes_test`,
+  `a_fetcher_rests_after_every_round_test`).
+- Automatic approval is limited to `limits.max_auto_approvals` a name in
+  each `auto_approval_seconds`, with `auto_approval_budget` messages for
+  each contact; the rest wait for the operator (R,
+  `automatic_approval_is_bounded_test`).
+- No mailbox but the daemon's own is contacted before an approval commits
+  (R, `nothing_contacts_a_ticket_before_its_approval_test`).
+- A contact's name is the operator's or the generated one, never the
+  stranger's text, and is checked as `rename` checks one and against every
+  open contact. The requester is not told it. Redemption reads the stored
+  choices and takes none from its caller (X, the whole-flow tests,
+  `an_approval_checks_the_name_it_gives_test`,
+  `the_requester_is_not_told_what_it_is_called_test`).
+- A relationship and its request's `Redeemed` state are one commit, so no
+  crash leaves one without the other. An open contact for the invitation is
+  found before any deadline can fail the request (X,
+  `a_relationship_made_before_a_crash_past_the_deadline_is_redeemed_test`,
+  `an_existing_contact_is_found_before_a_failure_test`,
+  `a_crash_during_redemption_makes_one_relationship_test`).
+- No contact is made after the sealed deadline, even if the invitation
+  expires later. `engine.join_in_time` checks it in the job that makes the
+  contact, after the lookup for an open one (X,
+  `no_contact_is_made_after_the_sealed_deadline_test`, and
+  `formal/tla/IntroRequest.tla`).
+- An approved request is never expired by the clock. Attempts end it:
+  `Final` at once, `Doubtful` after its sealed deadline, and `Unreached` a
+  further `invitation_window_seconds` later (X,
+  `an_approved_request_ends_within_its_bound_test`,
+  `every_ticket_error_is_classified_test`).
+- No key pair, capability, ticket or stranger's text reaches a log, a
+  crash report or a rendered value (`secrets_test`,
+  `a_name_and_its_requests_reach_no_log_and_no_rendering_test` and
+  `crashes_around_a_request_carry_no_secret_test`).
+
+Known gaps:
+
+- Key pairs, capabilities, tickets and descriptions are stored unencrypted,
+  as everything in the state directory is. Ending a request and deleting a
+  key clear the columns, but `secure_delete` is off. The old bytes can stay
+  in the database's free pages and in the WAL until SQLite reuses them.
+- The overlap starts when the record leaves the daemon, not when the
+  operator publishes it or when caches forget the old one. An operator who
+  publishes later takes that time from the overlap. If the answer with the
+  new record is lost after its commit, `name show` still has the record,
+  and the overlap is already running.
+- The overlap does not count time the daemon was stopped, so it takes
+  longer on a daemon that is often off, and the next rotation waits for it.
+- A ticket that the operator also accepted by hand is matched by its
+  invitation, which needs the blob. If the blob can never be fetched, the
+  request ends as failed and the contact made by hand stays.
+- A name whose queue its mailbox has lost has to be removed and created
+  again. Closing a contact does not delete its queue, so automatic approval
+  uses the daemon's provisioning allowance at up to its daily limit.
+- The live check does not look at the record's TTL. `core/dnssec/chain`
+  returns only the strings of a verified RRset, and `Resolution` has no TTL,
+  so no signed TTL reaches a caller.
+- The simulation does not drive any of this, nor the requester's side. Its
+  engine faults leave these jobs out.
+
+## Requests to published names
+
+The requester's side of ADR-017: one command that looks a name up, decides
+by its pin, commits a request, and sends it in the background until it is
+delivered or its deadline comes.
+
+- `daemon/intro_send` (pure): the rules. `transition` is the state machine,
+  with its table in the module doc: `Preparing`, `Sealed`, `Sending`, and
+  then `Delivered`, `Connected`, `Expired` or `Unconfirmed`. `judge_blob`,
+  `judge_keys` and `judge_append` classify every answer and every client
+  error with no catch-all. `key_for` picks the one document whose hash is
+  the committed record's. A `Trouble` is why a request has not been
+  delivered yet. It is stored and shown, and never ends anything.
+- Schema 8 (`sql/008_intro_sends.sql`, queries in `sql/intro_send.sql`):
+  `intro_pins`, one pin for each name, in `name_record`'s row columns, and
+  `intro_sends`. CHECKs say what each state may hold.
+  `store.start_intro_send` is the first durable step. In one transaction it
+  looks for an earlier request, compares the whole stored pin, writes the
+  new pin if there is one, and stores the offer and the request with its
+  ticket. Only `intro_send_parts` reads a ticket or a description, and only
+  `intro_send_sealed` reads sealed bytes. `store.Redeemed` connects a
+  request to its contact in the commit that consumes its offer.
+- `daemon/engine`: the jobs `EarlierIntroSend`, `IntroPin`,
+  `StartIntroSend`, `IntroSends`, `SweepIntroSends`, `OpenIntroSends`,
+  `IntroSendStep`, `SealIntroSend`, `BeginIntroAppend`,
+  `ReserveIntroProof`, `MaySendIntro`, `DeliverIntroSend` and
+  `NoteIntroTrouble`. The notice `IntroSending` nudges the sender.
+- `daemon/intro_sender` (`weft/actor`, as the redeemer): at most
+  `max_attempts` (4) runs, each with a deadline. Its module doc has the
+  steps of an attempt. The first append of an attempt has no new proof, so a
+  lost acceptance, a full queue and a refused deadline all cost no work.
+- `daemon/postage`: the only module of the daemon that names a postage
+  method. Its types are opaque, and the module doc says where L402 and MPP
+  would be added. `daemon/solver` (`weft/actor`) does all the hashing in
+  pieces of `postage.piece_tries`, one at a time, first come, first served.
+  Any number of proofs uses one scheduler, and callers take turns. On an
+  M4 Max that was also running other work (3.4 million hashes a second),
+  22 bits take 1.2 s on average and 28 bits 78 s (both worked out from that
+  rate). A piece takes 41 ms.
+- `daemon/lookups` (`weft/actor`): at most `max_lookups` (4) lookups at
+  once. It monitors each holder, and the lookup runs in its caller's
+  process. It is started before the engine, so a worker's restart does not
+  reset the count.
+- `daemon/api`: `intro_request(ask, evidence, accept_change)`, which returns
+  as soon as the request is committed, `intro_sent(skip, max)` and
+  `name_live(names)`. `Evidence` is `LookUp(policy)` or
+  `SuppliedChain(chain)`, so the two cannot be combined.
+- Local API: `intro_request` and `intro_sent`, operator scope. A change that
+  needs approval is the error category `approval_needed`, with a `change`
+  object. `intro_request` and `name_show` run in a process that is cancelled
+  if the client goes away. A client must not half-close its side.
+- CLI: `intro request` and `intro sent`. A change that needs approval exits
+  7, and nothing else does. The settings `--exit-streams`,
+  `--dns-resolvers` and `--web-roots` of `init` and `daemon` are saved in
+  `config.json` as `exit_streams`, `dns_resolvers` and `web_roots`. A bare
+  `pondline daemon` uses its own options for that run and does not save
+  them, as for `--carrier`. A file without the settings loads, and writing
+  the file again keeps the ones that are not given.
+
+Invariants, with their tests (`D` is `test/daemon/intro_send_test.gleam`, `T`
+is `intro_start_test`, `S` is `intro_sender_test`, `Q` is
+`intro_request_test`, `U` is `intro_surface_test`, `P` is `postage_test`, and
+`M` is the property test in `intro_send_model_test`):
+
+- The pin, the offer, the ticket and the request are one commit, and a
+  repeat never makes another (T,
+  `a_lost_commit_leaves_all_of_a_request_or_none_test`,
+  `a_pin_is_never_kept_without_its_request_test`; M). Requests that
+  race from one pin keep exactly one (T,
+  `concurrent_changes_of_one_pin_keep_exactly_one_test`,
+  `a_pin_that_moved_away_and_back_is_another_pin_test`,
+  `only_one_of_two_decisions_by_one_pin_is_kept_test`). A pin that moved is
+  decided again (Q, `a_pin_replaced_during_a_lookup_is_decided_again_test`,
+  `a_pin_replaced_before_the_commit_is_decided_again_test`).
+- A `ChangeId` is made only from what the operator typed, in
+  `cli.accept_change` and `local_api.parse_accept_change`. A lookup cannot
+  approve itself (Q, `a_lookup_cannot_approve_its_own_change_test`), and an
+  identifier that is not needed sends nothing (Q,
+  `an_identifier_that_is_not_needed_sends_nothing_test`).
+- The sealed bytes are stored once, before any append, and only they are
+  sent (S, `a_sealed_request_is_never_sealed_again_test`,
+  `every_engine_failure_is_resumed_after_a_restart_test`,
+  `every_network_failure_is_resumed_after_a_restart_test`; M checks it at
+  every append). They are sealed only to the committed record's key, and no
+  answer changes the pin (S, `nothing_is_sealed_to_another_key_test`).
+- The invitation, the sealed deadline and the request share one deadline,
+  `limits.intro_request_seconds` after the commit (S,
+  `the_three_deadlines_agree_test`). The only other retention that is
+  offered is an hour shorter. Anything shorter could be stored by a mailbox
+  and dropped by the named daemon (D,
+  `what_the_mailbox_stores_the_named_daemon_accepts_test`; Q,
+  `a_fast_requester_is_delivered_or_told_test`).
+- Every append has a permit (`engine.begin_intro_append`), and none is given
+  at or after the deadline (S, `nothing_is_sent_at_the_deadline_test` and
+  the deadline tests around it). Only a matching receipt, the `Hello` or the
+  deadline ends a request (S, `no_refusal_ends_a_request_test`,
+  `a_receipt_for_something_else_delivers_nothing_test`).
+- A proof is made only after `BadAdmission`. An attempt makes at most one,
+  and a request at most `limits.max_intro_proofs`, counted durably before
+  each (S, `endless_bad_admissions_cost_a_bounded_number_of_proofs_test`,
+  `a_full_queue_costs_no_proof_test`,
+  `an_offer_that_cannot_be_used_costs_nothing_test`; P).
+- The web origin is contacted only with that request's permission, and a
+  supplied chain makes no lookup (Q,
+  `the_web_origin_vouches_only_with_permission_test`,
+  `a_supplied_chain_leads_to_a_contact_without_a_lookup_test`). Lookups are
+  bounded and end with their callers and clients (Q,
+  `lookups_are_bounded_and_die_with_their_callers_test`; U,
+  `a_client_that_leaves_closes_the_lookups_stream_test`).
+- The contact is called what the operator typed as the name, with part of
+  this daemon's identifier after it if something has that name. The `Hello`
+  carries no description, and nothing of the named party's becomes a name
+  (Q, the whole-path tests).
+- The ticket, the description, the sealed bytes and the nonce reach no log,
+  crash report or rendered value (`secrets_test`,
+  `a_sent_request_reaches_no_log_and_no_rendering_test`).
+
+Known gaps:
+
+- A request cannot be cancelled. Once its first append begins, nobody can
+  say whether it was delivered. If the mailboxes can be reached, that is
+  seconds after the commit. Every request ends within 23 hours by the
+  daemon's clock. To send another one sooner, use a new idempotency key.
+- A request that was refused every time still ends as `unconfirmed` once its
+  first append has begun. Its last trouble says what happened.
+- If the requester's own mailbox refuses to create the queue, the request
+  stays `preparing` with no trouble until it expires.
+- If the clock jumps forward, requests end early, and for good. A request
+  made while the clock was ahead lives longer once the clock is put right.
+  DNSSEC signatures and TLS certificates limit how far ahead the clock can
+  have been, because neither verifies outside its dates.
+- A keyed request keeps a SHA-256 of its arguments for a week, so someone
+  with the database can test a guess of its description.
+- `secure_delete` is off, as for the rest of the database. Erased tickets,
+  descriptions and sealed bytes can stay in its free pages and its WAL.
+- No live test sends a request over Tor. `resolver_network_test` covers a
+  live lookup, and the onion calls are the ones every other worker makes.
+
 ## Simulation seams
 
 Nil-by-default hooks a deterministic simulation (`docs/dst/plan.md`) uses to
@@ -593,7 +1018,9 @@ written out at its default and checks each set seam reaches its boundary.
   the rendezvous open and claim, and every wait of a pairing run (the
   `pairing.Link` clock) use `poll.until_on`. The registry measures a kept
   outcome's age on the same clock's `now`.
-- **Network** (`Config.dialer`, default `None` = `carrier.dialer`).
+- **Network** (`Config.dialer`, default `None` = `carrier.dialer`), and for
+  name lookups `Config.adjust_resolver` (default `None`), which may replace
+  any part of the resolver but its choice about exit streams.
 - **Database** (`Config.database`, default `None` = `daemon.db` in the state
   directory, created `0600`). An override, such as a shared-cache in-memory
   URI, is opened as given; `lock.db` stays a file.
@@ -728,7 +1155,9 @@ Invariants:
   never reaches the backend.
 - The agent scope may do contacts, send, receive, acknowledge, status and
   health only. Invite, await_code, accept, approve, decline, close,
-  raise_budget, rename, audit and incidents are operator-only
+  raise_budget, rename, audit and incidents are operator-only, and so is
+  every `name_` and `intro_` operation ("Published names" and "Requests
+  to published names" above)
   (`required_scope`). `rename` (CLI `contact alias`) rewrites
   `relationships.description`, the name petnames resolve against, and
   refuses an empty name, one over `max_description_bytes` or one with a
@@ -765,7 +1194,8 @@ Invariants:
   (`cli_test`), and refuses a ticket input that is not text locally. An
   unknown `--name=value` is named without its value.
 - Exit codes: 0 ok, 1 local failure, 2 usage, 3 unauthorized or forbidden,
-  4 not found, 5 refused, invalid or too large, 6 unavailable.
+  4 not found, 5 refused, invalid or too large, 6 unavailable, 7 a changed
+  record needs approval and nothing was sent.
 - The spoken-code surface is tested at each layer:
   `local_api_test.invite_await_and_accept_carry_a_spoken_code_test`,
   `every_code_outcome_has_its_own_name_test` and
@@ -790,6 +1220,9 @@ Invariants:
 - `docs/adr/010-dedup-and-quarantine.md` (repeated identifiers, quarantine,
   incidents) and `docs/adr/011-idempotent-accept-and-send.md` (idempotency
   keys).
+- `docs/adr/017-named-intro-endpoints.md` (published names; its addendum of
+  2026-11-29 has the named daemon's states and rulings) and
+  `docs/crypto-profile-v1.md` §13 (the seal).
 - `docs/adr/016-spoken-pairing-codes.md` (pairing by spoken code, with its
   addenda; the 2026-11-28 one is the guess reservation),
   `docs/spec.md` §4.3, §4.4 and §9.2, and

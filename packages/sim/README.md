@@ -20,7 +20,12 @@ simulated.
 cd packages/sim
 gleam test                                                  # corpus and regression seeds, each run twice
 gleam run -m sim/swarm -- --seed 1 --runs 1000 --keep-going # a campaign
+gleam run -m sim/swarm -- --seed 1 --runs 1000 --keep-going --focus intro # mostly published names
 ```
+
+Set `ERL_FLAGS="+P 8192"` for a campaign. The default process table is so
+large that scanning it takes most of a run. With this flag, a run is about 15
+times faster and replays exactly the same.
 
 Read a campaign's result from its printed census, not its exit status:
 `sim/swarm` exits 0 even when it finds a violation. Run campaigns alone on the

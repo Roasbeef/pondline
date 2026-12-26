@@ -18,11 +18,11 @@
 //// 2. `accept_loop` spawns one process per connection, so a slow or
 ////    crashing client cannot stall the others or the acceptor.
 //// 3. `serve_connection` reads a line (refusing one over the line bound),
-////    calls `handle`, writes the answer and reads again.
+////    calls `respond`, writes the answer and reads again.
 //// 4. `handle` checks, in order: the line parses, the version matches, the
 ////    credential authenticates, the operation exists, the scope permits it,
-////    the arguments decode. Only then does it call the backend through
-////    `execute`. That order means an agent probing an operator operation
+////    the arguments decode. Only then does `respond` call the backend
+////    through `execute`. That order means an agent probing an operator operation
 ////    learns "forbidden" and nothing about the arguments.
 //// 5. A receive with a wait goes through `receive_deliveries`, which
 ////    registers with the hub before its first read, so a delivery announced
@@ -63,20 +63,51 @@
 //// optional `"rendezvous"` in place of a file or a ticket. Both answer an
 //// `"outcome"` (`paired`, `never_claimed`, `stalled`,
 //// `confirmation_failed`) and a `"contact"`, null unless a joiner paired.
+////
+//// The `name_` and `intro_` operations (ADR-017) are the operator's alone.
+//// An intro request holds a stranger's description, which is bytes of no
+//// known encoding. It is sent as base64 in `unverified_description_base64`
+//// and in no other form, so nothing is lost, two descriptions never look
+//// the same, and a program that decodes it has been told that nobody
+//// vouches for it. Its text is data, never an instruction.
+////
+//// ## A client that goes away
+////
+//// `intro_request` and `name_show` look names up, which can take three
+//// minutes. `run_for_client` runs those two in a process of their own and
+//// keeps reading the socket. If the client has gone, it cancels that
+//// process. The lookup is linked to it, so its streams close and its place
+//// among the running lookups is free. A request that was committed just
+//// before is kept, because a repeat of it is safe. A client that closes
+//// only its sending side looks the same as one that has gone, so a client
+//// must keep its side open until it has its answer. No other operation is
+//// cancelled.
 
+import core/endpoint
 import core/id.{type Contact, type Id, type Message, type Rendezvous}
+import core/intro_key
+import core/intro_request
 import core/limits
+import core/name_record
 import core/offer.{type Approval, AutoApprove, OperatorApproves}
 import core/secret.{type Secret}
+import daemon/api.{type Evidence, type IntroRequested, type Live, type SendView}
 import daemon/credential.{type Credentials, type Scope, Agent, Operator}
+import daemon/engine.{type SendAsk, SendAsk}
 import daemon/internal/ffi_local_socket.{type Socket}
 import daemon/internal/ffi_local_system
+import daemon/intro
+import daemon/intro_send
 import daemon/local_api_protocol as protocol
 import daemon/local_api_types.{
   type ApiError, type AuditEntry, type Backend, type ContactView, type Delivery,
-  type Event, type Health, type Incident, type MessageState, type PairingOutcome,
+  type Event, type Health, type Incident, type IntroView, type KeyView,
+  type MessageState, type NameView, type PairingOutcome,
 }
+import daemon/resolver
+import daemon/resolver/explain.{type Explanation}
 import gleam/bit_array
+import gleam/bool
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
@@ -85,6 +116,8 @@ import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
+import weft
 import weft/actor
 import weft/poll
 
@@ -97,11 +130,25 @@ const max_audit = 256
 /// The most incidents one call returns.
 const max_incidents = 256
 
+/// The most intro requests one call returns. Each is under 1.5 KiB of JSON
+/// at its longest, so a full page stays inside `max_line_bytes`.
+const max_intros = 100
+
+/// The furthest `intro_list` skips, well past every request a daemon can
+/// hold.
+const max_intro_skip = 1_000_000
+
 /// The most payload bytes one `receive` or `audit` response carries, so the
 /// response line stays under `max_line_bytes` once base64 and the envelope
 /// are added. At least one entry is always returned, and the rest wait for
 /// the next call.
 const max_response_payload_bytes = 131_072
+
+/// How often a call that looks names up checks that its client is still
+/// there, in milliseconds.
+const client_check_ms = 200
+
+const unavailable_text = "the daemon cannot serve that call now"
 
 /// A running server. The hub is opaque to callers; `stop` ends it.
 pub type Server {
@@ -116,6 +163,9 @@ type Context {
 /// Why a request failed, as the category and text the client sees.
 type Failure {
   Failure(category: protocol.Category, message: String)
+
+  /// The operator has to approve this change first, and nothing was sent.
+  Unapproved(message: String, change: Json)
 }
 
 /// The operations, before their arguments are read.
@@ -135,6 +185,15 @@ type Operation {
   StatusOp
   AuditOp
   IncidentsOp
+  NameCreateOp
+  NameShowOp
+  NameRotateOp
+  NameRemoveOp
+  IntroListOp
+  IntroApproveOp
+  IntroDeclineOp
+  IntroRequestOp
+  IntroSentOp
   HealthOp
 }
 
@@ -181,6 +240,23 @@ type Call {
   Status(message: Id(Message))
   Audit(contact: Option(Id(Contact)), limit: Int)
   Incidents(limit: Int)
+  NameCreate(name: name_record.Name, approval: Approval)
+  NameShow(name: Option(name_record.Name))
+  NameRotate(name: name_record.Name)
+  NameRemove(name: name_record.Name)
+  IntroList(skip: Int, limit: Int)
+  IntroApprove(
+    request: Id(intro.Request),
+    description: Option(String),
+    budget: Option(Int),
+  )
+  IntroDecline(request: Id(intro.Request))
+  IntroRequest(
+    ask: SendAsk,
+    evidence: Evidence,
+    accept_change: Option(name_record.ChangeId),
+  )
+  IntroSent(skip: Int, limit: Int)
   Health
 }
 
@@ -343,7 +419,10 @@ fn serve_connection(
   // A line is answered, an over-long one ends the connection with a reason, and anything else is a client that left.
   case line {
     Ok(#(request, rest)) -> {
-      let answer = respond(context, request)
+      use #(answer, rest) <- or_abandon(
+        respond(context, connection, request, rest),
+        connection,
+      )
 
       // A client that has gone away makes the write fail, and then there is
       // nobody to answer.
@@ -369,17 +448,165 @@ fn serve_connection(
   }
 }
 
-/// The response line for one request line.
-fn respond(context: Context, line: BitArray) -> String {
-  case handle(context, line) {
-    Ok(result) -> protocol.success_json(result)
-    Error(Failure(category:, message:)) ->
-      protocol.failure_json(category, message)
+/// Continues with an answer, or closes the connection of a client that went
+/// away before there was one.
+fn or_abandon(
+  answered: Result(#(String, BitArray), Nil),
+  connection: Socket,
+  then: fn(#(String, BitArray)) -> Nil,
+) -> Nil {
+  case answered {
+    Ok(answer) -> then(answer)
+    Error(Nil) -> ffi_local_socket.close(connection)
   }
 }
 
-/// Runs the checks in the order the module doc gives, then the operation.
-fn handle(context: Context, line: BitArray) -> Result(Json, Failure) {
+/// The response line for one request line, and what has been read after
+/// that line. `Error(Nil)` means that the client went away first and the
+/// work was cancelled.
+fn respond(
+  context: Context,
+  connection: Socket,
+  line: BitArray,
+  rest: BitArray,
+) -> Result(#(String, BitArray), Nil) {
+  // Only a call that has passed every check can look anything up.
+  case handle(context, line) {
+    Error(failure) -> Ok(#(answer_line(Error(failure)), rest))
+
+    Ok(call) -> {
+      let work = fn() { answer_line(execute(context, call)) }
+
+      // Only a call that looks names up ends with its client.
+      case looks_names_up(call) {
+        ForClient -> run_for_client(connection, rest, work)
+        ToTheEnd -> Ok(#(work(), rest))
+      }
+    }
+  }
+}
+
+/// A result or a failure as its response line.
+fn answer_line(outcome: Result(Json, Failure)) -> String {
+  case outcome {
+    Ok(result) -> protocol.success_json(result)
+    Error(Failure(category:, message:)) ->
+      protocol.failure_json(category, message)
+    Error(Unapproved(message:, change:)) ->
+      protocol.approval_json(message, change)
+  }
+}
+
+/// Whether an operation is worth running only while its client waits.
+type Lifetime {
+  /// It is cancelled if the client goes away.
+  ForClient
+
+  /// It runs to its end, whatever the client does.
+  ToTheEnd
+}
+
+/// The two calls that look names up are worth running only while somebody
+/// waits. A chain the operator supplied is quick and looks nothing up, but
+/// treating it the same costs nothing.
+fn looks_names_up(call: Call) -> Lifetime {
+  case call {
+    IntroRequest(..) | NameShow(_) -> ForClient
+
+    Invite(..)
+    | Accept(..)
+    | AcceptTicket(..)
+    | AwaitCode(..)
+    | AcceptCode(..)
+    | ListContacts
+    | Approve(..)
+    | Decline(..)
+    | Close(..)
+    | RaiseBudget(..)
+    | Rename(..)
+    | Send(..)
+    | Receive(..)
+    | Acknowledge(..)
+    | Status(..)
+    | Audit(..)
+    | Incidents(..)
+    | NameCreate(..)
+    | NameRotate(..)
+    | NameRemove(..)
+    | IntroList(..)
+    | IntroApprove(..)
+    | IntroDecline(..)
+    | IntroSent(..)
+    | Health -> ToTheEnd
+  }
+}
+
+/// Runs work in a process of its own, and cancels it if the client goes
+/// away before it is done. The run is linked to this process, so it also
+/// ends if this process does.
+///
+/// Between looks at the socket it waits for the answer, so an answer is
+/// never late because of them.
+fn run_for_client(
+  connection: Socket,
+  rest: BitArray,
+  work: fn() -> String,
+) -> Result(#(String, BitArray), Nil) {
+  let run = weft.new([fn() { Ok(work()) }]) |> weft.start_detached
+
+  watch_client(connection, rest, run)
+}
+
+/// One turn of `run_for_client`. Bytes that arrive while it waits belong to
+/// the next request and are kept, up to the length of one line. A client
+/// that sends more than that is still there, so its socket is not read
+/// again until there is an answer. The lookup's own limit still ends it.
+fn watch_client(
+  connection: Socket,
+  rest: BitArray,
+  run: weft.Detached(String, Nil),
+) -> Result(#(String, BitArray), Nil) {
+  case weft.pull(run, client_check_ms) {
+    weft.PulledOutcome(weft.Completed(value:, ..)) -> Ok(#(value, rest))
+
+    // The work crashed, so it has no answer of its own.
+    weft.PulledOutcome(weft.Failed(..))
+    | weft.PulledOutcome(weft.Crashed(..))
+    | weft.PulledOutcome(weft.Abandoned(..))
+    | weft.PulledOutcome(weft.NeverStarted(..))
+    | weft.PulledOutcome(weft.DrainProofLost(..))
+    | weft.PulledOutcome(weft.CancellationUnconfirmed(..))
+    | weft.AllDelivered
+    | weft.RunLost(..) -> {
+      let unavailable = Failure(protocol.Unavailable, unavailable_text)
+      Ok(#(answer_line(Error(unavailable)), rest))
+    }
+
+    weft.NotYet -> {
+      use <- bool.lazy_guard(
+        bit_array.byte_size(rest) > protocol.max_line_bytes,
+        fn() { watch_client(connection, rest, run) },
+      )
+
+      // One millisecond is enough, because only what has already happened
+      // is asked about.
+      case ffi_local_socket.recv_some(connection, 1) {
+        Ok(more) -> watch_client(connection, <<rest:bits, more:bits>>, run)
+        Error("timeout") -> watch_client(connection, rest, run)
+
+        // Any other error means that nothing can be written back.
+        Error(_) -> {
+          weft.cancel_detached(run)
+          Error(Nil)
+        }
+      }
+    }
+  }
+}
+
+/// Runs the checks in the order the module doc gives, and gives the call
+/// that passed them.
+fn handle(context: Context, line: BitArray) -> Result(Call, Failure) {
   use text <- result.try(
     bit_array.to_string(line)
     |> result.map_error(fn(_) { invalid("the request is not UTF-8 text") }),
@@ -395,9 +622,8 @@ fn handle(context: Context, line: BitArray) -> Result(Json, Failure) {
     |> result.map_error(fn(_) { invalid("unknown operation") }),
   )
   use Nil <- result.try(check_scope(scope, operation))
-  use call <- result.try(parse_call(operation, request.args))
 
-  execute(context, call)
+  parse_call(operation, request.args)
 }
 
 /// A failure in the `invalid` category.
@@ -460,6 +686,15 @@ fn parse_operation(name: String) -> Result(Operation, Nil) {
     "status" -> Ok(StatusOp)
     "audit" -> Ok(AuditOp)
     "incidents" -> Ok(IncidentsOp)
+    "name_create" -> Ok(NameCreateOp)
+    "name_show" -> Ok(NameShowOp)
+    "name_rotate" -> Ok(NameRotateOp)
+    "name_remove" -> Ok(NameRemoveOp)
+    "intro_list" -> Ok(IntroListOp)
+    "intro_approve" -> Ok(IntroApproveOp)
+    "intro_decline" -> Ok(IntroDeclineOp)
+    "intro_request" -> Ok(IntroRequestOp)
+    "intro_sent" -> Ok(IntroSentOp)
     "health" -> Ok(HealthOp)
     _ -> Error(Nil)
   }
@@ -482,7 +717,16 @@ fn required_scope(operation: Operation) -> Scope {
     | RaiseBudgetOp
     | RenameOp
     | AuditOp
-    | IncidentsOp -> Operator
+    | IncidentsOp
+    | NameCreateOp
+    | NameShowOp
+    | NameRotateOp
+    | NameRemoveOp
+    | IntroListOp
+    | IntroApproveOp
+    | IntroDeclineOp
+    | IntroRequestOp
+    | IntroSentOp -> Operator
   }
 }
 
@@ -578,7 +822,195 @@ fn parse_call(operation: Operation, args: Dynamic) -> Result(Call, Failure) {
       Ok(Incidents(limit: int.clamp(limit, 1, max_incidents)))
     }
 
+    NameCreateOp -> {
+      use name <- result.try(published_name(args))
+      use approval <- result.map(approval(args))
+
+      NameCreate(name:, approval:)
+    }
+
+    // No name at all asks for every one.
+    NameShowOp -> {
+      use text <- result.try(optional(args, "name", decode.string, ""))
+
+      // The empty default stands for absent, and no name is empty.
+      case text {
+        "" -> Ok(NameShow(None))
+        _ -> result.map(parse_name(text), fn(name) { NameShow(Some(name)) })
+      }
+    }
+
+    NameRotateOp -> result.map(published_name(args), NameRotate)
+    NameRemoveOp -> result.map(published_name(args), NameRemove)
+
+    IntroListOp -> {
+      use skip <- result.try(optional(args, "skip", decode.int, 0))
+      use limit <- result.try(optional(args, "limit", decode.int, 50))
+
+      Ok(IntroList(
+        skip: int.clamp(skip, 0, max_intro_skip),
+        limit: int.clamp(limit, 1, max_intros),
+      ))
+    }
+
+    IntroApproveOp -> {
+      use request <- result.try(request_id(args))
+      use description <- result.try(optional(
+        args,
+        "description",
+        decode.map(decode.string, Some),
+        None,
+      ))
+      use budget <- result.map(optional_accept_budget(args))
+
+      IntroApprove(request:, description:, budget:)
+    }
+
+    IntroDeclineOp -> result.map(request_id(args), IntroDecline)
+    IntroRequestOp -> parse_intro_request(args)
+
+    IntroSentOp -> {
+      use skip <- result.try(optional(args, "skip", decode.int, 0))
+      use limit <- result.try(optional(args, "limit", decode.int, 50))
+
+      Ok(IntroSent(
+        skip: int.clamp(skip, 0, max_intro_skip),
+        limit: int.clamp(limit, 1, max_intros),
+      ))
+    }
+
     HealthOp -> Ok(Health)
+  }
+}
+
+/// The required `name` argument, a published name.
+fn published_name(args: Dynamic) -> Result(name_record.Name, Failure) {
+  use text <- result.try(required(args, "name", decode.string))
+  parse_name(text)
+}
+
+/// Reads a published name strictly. A failure does not repeat the text.
+fn parse_name(text: String) -> Result(name_record.Name, Failure) {
+  name_record.parse_name(text)
+  |> result.map_error(fn(error) {
+    invalid("name " <> intro.describe_name_error(error))
+  })
+}
+
+/// The required `request` argument. It is the whole identifier: a prefix
+/// could come to mean another request once one arrives, so none is taken.
+fn request_id(args: Dynamic) -> Result(Id(intro.Request), Failure) {
+  use text <- result.try(required(args, "request", decode.string))
+  hex_id(text, "request")
+}
+
+/// Reads a request to a published name. Everything in it is bounded here,
+/// before anything is looked up, and no failure repeats any of it.
+///
+/// `approval` is who accepts the named party's `Hello`. It is `"auto"`
+/// unless the operator says otherwise, because the operator has already
+/// chosen the other party by its name.
+fn parse_intro_request(args: Dynamic) -> Result(Call, Failure) {
+  use name <- result.try(published_name(args))
+  use description <- result.try(required(args, "description", decode.string))
+  use budget <- result.try(positive(args, "budget"))
+  use approver <- result.try(optional(args, "approval", decode.string, "auto"))
+  use approval <- result.try(read_approval(approver))
+  use key <- result.try(optional(
+    args,
+    "idempotency_key",
+    decode.map(decode.string, Some),
+    None,
+  ))
+  use evidence <- result.try(parse_evidence(args))
+  use accept_change <- result.try(parse_accept_change(args))
+
+  // The description goes to a stranger and nowhere else, so from here on it
+  // is a `Secret`.
+  let size = string.byte_size(description)
+  use <- bool.lazy_guard(size < 1 || size > limits.max_description_bytes, fn() {
+    Error(invalid("description is empty or too long"))
+  })
+  use <- bool.lazy_guard(budget > limits.max_budget_messages, fn() {
+    Error(invalid("budget is too large"))
+  })
+
+  Ok(IntroRequest(
+    ask: SendAsk(
+      name:,
+      description: secret.new(<<description:utf8>>),
+      approval:,
+      budget:,
+      key:,
+    ),
+    evidence:,
+    accept_change:,
+  ))
+}
+
+/// How the record is to be found: by this chain alone, or by a lookup with
+/// this permission. A chain makes no lookup, so allowing the web origin
+/// beside one would mean nothing.
+fn parse_evidence(args: Dynamic) -> Result(Evidence, Failure) {
+  use allowed <- result.try(optional(
+    args,
+    "allow_web_origin",
+    decode.bool,
+    False,
+  ))
+  use chain <- result.try(optional(
+    args,
+    "chain",
+    decode.map(decode.string, Some),
+    None,
+  ))
+
+  // A chain is the whole of the evidence when there is one.
+  case chain, allowed {
+    Some(_), True ->
+      Error(invalid("give at most one of chain and allow_web_origin"))
+    None, True -> Ok(api.LookUp(resolver.WebOriginAllowed))
+    None, False -> Ok(api.LookUp(resolver.DnssecOnly))
+
+    Some(encoded), False -> {
+      use bytes <- result.try(base64(encoded, "chain"))
+
+      // The verifier has the same limit. Checking it here refuses a chain
+      // that is too long as a bad argument.
+      case bit_array.byte_size(bytes) > limits.max_dnssec_chain_bytes {
+        True -> Error(invalid("chain is too long"))
+        False -> Ok(api.SuppliedChain(bytes))
+      }
+    }
+  }
+}
+
+/// The identifier of the change that the operator approves, read strictly
+/// from the operator's own argument. This is the daemon's only call of
+/// `parse_change_id` on what a client sent, and nothing that a lookup found
+/// can reach it.
+fn parse_accept_change(
+  args: Dynamic,
+) -> Result(Option(name_record.ChangeId), Failure) {
+  use typed <- result.try(optional(
+    args,
+    "accept_change",
+    decode.map(decode.string, Some),
+    None,
+  ))
+
+  // Without an argument there is no identifier, and nothing stands in for
+  // one.
+  case typed {
+    None -> Ok(None)
+    Some(text) ->
+      name_record.parse_change_id(text)
+      |> result.map(Some)
+      |> result.map_error(fn(_) {
+        invalid(
+          "accept_change must be the whole identifier, 64 lowercase hex digits",
+        )
+      })
   }
 }
 
@@ -729,6 +1161,11 @@ fn parse_send(args: Dynamic) -> Result(Call, Failure) {
 fn approval(args: Dynamic) -> Result(Approval, Failure) {
   use name <- result.try(optional(args, "approval", decode.string, "operator"))
 
+  read_approval(name)
+}
+
+/// Reads an approval mode's wire name.
+fn read_approval(name: String) -> Result(Approval, Failure) {
   // Approval is a closed set of two words, so anything else is invalid.
   case name {
     "operator" -> Ok(OperatorApproves)
@@ -924,6 +1361,82 @@ fn execute(context: Context, call: Call) -> Result(Json, Failure) {
         json.object([#("incidents", json.array(found, incident_json))])
       })
 
+    NameCreate(name:, approval:) ->
+      backend.name_create(name, approval)
+      |> lift
+      |> result.map(fn(made) { json.object(name_fields(made)) })
+
+    // What this daemon holds comes first, and an error there is the answer.
+    // Nothing that a lookup finds can take any of it away.
+    NameShow(name:) -> {
+      use found <- result.map(backend.name_show(name) |> lift)
+      let live =
+        backend.name_live(
+          list.map(found, fn(view) { #(view.name, view.record) }),
+        )
+      let shown =
+        list.zip(found, live)
+        |> list.map(fn(pair) {
+          json.object(
+            list.append(name_fields(pair.0), [#("live", live_json(pair.1))]),
+          )
+        })
+
+      json.object([#("names", json.preprocessed_array(shown))])
+    }
+
+    NameRotate(name:) ->
+      backend.name_rotate(name)
+      |> lift
+      |> result.map(fn(made) { json.object(name_fields(made)) })
+
+    NameRemove(name:) -> unit(backend.name_remove(name))
+
+    IntroList(skip:, limit:) ->
+      backend.intro_list(skip, limit)
+      |> lift
+      |> result.map(fn(found) {
+        json.object([#("requests", json.array(found, intro_json))])
+      })
+
+    IntroApprove(request:, description:, budget:) ->
+      backend.intro_approve(request, description, budget)
+      |> lift
+      |> result.map(fn(approval) {
+        // The choices in the answer are the ones that stand, whichever
+        // approval made them.
+        let #(outcome, view) = case approval {
+          local_api_types.IntroApproved(request:) -> #("approved", request)
+
+          local_api_types.IntroAlreadyApproved(request:) -> #(
+            "already_approved",
+            request,
+          )
+        }
+
+        json.object([
+          #("outcome", json.string(outcome)),
+          #("request", intro_json(view)),
+        ])
+      })
+
+    IntroDecline(request:) -> unit(backend.intro_decline(request))
+
+    IntroRequest(ask:, evidence:, accept_change:) -> {
+      use outcome <- result.try(
+        backend.intro_request(ask, evidence, accept_change) |> lift,
+      )
+
+      requested(outcome)
+    }
+
+    IntroSent(skip:, limit:) ->
+      backend.intro_sent(skip, limit)
+      |> lift
+      |> result.map(fn(found) {
+        json.object([#("requests", json.array(found, send_json))])
+      })
+
     Health -> Ok(health_json(backend.health()))
   }
 }
@@ -933,7 +1446,7 @@ fn lift(outcome: Result(a, ApiError)) -> Result(a, Failure) {
   result.map_error(outcome, fn(error) {
     case error {
       local_api_types.NotFound ->
-        Failure(protocol.NotFound, "no such contact or message")
+        Failure(protocol.NotFound, "no such contact, message, name or request")
 
       local_api_types.InvalidInvitation(reason:) ->
         Failure(protocol.Invalid, "invalid invitation: " <> reason)
@@ -941,7 +1454,7 @@ fn lift(outcome: Result(a, ApiError)) -> Result(a, Failure) {
       local_api_types.Refused(reason:) -> Failure(protocol.Refused, reason)
 
       local_api_types.Unavailable ->
-        Failure(protocol.Unavailable, "the daemon cannot serve that call now")
+        Failure(protocol.Unavailable, unavailable_text)
     }
   })
 }
@@ -1107,7 +1620,20 @@ fn contact_json(view: ContactView) -> Json {
     #("budget_granted", json.int(view.budget_granted)),
     #("budget_used", json.int(view.budget_used)),
     #("held", json.int(view.held)),
+    #(
+      "trouble",
+      json.nullable(view.trouble, fn(trouble) {
+        json.string(contact_trouble_name(trouble))
+      }),
+    ),
   ])
+}
+
+/// The wire name of a contact's trouble.
+fn contact_trouble_name(trouble: local_api_types.ContactTrouble) -> String {
+  case trouble {
+    local_api_types.HelloFailed -> "hello_failed"
+  }
 }
 
 /// The wire name of a phase.
@@ -1189,6 +1715,308 @@ fn incident_json(found: Incident) -> Json {
     #("attempts", json.nullable(found.attempts, json.int)),
     #("at", json.int(found.at.unix_seconds)),
   ])
+}
+
+/// The fields of a published name. `record` is null unless the mailbox
+/// serves the key it names. It then holds both forms an operator can
+/// publish: the TXT record's owner name, TTL and string, and the well-known
+/// document's URL and body. `publish_now` is there whenever it is, and says
+/// why it must be published at once.
+fn name_fields(view: NameView) -> List(#(String, Json)) {
+  [
+    #("name", json.string(name_record.name_to_string(view.name))),
+    #("status", json.string(name_status(view.status))),
+    #(
+      "approval",
+      json.string(case view.approval {
+        OperatorApproves -> "operator"
+        AutoApprove -> "auto"
+      }),
+    ),
+    #("mailbox", json.string(endpoint.to_string(view.mailbox))),
+    #("queue", json.string(id.to_hex(view.queue))),
+    #("key", key_json(view.current)),
+    #("previous_key", json.nullable(view.previous, key_json)),
+    #("overlap_seconds_left", json.nullable(view.overlap_left, json.int)),
+    #("record", json.nullable(view.record, record_json(view.name, _))),
+    #(
+      "publish_now",
+      json.nullable(view.record, fn(_) { json.string(publish_now) }),
+    ),
+  ]
+}
+
+/// What every answer that hands out a record says about it. After a
+/// rotation, the time for which the old key is kept is already passing.
+const publish_now =
+  "Publish this record as soon as you have it. After a rotation, the old key is kept for a fixed time that is already passing, and requests that use an old record may be lost if the new one is published late."
+
+/// The JSON of how a name's published record compares.
+fn live_json(live: Live) -> Json {
+  // Each result has a word of its own, and only one of them is a match.
+  let #(result, found, explanation) = case live {
+    api.LiveMatches -> #("matches", None, None)
+    api.LiveDiffers(found:) -> #("differs", Some(found), None)
+    api.LiveMissing(explanation:) -> #("missing", None, Some(explanation))
+    api.LiveUnknown(explanation:) -> #("unknown", None, Some(explanation))
+    api.NothingToCompare -> #("not_compared", None, None)
+  }
+
+  json.object([
+    #("result", json.string(result)),
+    #(
+      "found",
+      json.nullable(found, fn(record) {
+        json.string(name_record.encode(record))
+      }),
+    ),
+    #(
+      "explanation",
+      json.nullable(explanation, fn(one) { json.string(explain.to_text(one)) }),
+    ),
+  ])
+}
+
+/// What a request to a name did. Only a request that is saved is a result.
+/// Everything else sent nothing and is an error, so that no program can
+/// take it for success.
+fn requested(outcome: IntroRequested) -> Result(Json, Failure) {
+  case outcome {
+    api.IntroSaved(request:, caution:) ->
+      Ok(saved_json("saved", request, caution))
+    api.IntroSavedBefore(request:) ->
+      Ok(saved_json("already_saved", request, None))
+
+    api.IntroNotResolved(explanation:) ->
+      Error(Failure(
+        protocol.Refused,
+        "nothing was sent. " <> explain.to_text(explanation),
+      ))
+
+    api.IntroNeedsApproval(change:, given:, caution:) ->
+      Error(Unapproved(
+        case given {
+          name_record.NoIdGiven ->
+            "the record for this name is not the one accepted before, so nothing was sent"
+          name_record.AnotherChangeGiven ->
+            "the identifier given is for another change, so nothing was sent; look at this one again"
+        },
+        change_json(change, caution),
+      ))
+  }
+}
+
+/// A saved request, and the web origin's caution when only it vouched.
+fn saved_json(
+  outcome: String,
+  request: SendView,
+  caution: Option(Explanation),
+) -> Json {
+  json.object([
+    #("outcome", json.string(outcome)),
+    #("request", send_json(request)),
+    #("caution", caution_json(caution)),
+  ])
+}
+
+fn caution_json(caution: Option(Explanation)) -> Json {
+  json.nullable(caution, fn(one) { json.string(explain.to_text(one)) })
+}
+
+/// A change that the operator has to approve: both records in full, who
+/// vouched for each, when the old one was accepted, every cause, and the
+/// identifier. Records, hashes, endpoints and identifiers are written by
+/// the code that reads them, so nothing in them is as a stranger wrote it.
+fn change_json(
+  change: name_record.Change,
+  caution: Option(Explanation),
+) -> Json {
+  let pinned = name_record.change_previous(change)
+  let found = name_record.change_found(change)
+  let causes = name_record.change_causes(change)
+
+  json.object([
+    #("id", json.string(name_record.change_id(change))),
+    #("name", json.string(name_record.name_to_string(found.name))),
+    #(
+      "accepted",
+      json.object([
+        #(
+          "record",
+          json.string(name_record.encode(name_record.pin_record(pinned))),
+        ),
+        #(
+          "vouched_by",
+          json.string(vouched_name(name_record.pin_vouched_by(pinned))),
+        ),
+        #("at", json.int(name_record.pin_date(pinned).unix_seconds)),
+      ]),
+    ),
+    #(
+      "found",
+      json.object([
+        #("record", json.string(name_record.encode(found.record))),
+        #("vouched_by", json.string(vouched_name(found.vouched_by))),
+      ]),
+    ),
+    #("causes", json.array([causes.first, ..causes.rest], cause_json)),
+    #("advice", json.string(change_advice)),
+    #("caution", caution_json(caution)),
+  ])
+}
+
+/// What an operator should do before it approves a change.
+const change_advice =
+  "Confirm this change with the name's owner some other way, such as in person or over a channel you already trust. Only then ask again with the identifier of exactly this change. Whoever controls the name's domain can make such a change, and an old record can be replayed."
+
+/// One reason a change needs approval, with both values.
+fn cause_json(cause: name_record.Cause) -> Json {
+  // Each cause has its own word, and every one but the move has two values.
+  let #(name, values) = case cause {
+    name_record.KeyChanged(from:, to:) -> #("key_changed", [
+      #("from", intro_key.hash_to_hex(from)),
+      #("to", intro_key.hash_to_hex(to)),
+    ])
+
+    name_record.MovedToWebOrigin -> #("moved_to_web_origin", [])
+
+    name_record.MailboxChanged(from:, to:) -> #("mailbox_changed", [
+      #("from", endpoint.to_string(from)),
+      #("to", endpoint.to_string(to)),
+    ])
+
+    name_record.QueueChanged(from:, to:) -> #("queue_changed", [
+      #("from", id.to_hex(from)),
+      #("to", id.to_hex(to)),
+    ])
+  }
+
+  json.object([
+    #("cause", json.string(name)),
+    ..list.map(values, fn(value) { #(value.0, json.string(value.1)) })
+  ])
+}
+
+/// The wire name of who vouched for a record.
+fn vouched_name(vouched_by: name_record.VouchedBy) -> String {
+  case vouched_by {
+    name_record.DnssecVouched -> "dnssec"
+    name_record.WebOriginVouched -> "web_origin"
+  }
+}
+
+/// The JSON of a request this daemon sends. The ticket, the sealed bytes
+/// and the description are not in a `SendView`, so they cannot be here.
+fn send_json(view: SendView) -> Json {
+  json.object([
+    #("request", json.string(id.to_hex(view.request))),
+    #("name", json.string(name_record.name_to_string(view.name))),
+    #("state", json.string(send_state(view.state))),
+    #("deadline", json.int(view.deadline.unix_seconds)),
+    #("created_at", json.int(view.created_at.unix_seconds)),
+    #("record", json.string(name_record.encode(view.record))),
+    #("vouched_by", json.string(vouched_name(view.vouched_by))),
+    #(
+      "trouble",
+      json.nullable(view.trouble, fn(trouble) {
+        json.string(intro_send.trouble_to_text(trouble))
+      }),
+    ),
+    #(
+      "trouble_text",
+      json.nullable(view.trouble, fn(trouble) {
+        json.string(intro_send.describe_trouble(trouble))
+      }),
+    ),
+    #("contact_name", json.string(view.contact_name)),
+    #(
+      "contact",
+      json.nullable(view.contact, fn(found) { json.string(id.to_hex(found)) }),
+    ),
+  ])
+}
+
+/// The wire name of an outgoing request's state.
+fn send_state(state: intro_send.State) -> String {
+  case state {
+    intro_send.Preparing -> "preparing"
+    intro_send.Sealed -> "sealed"
+    intro_send.Sending -> "sending"
+    intro_send.Delivered -> "delivered"
+    intro_send.Connected -> "connected"
+    intro_send.Expired -> "expired"
+    intro_send.Unconfirmed -> "unconfirmed"
+  }
+}
+
+/// The wire name of where a name stands.
+fn name_status(status: local_api_types.NameStatus) -> String {
+  case status {
+    local_api_types.Publishing -> "publishing"
+    local_api_types.Published -> "published"
+    local_api_types.Rotating -> "rotating"
+    local_api_types.Removing -> "removing"
+  }
+}
+
+/// The JSON of a key: its hash and age, and nothing of the key itself.
+fn key_json(view: KeyView) -> Json {
+  json.object([
+    #("hash", json.string(intro_key.hash_to_hex(view.hash))),
+    #("created_at", json.int(view.created_at.unix_seconds)),
+    #("age_seconds", json.int(view.age_seconds)),
+  ])
+}
+
+/// The JSON of what the operator publishes for a name.
+fn record_json(name: name_record.Name, record: name_record.Record) -> Json {
+  json.object([
+    #("owner", json.string(name_record.owner_name(name))),
+    #("ttl", json.int(limits.name_record_ttl_seconds)),
+    #("text", json.string(name_record.encode(record))),
+    #("well_known_url", json.string(name_record.well_known_url(name))),
+    #("well_known_body", json.string(name_record.encode_well_known(record))),
+  ])
+}
+
+/// The JSON of an intro request. The stranger's description leaves the
+/// daemon here, in the answer to the operator who asked for it, and nowhere
+/// else.
+fn intro_json(view: IntroView) -> Json {
+  let description = fn(bytes) { json.string(encode64(secret.expose(bytes))) }
+
+  json.object([
+    #("request", json.string(id.to_hex(view.request))),
+    #("name", json.string(name_record.name_to_string(view.name))),
+    #("state", json.string(intro_state(view.state))),
+    #("deadline", json.int(view.deadline.unix_seconds)),
+    #("received_at", json.int(view.received_at.unix_seconds)),
+    #(
+      "unverified_description_base64",
+      json.nullable(view.unverified_description, description),
+    ),
+    #(
+      "contact_description",
+      json.nullable(view.contact_description, json.string),
+    ),
+    #("budget", json.nullable(view.budget, json.int)),
+    #(
+      "contact",
+      json.nullable(view.contact, fn(found) { json.string(id.to_hex(found)) }),
+    ),
+  ])
+}
+
+/// The wire name of a request's state.
+fn intro_state(state: intro_request.State) -> String {
+  case state {
+    intro_request.Pending -> "pending"
+    intro_request.Approved -> "approved"
+    intro_request.Redeemed -> "redeemed"
+    intro_request.Declined -> "declined"
+    intro_request.Failed -> "failed"
+    intro_request.Expired -> "expired"
+  }
 }
 
 /// The JSON of the health summary: its fields as strings.

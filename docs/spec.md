@@ -98,6 +98,8 @@ A mailbox is trusted for availability and resource accounting, **not** confident
 
 *Amended by ADR-016.* A pairing by spoken code (§4.2) meets at a rendezvous slot at the inviter's mailbox, which makes that mailbox a party to the exchange. It can deny service, and it sees who opens and claims a rendezvous and when. It sees the PAKE's messages but never the code's words, and a passive observer learns nothing about them. It alone can play joiner to the inviter and inviter to the joiner in one run, so it gets two guesses at the words per run, one against each side, and a right guess pairs it as that party: about one chance in 2^32 per run. Otherwise nothing in this section changes, and nothing changes for the file or the ticket.
 
+*Amended by ADR-017.* A pairing by published name (§4.1) uses the named party's intro mailbox, which holds the intro queue and serves the intro key document. It is trusted for availability alone, like any mailbox. It cannot open a request, because only the named daemon holds the intro key's private halves, and a substituted key document is caught against the hash in the verified name record. It can withhold, delay or reorder requests, or take postage and refuse the append; that is denial of service. Name resolution is the one Pondline traffic that leaves onion services: it reaches a DNS resolver, or for the fallback a web origin, through Tor exit circuits isolated from every mailbox circuit. Neither the resolver nor the exit is trusted: a DNSSEC chain verifies itself against the root trust anchor the release carries, and an answer without one is refused.
+
 A client daemon is trusted with plaintext and key material. Its host operating system is part of that trusted boundary.
 
 The model is not trusted with private keys, mailbox administration credentials, or unrestricted access to the daemon.
@@ -163,6 +165,18 @@ This retains asynchronous establishment—the inviter may be offline—without i
 
 Asynchronous protocols such as PQXDH are designed around publishing public material in advance while keeping the corresponding private material at the recipient. [Signal Messenger](https://signal.org/docs/specifications/pqxdh/)
 
+*Amended by ADR-017.* An operator may publish a name, `user@domain`, for one of its daemons. A name never resolves to an invitation or a prekey bundle. It resolves to an **intro endpoint**: a v3 onion mailbox, an intro queue there, and the SHA-256 of a long-term hybrid intro key (X25519 and ML-KEM-1024, crypto profile §13). A stranger who resolves it mints its own invitation and ticket, exactly as an inviter does (§4.3, Step 1), seals the ticket with a deadline and a description to the intro key, and appends the result to the intro queue. The named daemon opens it, holds it for its operator, and only on approval redeems the ticket as the joiner. Each invitation is still one bundle for one use, made by the party that publishes it, so this section's rule holds unchanged: the name is a place to ask, not a directory.
+
+The record is the TXT RRset at `<user>.user._pondline.<domain>`, holding exactly one string that begins `pondline:` and fits one 255-byte character-string:
+
+```text
+pondline:v=1;mb=<v3 onion>.onion:<port>;q=<intro queue id, hex>;ik=<SHA-256 of the intro key, hex>
+```
+
+The user part is one lowercase letter-digit-hyphen label and the domain lowercase ASCII; anything else, zero or several `pondline:` strings, a mailbox that is not a v3 onion, a CNAME or DNAME at the owner name, and an unknown version are refused. The string is printable ASCII throughout, `v=1` is its first field, and no key appears twice; anything else is refused. Unknown optional keys are otherwise ignored and grant nothing (§6.1). A record is trusted only when an RFC 9102 authentication chain from it to the root verifies against the trust anchor in the release, at the daemon's clock. Once its RRset verifies, a missing, repeated or malformed record is the zone's final answer, and nothing else is asked. The fallback is `https://<domain>/.well-known/pondline/<user>`, whose body is the same string. A requester contacts the web origin only if its operator allowed that for the request, because anyone who can block DNS, or a wrong clock, can force the fallback. A record found there is vouched for by the origin's certificate and is never treated as equal to DNSSEC. A chain served beside it at `<user>.dnssec`, when it verifies, makes the name DNSSEC-vouched. That file and a chain given by the operator hold only the records, without RFC 9102's two-byte lifetime. Unsigned DNS is never accepted. `onion` and the names under it, IPv4 addresses, single-label domains and any other domain whose last label is all digits, or is `0x` followed by zero or more hex digits, are refused before any lookup.
+
+The requester pins the first verified record for each name: its mailbox, queue and key hash, and whether DNSSEC or the web origin vouched for it. A pin also has the date it was accepted and a revision, which goes up by one each time the pin is replaced. A replacement succeeds only if the whole stored pin, revision included, is still the one that was checked, in the transaction that commits the request. Any change to the record, whoever vouches for it, and any move from DNSSEC to the web origin, is shown to the operator with the pin's date, which is when the whole pin was last accepted. Nothing is sealed until the operator approves that exact change by its identifier, the SHA-256 of a fixed text of the old pin, its date and revision, and the new finding. An identifier given when none is needed is an error, and nothing is sent. A DNSSEC signature does not show that a record is current, because an older one can be replayed until its signatures expire. The only change accepted without asking is from the web origin to DNSSEC with the same record.
+
 ## 4.2 Invitation contents
 
 An invitation contains:
@@ -213,6 +227,8 @@ Daemon A creates its relationship-specific identity, private prekey material, an
 *Added by ADR-016.* With a code, A first does everything the ticket requires, `PutBlob` included, so the ticket is minted and stored before any PAKE message is read. It then opens a rendezvous slot at its own mailbox with `OpenRendezvous` (§6.2), under its provisioning grant, with a fresh rendezvous identifier and its own read and append capabilities, is told the nameplate, prints the code and waits. Both daemons must be up inside the slot's lifetime (§11.3); nothing about the code path is asynchronous.
 
 A may include a narrowly scoped provisioning grant allowing B to create a return queue without establishing a separate service account.
+
+*Added by ADR-017.* For a pairing by name the roles are fixed: the stranger who asks is A, the inviter, and its Step 1 is exactly the ticket's, with the invitation preapproved by default since A's operator chose the counterpart by name. A saves the ticket, the pin and the request in one transaction. It then seals the ticket to the intro key, stores the sealed bytes, and appends those same bytes with `IntroAppend` (§6.2), solving the queue's proof of work when the mailbox asks for one. The request is saved as begun before its first append, and no append starts at or after its deadline. The named daemon is B, the joiner. On fetching a request it opens it (crypto profile §13), stores it as pending, at most one for each ticket locator, and does nothing visible until its operator approves; approving commits before the first `GetBlob`, and redemption is then Step 2 for a ticket. B MUST NOT make the contact after the request's sealed deadline, even if the invitation expires later. The deadline itself is still in time. If the invitation already has a contact, the request ends with that one. A request is acknowledged once it is stored, not once it is decided. B draws a random identifier for it, and A's description never becomes the contact's name. A declined or expired request is dropped, and A learns nothing, since no relationship exists to carry a `Reject`. Redeeming a ticket commits the relationship and the request's `Redeemed` state together, and the `Hello` carries no description, because B's name for the contact is private. When a request ends, its ticket and description are erased in the same transaction. Because B's approval comes before redemption, Step 5 is A's alone and is skipped by the preapproval unless A's operator turned it off.
 
 ### Step 2: Joiner imports
 
@@ -353,6 +369,8 @@ Protobuf is a reasonable initial body encoding. Security-sensitive commitments m
 
 Unknown required features fail closed. Unknown optional fields must not grant authority.
 
+*Amended by ADR-017.* Name resolution (§4.1) is not a mailbox operation, and the onion-only rule above is unchanged for every mailbox operation, the intro queue's included. A daemon resolving a name reaches a DNS resolver over TCP (RFC 7766), or a web origin over HTTPS for the fallback, only through Tor exit circuits, and only for resolution. Every exit stream has an isolation token of its own, so it never shares a circuit with a mailbox stream or with another exit stream. An operator who forbids exit traffic can supply a chain obtained another way.
+
 ## 6.2 Minimum operations
 
 | Operation | Purpose |
@@ -367,6 +385,10 @@ Unknown required features fail closed. Unknown optional fields must not grant au
 | `ClaimRendezvous` | *Added by ADR-016.* Bind a second side's read and append capabilities to the unclaimed live slot a nameplate names, and learn the slot's identifier. |
 | `RendezvousSend` / `RendezvousFetch` | *Added by ADR-016.* Store one numbered message for the other side; return the other side's messages past an index, optionally waiting for one. |
 | `CloseRendezvous` | *Added by ADR-016.* Delete the slot and its messages; either side may. |
+| `CreateIntroQueue` | *Added by ADR-017.* Allocate an intro queue within a provisioning allowance, with read and admin capabilities only. |
+| `PutIntroKey` | *Added by ADR-017.* Store an intro queue's key documents (the current one and, during a rotation, its predecessor) under the queue's admin capability. |
+| `GetIntroKey` | *Added by ADR-017.* Unauthenticated: return an intro queue's key documents and its postage offers, which in v1 are one proof-of-work challenge and its difficulty. |
+| `IntroAppend` | *Added by ADR-017.* Append one sealed request to an intro queue, admitted by postage instead of a capability. |
 
 *Added by ADR-016.* A rendezvous is the one mailbox structure with two parties, and the mailbox tells them apart only by which stored capability hash a presented capability matches. It stores per slot the identifier, the nameplate, the expiry, the requested lifetime, the grant the slot is charged to, the SHA-256 of each of the four capabilities, and each message body with its digest; never the code's words, a key or an identity. A slot charges no queue's quota. A missing slot, an expired slot and a capability of neither side all answer the same `Unauthorized`, so the mailbox is no oracle for which slots or nameplates exist, and a slot is invisible from the instant it expires, whether or not it has been swept.
 
@@ -379,6 +401,23 @@ Unknown required features fail closed. Unknown optional fields must not grant au
 `RendezvousFetch` is authorized by either side's read capability and returns only the other side's messages whose index is greater than `after` (`-1` for all), in index order. It may wait up to `wait_seconds`, clamped to the long-poll bound, for one to arrive, and answers an empty list if none does. The opener may fetch before the slot is claimed and gets an empty list.
 
 `CloseRendezvous` is authorized by either side's read capability, deletes the slot with its messages, and ends both sides' waiting fetches. A second close finds no slot and is `Unauthorized`.
+
+*Added by ADR-017.* An **intro queue** is created by `CreateIntroQueue` under a provisioning allowance. The request has no append capability to give, and `Append` and `PutBlob` on an intro queue are `Unauthorized`. `Fetch`, `Ack` and `DeleteQueue` are unchanged; deleting the queue deletes its keys and admission rows. The mailbox sets the queue's difficulty when it creates the queue (§11.3).
+
+`GetIntroKey` answers the key documents and the queue's postage offers. Each offer has a kind byte, a length byte and a body of at most `max_intro_offer_bytes`. The list holds at least one offer, at most `max_intro_offers` (§11.3) and at most one of each kind. Anything else is refused, as is a known kind with a malformed body. The order means nothing. Kind 0 is never assigned, and kind 1 is proof of work. The proof-of-work offer holds the current challenge and the queue's difficulty. A requester skips an offer whose kind it does not know, and such an offer grants nothing. For one set of offers, a successful answer has one size whether there are one or two documents. The mailbox stores nothing per challenge. A missing queue, an ordinary queue and an intro queue that has no key yet all answer `Unauthorized`.
+
+`IntroAppend` carries the queue identifier, the request, a retention deadline and an admission, and no envelope identifier. The mailbox derives that as the first 16 bytes of the request's SHA-256, so one proof cannot admit the same bytes under many identifiers. The admission has a kind byte and a body of at most `max_intro_admission_bytes`, and its kind must be one the queue offers. In v1 the only kind is a proof of work, a nonce. The mailbox tries it against the current and the previous epoch's challenge. A well-formed admission of any other kind decodes and is `BadAdmission` at step 6, whether its kind is unknown or just not offered by the queue. An unknown kind's body is dropped while decoding. A known kind with a malformed body is `Malformed`. L402 (Appendix A.1) and MPP will be further kinds, optional for both the mailbox and the requester. The first check that fails is the answer:
+
+1. The request is exactly `intro_request_bytes` long, or `Malformed`. This depends on the request alone, so it reveals nothing about a queue.
+2. The queue is an intro queue that has a key, or `Unauthorized`.
+3. If the mailbox already knows the request from its envelope, a tombstone or an admission row in the window, it answers with the first receipt and the first deadline. It stores nothing, counts nothing and wakes no waiting fetch, and it needs no valid proof. A different full digest under the same identifier is a `Conflict`.
+4. The queue has room under the hourly rate, the pending bound (§11.3) and its byte quota, or `QuotaExceeded`.
+5. The deadline is after now and at most `invitation_window_seconds` away, or `BadDeadline`.
+6. The admission is of an offered kind and is valid, or `BadAdmission`. Checking it makes no network call. The requester then fetches the offers again and makes a new admission for the same bytes. Its first append may have an invalid admission on purpose, so that a known request or a full queue costs no proof.
+
+Steps 2 to 6, the admission row and the stored envelope are one transaction. The request is padded to its bucket only when it is stored; the receipt's digest covers the bytes before padding, and whoever fetches the request removes the padding before opening it. The mailbox cannot open a request. It cannot compare the retention deadline with the one sealed inside either, so the requester must keep it no later than that one. A requester offers only the sealed deadline, or that deadline less `retention_slack_seconds`. It never offers ADR-008's halved deadlines, because the mailbox could store a request that the named daemon then drops.
+
+An **admission row** holds an admitted request's full digest, accepted deadline and time. It outlives the envelope until it is `intro_window_seconds` old, and the hourly rate counts these rows. The window is longer than the two epochs in which a proof can be spent. That is not enough if the mailbox's clock jumps ahead and is then set back, because the row could be deleted while its challenge becomes current again. The mailbox therefore keeps a **time floor**. Deleting rows raises the floor, in the same transaction, to the time when the newest deleted row left the window. Epochs and the window use the later of the clock and the floor. Deadlines and the pending bound use the clock alone. The pending bound is checked at each append. If the clock is set back, expired requests that were not swept count again and can exceed it. The records of a request last only until they are swept. A clock that jumps ahead can remove them early, and the same bytes can then be admitted again with a new proof.
 
 The network binding should translate into typed domain commands. Storage logic must not depend on HTTP objects.
 
@@ -780,6 +819,8 @@ The recipient knows the content it receives and can retain or disclose it. Sendi
 
 No part of the product should be described as “zero metadata.”
 
+*Amended by ADR-017.* An operator who publishes a name publishes a long-lived identifier: anyone can learn that this name accepts Pondline requests at this mailbox. The intro mailbox sees how many requests arrive for the name and when, their single padded size, the admission (a proof of work, or an L402 payment hash and credential), and when the named daemon fetches and acknowledges them, but not who asked or which were approved. A mailbox operator who also runs the requester's mailbox can link a request to the `GetBlob` and `Hello` that follow its approval. The resolver and the exit relay see which name was looked up, not by whom. Two names held by one daemon share no key and no queue, so they do not link at the mailbox through either.
+
 ## 11.3 Proposed initial defaults
 
 These are engineering starting points, not measured optimal values.
@@ -807,6 +848,13 @@ These are engineering starting points, not measured optimal values.
 | Rendezvous message | At most 2048 bytes (`max_rendezvous_body_bytes`), at most 4 per side (`max_rendezvous_messages`) (ADR-016) |
 | Live rendezvous slots | At most 4 per provisioning grant (`max_grant_rendezvous`) and 1000 per mailbox (`max_live_rendezvous`) (ADR-016) |
 | Confirmation failures per rendezvous endpoint | 3 (`max_rendezvous_failures`) within 24 hours (`rendezvous_failure_window_seconds`), then codes are refused there; enforced by the daemon (ADR-016) |
+| Intro queue | At most 256 pending requests (`max_pending_intro_requests`) and 60 admitted appends per sliding hour (`max_intro_appends_per_hour`) per intro queue; every request is 2169 bytes on the wire (`intro_request_bytes`) and stored padded to the 4 KiB bucket (ADR-017) |
+| Intro key | 1601-byte documents (`intro_key_bytes`), at most 2 per queue (`max_intro_keys`); a rotated-out key is kept 49 hours (`intro_key_overlap_seconds`) (ADR-017) |
+| Name record | At most 255 bytes (`max_name_record_bytes`), printed with a 1-hour TTL (`name_record_ttl_seconds`), TTLs over 24 hours flagged (`max_name_record_ttl_seconds`); the well-known document at most 1024 bytes (`max_well_known_bytes`) (ADR-017) |
+| DNSSEC chain | At most 32 KiB (`max_dnssec_chain_bytes`) across at most 8 zones, the root included (`max_dnssec_zones`), costing at most 64 signature verifications in all (`max_dnssec_verifications`) (ADR-017) |
+| Intro postage | 1 to 8 offers (`max_intro_offers`), each with a body of at most 128 bytes (`max_intro_offer_bytes`); an admission body is at most 16,384 bytes (`max_intro_admission_bytes`). A requester that predates a higher limit on offers refuses the whole answer (ADR-017) |
+| Intro admission window | 1 hour (`intro_window_seconds`), which must stay longer than two challenge epochs (ADR-017) |
+| Intro proof of work | 16 to 28 leading zero bits (`min_intro_pow_bits`, `max_intro_pow_bits`), 22 on every new queue (`intro_pow_bits`), challenges good for the current and previous 10-minute epoch (`intro_challenge_seconds`) (ADR-017) |
 | Initial queue capacity | 64 MiB, with separate message/rate limits |
 | Ratchet work limits | Fixed by the crypto profile; never unbounded |
 
@@ -960,6 +1008,8 @@ A support invitation can include prepaid return capacity so the customer needs n
 Usage limits require durable accounting even when payment authorization can be checked cryptographically. Retries must reuse the same reservation and must not charge twice.
 
 Longer retention must remain compatible with recipient policy and key-retention horizons.
+
+*Added by ADR-017.* An `IntroAppend` is the one mailbox operation admitted by postage with no capability at all: the first step of the flow above is empty, and the entitlement is the postage itself. The rate and pending limits of the intro queue are checked before the postage, so a payment can buy a slot but never more slots than the limits allow, and never the named party's approval. A retried append presents the same request, with any admission, and is not charged again. In v1 the admission is a proof of work. L402 and MPP will be optional kinds of offer and admission (ADR-017, "Postage is an interface").
 
 ## A.2 Lightning onion messages: non-Tor ingress
 

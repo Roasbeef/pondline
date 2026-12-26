@@ -5,11 +5,18 @@
 //// must not reach it). It also holds an inbox and a subscriber list, which
 //// is enough to drive the wake path of `receive`.
 
+import core/endpoint
 import core/id.{type Contact, type Id, type Message, type Rendezvous}
+import core/intro_key
+import core/intro_request
+import core/name_record
+import core/offer
 import core/secret
 import core/time.{Instant}
+import daemon/api
 import daemon/credential
 import daemon/internal/ffi_local_system
+import daemon/intro
 import daemon/local_api
 import daemon/local_api_types.{
   type Backend, type Delivery, type Event, Backend, Delivery, Health,
@@ -61,6 +68,12 @@ pub type Fixture {
 /// A fixed contact id.
 pub fn contact() -> Id(Contact) {
   let assert Ok(identifier) = id.from_bytes(<<1:128>>)
+  identifier
+}
+
+/// A contact that still waits for an answer, and whose `Hello` failed.
+pub fn waiting() -> Id(Contact) {
+  let assert Ok(identifier) = id.from_bytes(<<4:128>>)
   identifier
 }
 
@@ -287,6 +300,17 @@ pub fn backend(fake: Fake) -> Backend {
           budget_granted: 10,
           budget_used: 3,
           held: 1,
+          trouble: option.None,
+        ),
+        local_api_types.ContactView(
+          contact: waiting(),
+          phase: local_api_types.AwaitingAccept,
+          description: "carol",
+          peer_fingerprint: option.Some("cd34"),
+          budget_granted: 10,
+          budget_used: 0,
+          held: 0,
+          trouble: option.Some(local_api_types.HelloFailed),
         ),
       ])
     },
@@ -368,10 +392,161 @@ pub fn backend(fake: Fake) -> Backend {
         ),
       ])
     },
+    name_create: fn(name, approval) {
+      record(
+        "name_create "
+        <> name_record.name_to_string(name)
+        <> " "
+        <> string.inspect(approval),
+      )
+      Ok(name_view(name))
+    },
+    name_show: fn(name) {
+      record(
+        "name_show "
+        <> option.unwrap(option.map(name, name_record.name_to_string), "-"),
+      )
+      Ok([
+        local_api_types.NameView(
+          ..name_view(published_name()),
+          status: local_api_types.Rotating,
+          previous: Some(local_api_types.KeyView(
+            hash: key_hash(8),
+            created_at: Instant(1_600_000_000),
+            age_seconds: 100_000_090,
+          )),
+          record: None,
+        ),
+      ])
+    },
+    name_rotate: fn(name) {
+      record("name_rotate " <> name_record.name_to_string(name))
+      Ok(name_view(name))
+    },
+    name_remove: fn(name) {
+      record("name_remove " <> name_record.name_to_string(name))
+      Ok(Nil)
+    },
+    intro_list: fn(skip, max) {
+      record(
+        "intro_list " <> string.inspect(skip) <> " " <> string.inspect(max),
+      )
+      Ok([intro_view()])
+    },
+    intro_approve: fn(request, description, budget) {
+      record(
+        "intro_approve "
+        <> id.to_hex(request)
+        <> " "
+        <> string.inspect(description)
+        <> " "
+        <> string.inspect(budget),
+      )
+
+      // A name given stands for a first approval, and none for a repeat.
+      let approved =
+        local_api_types.IntroView(
+          ..intro_view(),
+          state: intro_request.Approved,
+          contact_description: Some(option.unwrap(description, "first")),
+          budget: Some(option.unwrap(budget, 1000)),
+        )
+      Ok(case description {
+        Some(_) -> local_api_types.IntroApproved(approved)
+        None -> local_api_types.IntroAlreadyApproved(approved)
+      })
+    },
+    intro_decline: fn(request) {
+      record("intro_decline " <> id.to_hex(request))
+      Ok(Nil)
+    },
+    name_live: list.map(_, fn(_) { api.NothingToCompare }),
+    intro_request: fn(_, _, _) { Error(local_api_types.Unavailable) },
+    intro_sent: fn(_, _) { Ok([]) },
     subscribe: fn(subscriber) { actor.send(fake, Subscribe(subscriber)) },
     health: fn() {
       record("health")
       Health([#("mailbox", "reachable")])
     },
   )
+}
+
+/// The published name the fake's answers use.
+pub fn published_name() -> name_record.Name {
+  let assert Ok(name) = name_record.parse_name("agents@example.com")
+  name
+}
+
+/// A request identifier, fixed.
+pub fn intro_request_id() -> id.Id(intro.Request) {
+  let assert Ok(request) = id.from_bytes(<<0xab, 7:120>>)
+  request
+}
+
+/// What the fake's one request says about itself: a terminal escape, a
+/// right-to-left override and a byte that is not UTF-8.
+pub const hostile_description = <<"hi \"bob\"\u{1b}[2J\u{202e}":utf8, 0xff>>
+
+/// A name view of `name` with a record to publish.
+pub fn name_view(name: name_record.Name) -> local_api_types.NameView {
+  let assert Ok(address) =
+    endpoint.parse_onion(
+      "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion",
+    )
+  let assert Ok(port) = endpoint.port(9000)
+  let mailbox = endpoint.Onion(address, port)
+  let assert Ok(queue) = id.from_bytes(<<9:128>>)
+  let assert Ok(made) = name_record.record(mailbox, queue, key_hash(7))
+
+  local_api_types.NameView(
+    name:,
+    status: local_api_types.Published,
+    approval: offer.OperatorApproves,
+    mailbox:,
+    queue:,
+    current: local_api_types.KeyView(
+      hash: key_hash(7),
+      created_at: Instant(1_700_000_000),
+      age_seconds: 90,
+    ),
+    previous: None,
+    overlap_left: None,
+    record: Some(made),
+  )
+}
+
+/// A pending request whose description is `hostile_description`.
+pub fn intro_view() -> local_api_types.IntroView {
+  local_api_types.IntroView(
+    request: intro_request_id(),
+    name: published_name(),
+    state: intro_request.Pending,
+    deadline: Instant(1_700_000_000),
+    received_at: Instant(1_699_999_000),
+    unverified_description: Some(secret.new(hostile_description)),
+    contact_description: None,
+    budget: None,
+    contact: None,
+  )
+}
+
+fn key_hash(n: Int) -> intro_key.KeyHash {
+  let assert Ok(hash) = intro_key.hash_from_bytes(<<n:256>>)
+  hash
+}
+
+/// One name for each reason that `name_record.parse_name` refuses one, with
+/// part of the message that the reason must have. Both kinds of numeric
+/// ending are here. Each name holds `marker`, which no message may repeat.
+pub fn refused_names(marker: String) -> List(#(String, String)) {
+  [
+    #(marker, "with exactly one @"),
+    #("-" <> marker <> "@example.com", "must have a user"),
+    #(marker <> "@exa_mple.com", "must have a domain of"),
+    #(marker <> "@service.onion", "cannot use an onion domain"),
+    #(marker <> "@localhost", "at least two labels"),
+    #(marker <> "@1.2.3.4", "cannot use an IP address"),
+    #(marker <> "@1.2.3.0x4", "cannot use an IP address"),
+    #(marker <> "@" <> string.repeat("abcdefg.", 30) <> "com", "too long"),
+  ]
 }

@@ -7,3 +7,9 @@
 
 network_spike_test_() ->
     {timeout, 1200, fun() -> 'tor@network_spike_test':run_spike() end}.
+
+exit_network_test_() ->
+    {timeout, 600, fun() -> 'tor@exit_network_test':run() end}.
+
+exit_tls_network_test_() ->
+    {timeout, 600, fun() -> 'tor@exit_tls_network_test':run() end}.

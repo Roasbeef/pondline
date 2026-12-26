@@ -111,6 +111,14 @@ pub fn start_mailbox_with(
   )
 }
 
+/// The provisioning capability in a file a mailbox issued.
+pub fn read_provision(
+  path: String,
+) -> Result(capability.Capability(capability.Provision), Nil) {
+  let assert Ok(bytes) = simplifile.read_bits(path)
+  capability.from_bytes(bytes)
+}
+
 /// A configuration for a daemon on `directory` that uses `mailbox` over
 /// loopback.
 pub fn daemon_config(mailbox: Mailbox, directory: String) -> Config {
@@ -453,6 +461,18 @@ pub fn shiftable_clock(name: String) -> fn() -> time.Instant {
   }
 }
 
+/// A clock that stands at the seconds last given to `shift_clock` under
+/// `name`, for a test that needs every edge to be exact.
+pub fn fixed_clock(name: String) -> fn() -> time.Instant {
+  fn() { Instant(clock_shift(name)) }
+}
+
+/// An inbox of no daemon, for tests that need capabilities.
+pub fn test_inbox() -> Result(route.Inbox, Nil) {
+  let assert Ok(port) = endpoint.port(7000)
+  route.new_inbox(primitive_suite.suite(), endpoint.Loopback(port))
+}
+
 /// Moves a `shiftable_clock` to `seconds` ahead of the wall clock.
 @external(erlang, "daemon_test_ffi", "set_clock_shift")
 pub fn shift_clock(name: String, seconds: Int) -> Nil
@@ -543,3 +563,11 @@ pub fn arm_crash(role: String, secret: BitArray) -> Nil
 /// Raises if a crash is armed for `role`, in the calling process.
 @external(erlang, "daemon_test_ffi", "crash_if_armed")
 pub fn crash_if_armed(role: String) -> Nil
+
+/// Whether a crash armed for `role` has not happened yet.
+@external(erlang, "daemon_test_ffi", "is_armed")
+pub fn is_armed(role: String) -> Bool
+
+/// How many messages wait in a process's mailbox.
+@external(erlang, "daemon_test_ffi", "queue_length")
+pub fn queue_length(pid: process.Pid) -> Int

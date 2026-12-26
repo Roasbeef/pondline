@@ -10,8 +10,8 @@
 #
 # A row names a model: a source file (pairing.pv.in for the handshake,
 # ticket.pv.in for the sealed invitation, rendezvous.pv.in for pairing by
-# spoken code) and a set of cpp macros applied to
-# it. Each macro is either an adversary scenario or a deliberate defect in
+# spoken code, intro.pv.in for a request to a named daemon) and a set of cpp
+# macros applied to it. Each macro is either an adversary scenario or a deliberate defect in
 # the protocol (the source lists both). The expectation is one letter per
 # query, in the order the queries appear in the source: T means ProVerif
 # must prove the query, F means it must find an attack. A query the prover
@@ -65,6 +65,17 @@ command -v cpp >/dev/null || { echo "cpp not on PATH" >&2; exit 2; }
 # R1 an inviter releases, R2 a joiner accepts: reachability, so F is the
 #    expected letter (ProVerif says "false" when it finds the event)
 # NO_Q1 drops Q1, so those rows have five letters, Q2 first.
+#
+# intro.pv.in, S1, S2, A1, O1, H1, M1 then R1:
+# S1 the sealed ticket secret is secret, S2 so is the description (both when
+#    the request was sealed to an honest daemon's key)
+# A1 a Hello accepted for a ticket sealed to an honest key was built by that
+#    daemon
+# O1 no redemption before approval
+# H1 Q seals only to the document that hashes to the record's key_hash
+# M1 an opened request that carries an honest ticket is the bytes Q sealed
+# R1 an offer accepts an honest daemon's Hello: reachability, so F is
+#    expected (it keeps every T above from being vacuous)
 table=$(cat <<'EOF'
 pairing | base                 |                                             | TTTTTTTTT
 pairing | break_dh             | BREAK_DH                                    | TTTTTTTTT
@@ -124,6 +135,22 @@ rendezvous | rv_oracle_both       | DH_ORACLE BREAK_KEM              | FTTTFF
 rendezvous | rv_oracle_no_kemeleon | DH_ORACLE NO_KEMELEON           | FTTTFF
 rendezvous | rv_oracle_no_key2    | DH_ORACLE NO_KEY2                | FTTTFF
 rendezvous | rv_oracle_reveal_both | DH_ORACLE REVEAL_PW BREAK_KEM   | FFTTFF
+intro   | intro_base                |                                              | TTTTTTF
+intro   | intro_break_dh            | BREAK_DH                                     | TTTTTTF
+intro   | intro_break_kem           | BREAK_KEM                                    | TTTTTTF
+intro   | intro_break_both          | BREAK_DH BREAK_KEM                           | FFFTTFF
+intro   | intro_weak_kem            | WEAK_KEM                                     | TTTTTTF
+intro   | intro_leak                | LEAK_INTRO                                   | FFFTTFF
+intro   | intro_no_hash_check       | NO_HASH_CHECK                                | FFFTFFF
+intro   | intro_no_approval         | NO_APPROVAL                                  | TTTFTTF
+intro   | intro_unbound             | UNBOUND_COMBINER                             | TTTTTTF
+intro   | intro_unbound_dh          | UNBOUND_COMBINER BREAK_DH                    | TTTTTTF
+intro   | intro_unbound_kem         | UNBOUND_COMBINER BREAK_KEM                   | TTTTTTF
+intro   | intro_unbound_weak_dh     | UNBOUND_COMBINER WEAK_KEM BREAK_DH           | TTTTTTF
+intro   | intro_unbound_weak_kem    | UNBOUND_COMBINER WEAK_KEM BREAK_KEM          | TTTTTTF
+intro   | intro_no_aad_weak         | UNBOUND_AAD WEAK_KEM                         | TTTTTTF
+intro   | intro_unbound_no_aad      | UNBOUND_COMBINER UNBOUND_AAD                 | TTTTTTF
+intro   | intro_unbound_no_aad_weak | UNBOUND_COMBINER UNBOUND_AAD WEAK_KEM        | TTTTTFF
 EOF
 )
 

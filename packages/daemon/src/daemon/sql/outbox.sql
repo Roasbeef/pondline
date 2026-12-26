@@ -50,6 +50,12 @@ WHERE envelope = ?;
 -- name: MarkFailed :exec
 UPDATE outbox SET status = 'failed' WHERE envelope = ?;
 
+-- A Hello is never sent again, so a contact has at most one, and a failed
+-- one was given up on for good. The outbox_due index finds it by status.
+
+-- name: FailedHellos :many
+SELECT contact FROM outbox WHERE status = 'failed' AND kind = 'handshake';
+
 -- name: Reschedule :exec
 UPDATE outbox SET attempts = ?, next_attempt_at = ?
 WHERE envelope = ?;

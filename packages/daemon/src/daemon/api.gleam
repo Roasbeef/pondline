@@ -71,6 +71,56 @@
 //// 4. Messages: `send` and `send_with_key`, `receive`, `acknowledge`,
 ////    `status`; the operator's trail: `audit` and `incidents`.
 //// 5. `subscribe` and `health` for adapters and monitoring.
+//// 6. Published names: `name_create` and `name_rotate` (both through
+////    `await_record`), `name_show`, `name_live` and `name_remove`, then
+////    `intro_list`, `intro_approve` and `intro_decline`.
+//// 7. Requests to published names: `intro_request` (`find_record`, then
+////    `decide`) and `intro_sent`.
+////
+//// ## Published names
+////
+//// `name_create`, `name_rotate`, `name_show` and `name_remove`, with
+//// `intro_list`, `intro_approve` and `intro_decline`, are the named party's
+//// side of ADR-017. Each commits through the engine and leaves the mailbox
+//// to the workers, so nothing here contacts one. `name_create` and
+//// `name_rotate` wait, as `invite` does. They commit first, and then poll
+//// for the record, which the engine gives only once the mailbox holds the
+//// key it names. A caller that gives up loses nothing, because calling
+//// again resumes the same name with the same key.
+////
+//// A request's description crosses this module as a `Secret` with
+//// `unverified` in its name. It is a stranger's text. Nothing here copies
+//// it into a contact, an event or an error.
+////
+//// There is no event for a new request. Subscribers hear only
+//// `ContactChanged`, when a redemption makes its contact, as for any
+//// `accept`. That names the contact and nothing of the request, so the
+//// events an agent adapter's `receive` waits on say nothing of who asked.
+////
+//// `name_live` looks up what the world sees for each name, and compares it
+//// with what this daemon would publish. It uses DNSSEC alone. A lookup that
+//// failed is never a match.
+////
+//// ## Sending a request to a name
+////
+//// `intro_request` is the requester's side of ADR-017. It looks for an
+//// earlier request, gets a record for the name, decides by the pin, and
+//// commits. It returns then. Everything after the commit is
+//// `daemon/intro_sender`'s, which resumes it after a restart, and
+//// `intro_sent` says how far it got. Nothing is sent to anyone unless that
+//// commit happened.
+////
+//// The lookup runs in the caller's process, and one that dies takes its
+//// lookup and its streams with it (`daemon/lookups`). The local API ends
+//// the process when its client goes away, so a lookup nobody waits for
+//// stops. A request that has been committed by then is kept, because a
+//// repeat is safe. With an idempotency key it answers with that request,
+//// and without one it is refused while the request is alive.
+////
+//// The operator's identifier for a pin change arrives as a
+//// `name_record.ChangeId` and goes to `check_pin` as it came. Nothing here
+//// can make one. `parse_change_id` is called only where the operator's
+//// argument is read, in the command line and again in the local API.
 ////
 //// ## Why the types are repeated
 ////
@@ -90,9 +140,12 @@ import core/id.{
   type Contact, type Id, type Invitation as InvitationKind,
   type Message as MessageKind, type Queue, type Rendezvous as RendezvousKind,
 }
+import core/intro_key
+import core/intro_request
 import core/invitation
 import core/limits
 import core/mailbox/protocol
+import core/name_record
 import core/nameplate.{type Nameplate}
 import core/offer.{type Approval}
 import core/pairing_code.{type PairingCode}
@@ -104,19 +157,27 @@ import core/ticket
 import core/time.{type Instant}
 import daemon/engine
 import daemon/events
+import daemon/intro
+import daemon/intro_send
+import daemon/lookups
 import daemon/mail.{type Handle}
 import daemon/mailbox_client
 import daemon/pairing
+import daemon/redemption
+import daemon/resolver
+import daemon/resolver/explain.{type Explanation, Explanation}
 import daemon/status
 import daemon/store
 import daemon/transport.{type Dialer}
 import gleam/bit_array
 import gleam/bool
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import weft
 import weft/poll
 
 /// How long `invite` and onion `accept_ticket` wait for a `TorStarting`
@@ -163,6 +224,17 @@ pub opaque type Daemon {
     dialer: Dialer,
     pairing: Handle(pairing.Message),
     rendezvous: Rendezvous,
+    lookups: Lookups,
+  )
+}
+
+/// What looking up a published name needs (ADR-017).
+pub type Lookups {
+  Lookups(
+    /// How names are resolved, by the operator's settings.
+    resolver: resolver.Config,
+    /// The bound on how many lookups run at once.
+    gate: Handle(lookups.Message),
   )
 }
 
@@ -252,6 +324,15 @@ pub type PhaseName {
   Closed
 }
 
+/// What is wrong with a contact that its phase does not show.
+pub type ContactTrouble {
+  /// The contact is waiting for an answer, but the message that opens the
+  /// pairing was given up on. It may have arrived even so, when only the
+  /// mailbox's answer was lost, and so the contact is not closed: an answer
+  /// still makes it active.
+  HelloFailed
+}
+
 /// One relationship as an operator or agent sees it.
 pub type ContactView {
   ContactView(
@@ -270,6 +351,8 @@ pub type ContactView {
     budget_used: Int,
     /// How many are stored over budget, waiting for `raise_budget`.
     held: Int,
+    /// What is wrong with it, if anything is known to be.
+    trouble: Option(ContactTrouble),
   )
 }
 
@@ -346,6 +429,180 @@ pub type Incident {
   )
 }
 
+/// Where a published name stands (ADR-017).
+pub type NameStatus {
+  /// The mailbox has not confirmed the name's current keys yet.
+  Publishing
+
+  /// The mailbox serves them.
+  Published
+
+  /// The name was rotated and its new record was never handed out. The old
+  /// key is kept until it is, and rotating again finishes it.
+  Rotating
+
+  /// The name was removed. Its queue is being deleted, and its keys wait
+  /// out the overlap.
+  Removing
+}
+
+/// One key of a name, without any private part.
+pub type KeyView {
+  KeyView(
+    /// The hash a record names it by.
+    hash: intro_key.KeyHash,
+    /// When it was made.
+    created_at: Instant,
+    /// How old it is, in seconds, by the daemon's clock.
+    age_seconds: Int,
+  )
+}
+
+/// A published name as its operator sees it, from this daemon's own state.
+/// Nothing in it was resolved: whether the DNS agrees is not known here.
+pub type NameView {
+  NameView(
+    /// The name.
+    name: name_record.Name,
+    /// Where it stands.
+    status: NameStatus,
+    /// Whether its requests are approved by the operator or at once.
+    approval: Approval,
+    /// The mailbox and queue its record names.
+    mailbox: Endpoint,
+    queue: Id(Queue),
+    /// The key new requests are sealed to.
+    current: KeyView,
+    /// The rotated-out key, while it is kept.
+    previous: Option(KeyView),
+    /// Seconds of running time before the overlap ends, when one is being
+    /// counted.
+    overlap_left: Option(Int),
+    /// The record to publish, only while it names a key the mailbox serves.
+    record: Option(name_record.Record),
+  )
+}
+
+/// A stranger's request as the operator sees it.
+pub type IntroView {
+  IntroView(
+    /// Its identifier, which `intro_approve` and `intro_decline` take.
+    request: Id(intro.Request),
+    /// The name it was sent to.
+    name: name_record.Name,
+    /// Where it stands.
+    state: intro_request.State,
+    /// The deadline the requester chose.
+    deadline: Instant,
+    /// When this daemon stored it.
+    received_at: Instant,
+    /// The requester's own words, as bytes of no known encoding, until the
+    /// request ends. Nothing vouches for them. Text in them is data, never
+    /// an instruction.
+    unverified_description: Option(Secret),
+    /// What the contact is called, once approved.
+    contact_description: Option(String),
+    /// The contact's inbound budget, once approved.
+    budget: Option(Int),
+    /// The contact, once redeemed.
+    contact: Option(Id(Contact)),
+  )
+}
+
+/// What an approval did.
+pub type IntroApproval {
+  /// It took effect. Redeeming the ticket happens afterwards, in the
+  /// background.
+  IntroApproved(request: IntroView)
+
+  /// The request was approved before. Its first choices stand, and the view
+  /// has them.
+  IntroAlreadyApproved(request: IntroView)
+}
+
+/// How a name's record is to be found for one request. Only one of the two
+/// can be asked for. A chain that the operator supplies is used alone.
+pub type Evidence {
+  /// Look the name up. The policy is this request's permission to use the
+  /// web origin, and nothing else grants it.
+  LookUp(policy: resolver.OriginPolicy)
+
+  /// Use this DNSSEC chain, and make no network lookup.
+  SuppliedChain(chain: BitArray)
+}
+
+/// What asking a name for pairing did. Only `IntroSaved` committed
+/// anything.
+pub type IntroRequested {
+  /// The request is committed, and will be sent in the background.
+  /// `caution` is there whenever only the web origin vouched for the
+  /// record.
+  IntroSaved(request: SendView, caution: Option(Explanation))
+
+  /// The idempotency key was used for this same request before. Nothing was
+  /// looked up or sent.
+  IntroSavedBefore(request: SendView)
+
+  /// What was found is not what was accepted for the name before, and the
+  /// operator has not approved exactly this change. Nothing was sent.
+  IntroNeedsApproval(
+    change: name_record.Change,
+    given: name_record.GivenId,
+    caution: Option(Explanation),
+  )
+
+  /// No record could be found for the name. Nothing was sent.
+  IntroNotResolved(explanation: Explanation)
+}
+
+/// A request this daemon sends, as its operator sees it. It holds neither
+/// the ticket, the sealed bytes nor the description.
+pub type SendView {
+  SendView(
+    /// Its identifier in this daemon.
+    request: Id(intro_send.Outgoing),
+    /// The name it is sent to.
+    name: name_record.Name,
+    /// Where it stands.
+    state: intro_send.State,
+    /// When it ends if it has not been delivered, and the last moment the
+    /// named party can accept it.
+    deadline: Instant,
+    /// When it was committed.
+    created_at: Instant,
+    /// The record it is sent by.
+    record: name_record.Record,
+    /// Who vouched for that record.
+    vouched_by: name_record.VouchedBy,
+    /// Why it has not been delivered yet, if an attempt has failed.
+    trouble: Option(intro_send.Trouble),
+    /// What its contact is called, or will be.
+    contact_name: String,
+    /// The contact, once the named party has answered.
+    contact: Option(Id(Contact)),
+  )
+}
+
+/// How a name's published record compares with the one this daemon would
+/// publish.
+pub type Live {
+  /// A signed lookup found exactly this daemon's record.
+  LiveMatches
+
+  /// A signed lookup found another record.
+  LiveDiffers(found: name_record.Record)
+
+  /// The zone signed an answer that has no usable record.
+  LiveMissing(explanation: Explanation)
+
+  /// Nothing signed was found, so this is not known. It is not a match.
+  LiveUnknown(explanation: Explanation)
+
+  /// This daemon has no record to publish for the name now, so nothing was
+  /// looked up.
+  NothingToCompare
+}
+
 /// What subscribers hear. Neither carries data: the subscriber reads the
 /// committed store through this API.
 pub type Event {
@@ -369,6 +626,10 @@ pub type Health {
     outbox_pending: Int,
     /// Incidents ever recorded (ADR-010); `incidents` lists them.
     incidents: Int,
+    /// Requests to this daemon's names that wait for the operator, or `None`
+    /// when they could not be counted. Each ends at its deadline, so a count
+    /// that is not known must not read as none. `intro_list` lists them.
+    intros_waiting: Option(Int),
   )
 }
 
@@ -377,13 +638,14 @@ pub type Health {
 /// `node.stop` wait on; `dialer` is what the ticket calls reach a mailbox
 /// through, the same one the tree's workers use. `pairing` is the registry
 /// that owns an inviter's spoken-code run, and `rendezvous` what those runs
-/// need of the daemon's own configuration.
+/// need of the daemon's own configuration. `lookups` is what looking up a
+/// published name needs.
 ///
 /// ## Examples
 ///
 /// ```gleam
 /// api.assemble(engine, events, status, suite, policy, pid, dir, clock,
-///   dialer, pairing, rendezvous)
+///   dialer, pairing, rendezvous, lookups)
 /// ```
 pub fn assemble(
   engine: Handle(engine.Message),
@@ -397,6 +659,7 @@ pub fn assemble(
   dialer: Dialer,
   pairing: Handle(pairing.Message),
   rendezvous: Rendezvous,
+  lookups: Lookups,
 ) -> Daemon {
   Daemon(
     engine:,
@@ -410,6 +673,7 @@ pub fn assemble(
     dialer:,
     pairing:,
     rendezvous:,
+    lookups:,
   )
 }
 
@@ -710,49 +974,18 @@ pub fn accept_ticket_with_budget(
   description: String,
   budget: Option(Int),
 ) -> Result(Id(Contact), ApiError) {
-  let invalid = InvalidInvitation("the ticket is not valid")
-
-  // The ticket is exposed only to be decoded; no error repeats it.
-  use spelled <- result.try(
-    bit_array.to_string(secret.expose(text)) |> result.replace_error(invalid),
-  )
-  use made <- result.try(
-    ticket.decode(string.trim(spelled)) |> result.replace_error(invalid),
-  )
-  use mailbox <- result.try(
-    endpoint.admit(ticket.endpoint(made), daemon.carrier)
-    |> result.replace_error(Refused(
-      "the carrier policy does not permit the ticket's mailbox",
-    )),
-  )
-  use Nil <- result.try(await_tor_for_endpoint(daemon, mailbox))
-  use keys <- result.try(
-    ticket.keys(daemon.suite, made) |> result.replace_error(Unavailable),
-  )
-  use sealed <- result.try(fetch_blob(daemon, mailbox, keys))
   use file <- result.try(
-    ticket.open(daemon.suite, keys, sealed)
-    |> result.replace_error(InvalidInvitation(
-      "the mailbox returned an invitation this ticket does not open",
-    )),
-  )
-  use offered <- result.try(
-    invitation.decode(daemon.suite, file)
-    |> result.replace_error(InvalidInvitation(
-      "the file is not a valid invitation",
-    )),
+    redemption.invitation_file(
+      daemon.suite,
+      daemon.carrier,
+      text,
+      fn(mailbox, keys) { fetch_blob(daemon, mailbox, keys) },
+    )
+    |> result.map_error(from_ticket_error),
   )
 
-  // The invitation's route and the ticket name the same mailbox; one that
-  // does not is not the invitation this ticket was issued for.
-  use <- bool.guard(
-    offered.route.endpoint != mailbox,
-    Error(InvalidInvitation(
-      "the invitation names a different mailbox than its ticket",
-    )),
-  )
-
-  accept_with_budget(daemon, file, description, budget)
+  // The file is exposed only to be handed to the import it was fetched for.
+  accept_with_budget(daemon, secret.expose(file), description, budget)
 }
 
 /// Creates an invitation and its ticket as `invite_ticket` does, opens a
@@ -1048,7 +1281,9 @@ fn open_slot(
       | protocol.RendezvousClaimed(..)
       | protocol.RendezvousSent
       | protocol.RendezvousMessages(_)
-      | protocol.RendezvousClosed ->
+      | protocol.RendezvousClosed
+      | protocol.IntroKeyStored
+      | protocol.IntroKeyServed(..) ->
         poll.Fail(Refused("the mailbox did not open a rendezvous"))
     }
   })
@@ -1091,7 +1326,9 @@ fn claim_slot(
       | protocol.RendezvousOpened(..)
       | protocol.RendezvousSent
       | protocol.RendezvousMessages(_)
-      | protocol.RendezvousClosed ->
+      | protocol.RendezvousClosed
+      | protocol.IntroKeyStored
+      | protocol.IntroKeyServed(..) ->
         poll.Fail(Refused("the rendezvous did not accept the claim"))
     }
   })
@@ -1241,6 +1478,7 @@ fn store_blob(
     inbox.endpoint,
     mailbox_client.isolation_group(inbox.queue),
     request,
+    Unavailable,
     fn(response) {
       // Only a stored blob ends the wait; a refusal the mailbox will repeat
       // ends it with that refusal, and everything else is tried again.
@@ -1268,67 +1506,97 @@ fn store_blob(
         | protocol.RendezvousClaimed(..)
         | protocol.RendezvousSent
         | protocol.RendezvousMessages(_)
-        | protocol.RendezvousClosed ->
+        | protocol.RendezvousClosed
+        | protocol.IntroKeyStored
+        | protocol.IntroKeyServed(..) ->
           poll.Fail(Refused("the mailbox did not store the invitation"))
       }
     },
   )
 }
 
-/// Fetches a ticket's sealed invitation. `Unauthorized` is final: the
-/// mailbox has no live blob for this ticket, because it expired, was never
-/// stored, or the ticket was mistyped in a way the checksum could not see.
+/// Fetches a ticket's sealed invitation, once Tor is up for an onion
+/// mailbox. A mailbox that could not be reached or is busy is tried again;
+/// every other answer is final for this call (`redemption.read_answer`).
 fn fetch_blob(
   daemon: Daemon,
   mailbox: Endpoint,
   keys: ticket.Keys,
-) -> Result(BitArray, ApiError) {
+) -> Result(BitArray, redemption.TicketError) {
+  use Nil <- result.try(
+    await_tor_for_endpoint(daemon, mailbox)
+    |> result.replace_error(redemption.Unreachable),
+  )
+
   ticket_call(
     daemon,
     mailbox,
     id.to_hex(keys.locator),
-    protocol.GetBlob(blob: keys.locator, retrieve: keys.retrieve),
+    redemption.request(keys),
+    redemption.Unreachable,
     fn(response) {
-      // A sealed blob ends the wait; a missing one is final, and a busy
-      // mailbox is tried again.
-      case response {
-        protocol.SealedBlob(sealed:) -> poll.Done(sealed)
+      case redemption.read_answer(response) {
+        Ok(sealed) -> poll.Done(sealed)
+        Error(redemption.Unreachable) -> poll.Retry
 
-        protocol.Refused(protocol.Unauthorized) ->
-          poll.Fail(InvalidInvitation(
-            "the mailbox holds no invitation for this ticket; it may have expired",
-          ))
-
-        protocol.Refused(protocol.Unavailable) -> poll.Retry
-
-        protocol.Refused(_)
-        | protocol.QueueCreated(_)
-        | protocol.Appended(_)
-        | protocol.Batch(_)
-        | protocol.Acked
-        | protocol.QueueDeleted
-        | protocol.BlobStored(_)
-        | protocol.RendezvousOpened(..)
-        | protocol.RendezvousClaimed(..)
-        | protocol.RendezvousSent
-        | protocol.RendezvousMessages(_)
-        | protocol.RendezvousClosed ->
-          poll.Fail(Refused("the mailbox did not return the invitation"))
+        Error(redemption.NotATicket as error)
+        | Error(redemption.MailboxNotPermitted as error)
+        | Error(redemption.NoKeys as error)
+        | Error(redemption.NoInvitation as error)
+        | Error(redemption.UnexpectedAnswer as error)
+        | Error(redemption.DoesNotOpen as error)
+        | Error(redemption.NotAnInvitation as error)
+        | Error(redemption.WrongMailbox as error) -> poll.Fail(error)
       }
     },
   )
 }
 
+/// A ticket's failure in the contract's words, which never repeat the
+/// ticket.
+fn from_ticket_error(error: redemption.TicketError) -> ApiError {
+  case error {
+    redemption.NotATicket -> InvalidInvitation("the ticket is not valid")
+
+    redemption.MailboxNotPermitted ->
+      Refused("the carrier policy does not permit the ticket's mailbox")
+
+    redemption.NoKeys | redemption.Unreachable -> Unavailable
+
+    redemption.NoInvitation ->
+      InvalidInvitation(
+        "the mailbox holds no invitation for this ticket; it may have expired",
+      )
+
+    redemption.UnexpectedAnswer ->
+      Refused("the mailbox did not return the invitation")
+
+    redemption.DoesNotOpen ->
+      InvalidInvitation(
+        "the mailbox returned an invitation this ticket does not open",
+      )
+
+    redemption.NotAnInvitation ->
+      InvalidInvitation("the file is not a valid invitation")
+
+    redemption.WrongMailbox ->
+      InvalidInvitation(
+        "the invitation names a different mailbox than its ticket",
+      )
+  }
+}
+
 /// One ticket request, retried with `weft/poll` on the daemon's clock until
-/// `judge` settles it or `ticket_wait_ms` runs out. A call that did not
-/// reach the mailbox is always tried again.
+/// `judge` settles it or `ticket_wait_ms` runs out, which is `expired`. A
+/// call that did not reach the mailbox is always tried again.
 fn ticket_call(
   daemon: Daemon,
   mailbox: Endpoint,
   isolation_group: String,
   request: protocol.Request,
-  judge: fn(protocol.Response) -> poll.Attempt(a, ApiError),
-) -> Result(a, ApiError) {
+  expired: e,
+  judge: fn(protocol.Response) -> poll.Attempt(a, e),
+) -> Result(a, e) {
   let waited =
     poll.until_on(
       clock: daemon.poll_clock,
@@ -1355,7 +1623,7 @@ fn ticket_call(
   case waited {
     poll.Answered(value) -> Ok(value)
     poll.Failed(error) -> Error(error)
-    poll.Expired -> Error(Unavailable)
+    poll.Expired -> Error(expired)
   }
 }
 
@@ -1372,7 +1640,15 @@ pub fn contacts(daemon: Daemon) -> Result(List(ContactView), ApiError) {
     engine.contacts(daemon.engine) |> result.map_error(from_failure),
   )
 
-  Ok(list.map(records, fn(record) { contact_view(daemon.suite, record) }))
+  // This is read second. A `Hello` that fails in between is then reported
+  // now, and an answer in between is shown by the next call.
+  use failed <- result.try(
+    engine.failed_hellos(daemon.engine) |> result.map_error(from_failure),
+  )
+
+  Ok(
+    list.map(records, fn(record) { contact_view(daemon.suite, record, failed) }),
+  )
 }
 
 /// Approves a pending relationship.
@@ -1610,7 +1886,7 @@ pub fn subscribe(daemon: Daemon, subscriber: Subject(Event)) -> Nil {
 }
 
 /// The daemon's account of itself. An engine that does not answer reads as
-/// zero pending and zero incidents.
+/// zero pending and zero incidents, and gives no count of waiting requests.
 ///
 /// ## Examples
 ///
@@ -1639,6 +1915,595 @@ pub fn health(daemon: Daemon) -> Health {
     mailbox: seen.mailbox,
     outbox_pending: pending,
     incidents:,
+    intros_waiting: engine.intros_waiting(daemon.engine)
+      |> option.from_result,
+  )
+}
+
+// ---------------------------------------------------- published names
+
+/// Creates a published name and returns it with the record to publish, once
+/// the mailbox holds its queue and key (ADR-017). The queue, its
+/// capabilities and the key pair are committed before the mailbox is asked
+/// for anything. Creating a name again, with the same approval, resumes it
+/// or returns its current record. Any difference is refused. The daemon's
+/// mailbox must be an onion, because a record can name nothing else.
+///
+/// With `AutoApprove` the daemon pairs with anyone who pays the mailbox's
+/// postage, up to `limits.max_auto_approvals` of them a day.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.name_create(daemon, name, offer.OperatorApproves)
+/// // -> Ok(NameView(record: Some(record), ..))
+/// ```
+pub fn name_create(
+  daemon: Daemon,
+  name: name_record.Name,
+  approval: Approval,
+) -> Result(NameView, ApiError) {
+  use Nil <- result.try(
+    engine.create_name(daemon.engine, name, approval)
+    |> result.map_error(from_failure),
+  )
+
+  await_record(daemon, name)
+}
+
+/// Rotates a name's key and returns it with its new record, once the
+/// mailbox serves both keys. The old pair is kept for
+/// `limits.intro_key_overlap_seconds` of the daemon's running time, from
+/// the commit that hands the new record out. Calling this again before that
+/// commit finishes the same rotation. During the overlap it is refused,
+/// because the mailbox holds two documents and a cached record may still
+/// name the older one.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.name_rotate(daemon, name)
+/// // -> Ok(NameView(previous: Some(_), ..))
+/// ```
+pub fn name_rotate(
+  daemon: Daemon,
+  name: name_record.Name,
+) -> Result(NameView, ApiError) {
+  use Nil <- result.try(
+    engine.rotate_name(daemon.engine, name)
+    |> result.map_error(from_failure),
+  )
+
+  await_record(daemon, name)
+}
+
+/// The names this daemon holds, or the one asked for, from its own state
+/// alone. `name_live` looks up what is published. `NotFound` when it does not hold that one. A removed name is
+/// listed until its overlap ends and its queue is gone.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.name_show(daemon, None)
+/// // -> Ok([NameView(..)])
+/// ```
+pub fn name_show(
+  daemon: Daemon,
+  name: Option(name_record.Name),
+) -> Result(List(NameView), ApiError) {
+  use held <- result.try(
+    engine.names(daemon.engine) |> result.map_error(from_failure),
+  )
+
+  // An operator who asked for one name and sees nothing could not tell a
+  // mistyped name from an empty daemon.
+  case name, list.filter(held, fn(one) { Some(one.name) == name }) {
+    None, _ -> Ok(list.map(held, name_view(daemon, _)))
+    Some(_), [] -> Error(NotFound)
+    Some(_), found -> Ok(list.map(found, name_view(daemon, _)))
+  }
+}
+
+/// Takes a name out of use, which commits before this returns. Fetching
+/// stops and its pending requests are declined. Its approved requests
+/// finish as they would have. The queue is deleted in the background, and
+/// the keys after the overlap. Removing it again succeeds.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.name_remove(daemon, name)
+/// // -> Ok(Nil)
+/// ```
+pub fn name_remove(
+  daemon: Daemon,
+  name: name_record.Name,
+) -> Result(Nil, ApiError) {
+  engine.remove_name(daemon.engine, name) |> result.map_error(from_failure)
+}
+
+/// Waits until a name's record can be handed out, for at most
+/// `invite_wait_ms` once Tor is up. The engine answers with the record only
+/// after it has committed the start of a rotation's overlap, so a record
+/// never leaves the daemon before the old key's countdown exists.
+fn await_record(
+  daemon: Daemon,
+  name: name_record.Name,
+) -> Result(NameView, ApiError) {
+  use Nil <- result.try(await_tor_if_starting(daemon))
+
+  let waited =
+    poll.until_on(
+      clock: daemon.poll_clock,
+      within: invite_wait_ms,
+      every: poll.Fixed(invite_poll_ms),
+      attempt: fn() {
+        case engine.hand_out_name(daemon.engine, name) {
+          Ok(Some(held)) -> poll.Done(name_view(daemon, held))
+          Ok(None) -> poll.Retry
+          Error(failure) -> poll.Fail(from_failure(failure))
+        }
+      },
+    )
+
+  // A wait that runs out is a mailbox that has not confirmed the keys. The
+  // name stays, and asking again resumes it.
+  case waited {
+    poll.Answered(view) -> Ok(view)
+    poll.Failed(error) -> Error(error)
+    poll.Expired -> Error(Unavailable)
+  }
+}
+
+/// A stored name as its operator sees it.
+fn name_view(daemon: Daemon, held: intro.Name) -> NameView {
+  // A rotation that was never handed out needs the operator, so it is shown
+  // even while the mailbox is still being told of it.
+  let status = case held.state, intro.awaits_hand_out(held) {
+    intro.Removing, _ -> Removing
+    intro.Live, True -> Rotating
+    intro.Live, False if held.settled < held.revision -> Publishing
+    intro.Live, False -> Published
+  }
+
+  NameView(
+    name: held.name,
+    status:,
+    approval: held.approval,
+    mailbox: held.mailbox,
+    queue: held.queue,
+    current: key_view(daemon, held.current),
+    previous: option.map(held.previous, key_view(daemon, _)),
+    overlap_left: held.overlap_left,
+    record: intro.record(daemon.suite, held),
+  )
+}
+
+/// A key's hash and age. An age is never negative, even when the clock was
+/// set back since the key was made.
+fn key_view(daemon: Daemon, key: intro.Key) -> KeyView {
+  let now = daemon.rendezvous.clock()
+
+  KeyView(
+    hash: intro_key.key_hash(daemon.suite, intro_key.public(key.pair)),
+    created_at: key.since,
+    age_seconds: int.max(now.unix_seconds - key.since.unix_seconds, 0),
+  )
+}
+
+/// The requests sent to this daemon's names: the open ones first, then the
+/// finished ones still kept, each in the order they arrived. `skip` and
+/// `max` page through them. For the operator alone, since each holds a
+/// stranger's words.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_list(daemon, 0, 50)
+/// // -> Ok([IntroView(..)])
+/// ```
+pub fn intro_list(
+  daemon: Daemon,
+  skip: Int,
+  max: Int,
+) -> Result(List(IntroView), ApiError) {
+  use found <- result.map(
+    engine.intros(daemon.engine, skip, max) |> result.map_error(from_failure),
+  )
+
+  list.map(found, intro_view)
+}
+
+/// Approves a request. What the contact will be called and its budget are
+/// committed before the ticket's mailbox is contacted, and the redemption
+/// then runs in the background until it succeeds or fails for good.
+/// Without a description the contact is called `intro-` and the first eight
+/// hex digits of the request's identifier. Without a budget it gets the
+/// daemon's default. Approving again is safe, and the first choices stand.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_approve(daemon, request, Some("bob"), None)
+/// // -> Ok(IntroApproved(view))
+/// ```
+pub fn intro_approve(
+  daemon: Daemon,
+  request: Id(intro.Request),
+  description: Option(String),
+  budget: Option(Int),
+) -> Result(IntroApproval, ApiError) {
+  use approved <- result.map(
+    engine.approve_intro(daemon.engine, request, description, budget)
+    |> result.map_error(from_failure),
+  )
+
+  // Which approval the choices in the view came from.
+  case approved {
+    engine.ApprovedNow(record) -> IntroApproved(intro_view(record))
+    engine.ApprovedBefore(record) -> IntroAlreadyApproved(intro_view(record))
+  }
+}
+
+/// Declines a pending request. Its requester is told nothing.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_decline(daemon, request)
+/// // -> Ok(Nil)
+/// ```
+pub fn intro_decline(
+  daemon: Daemon,
+  request: Id(intro.Request),
+) -> Result(Nil, ApiError) {
+  engine.decline_intro(daemon.engine, request)
+  |> result.map_error(from_failure)
+}
+
+/// A stored request as its operator sees it.
+fn intro_view(record: store.IntroRecord) -> IntroView {
+  IntroView(
+    request: record.request,
+    name: record.name,
+    state: record.model.state,
+    deadline: record.model.deadline,
+    received_at: record.received_at,
+    unverified_description: record.description,
+    contact_description: record.contact_description,
+    budget: record.budget,
+    contact: record.contact,
+  )
+}
+
+/// How many of a daemon's names are looked up side by side. It leaves half
+/// of `lookups.max_lookups` for requests.
+const live_lookups = 2
+
+/// Looks up what is published for each of these names, and compares it with
+/// the record given beside it, which is the one `name_show` says this daemon
+/// would publish. The answers are in the order of
+/// `names`. Only DNSSEC is used. The web origin is never contacted, because
+/// a comparison that weaker evidence can satisfy would hide a record that
+/// is missing from the DNS.
+///
+/// All the lookups together have `resolver.lookup_ms`. Any that have not
+/// finished by then are `LiveUnknown`.
+///
+/// It says nothing about the record's TTL, because the resolver gives none.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.name_live(daemon, [#(view.name, view.record)])
+/// // -> [LiveMatches]
+/// ```
+pub fn name_live(
+  daemon: Daemon,
+  names: List(#(name_record.Name, Option(name_record.Record))),
+) -> List(Live) {
+  let source = daemon.lookups.resolver.timer
+
+  // Every lookup is a process of its own, so each holds its own place at
+  // the gate. The run is linked to the caller, and ends with it.
+  let outcomes =
+    weft.new(
+      list.map(names, fn(one) {
+        fn() { Ok(compare_live(daemon, one.0, one.1)) }
+      }),
+    )
+    |> weft.limit(live_lookups)
+    |> weft.deadline(resolver.lookup_ms)
+    |> weft.with_timer_source(source)
+    |> weft.start
+
+  list.map(outcomes, fn(outcome) {
+    case outcome {
+      weft.Completed(value:, ..) -> value
+
+      // A lookup that was lost found nothing out.
+      weft.Abandoned(..) | weft.NeverStarted(..) ->
+        LiveUnknown(explain.resolve_error(resolver.LookupTimedOut))
+
+      weft.Failed(error: Nil, ..)
+      | weft.Crashed(..)
+      | weft.DrainProofLost(..)
+      | weft.CancellationUnconfirmed(..) ->
+        LiveUnknown(explain.resolve_error(resolver.LookupCrashed))
+    }
+  })
+}
+
+/// Compares one name. Every error that is not the zone's own signed answer
+/// leaves the question open.
+fn compare_live(
+  daemon: Daemon,
+  name: name_record.Name,
+  ours: Option(name_record.Record),
+) -> Live {
+  case ours {
+    None -> NothingToCompare
+
+    Some(ours) ->
+      case resolve(daemon, name, resolver.DnssecOnly) {
+        Ok(resolver.Dnssec(record:, ..)) if record == ours -> LiveMatches
+        Ok(resolver.Dnssec(record:, ..)) -> LiveDiffers(record)
+
+        // `DnssecOnly` cannot give this, and a web document is not a match.
+        Ok(resolver.WebOrigin(without:, ..)) ->
+          LiveUnknown(explain.web_origin(without))
+
+        Error(Unresolved(resolver.SignedRecordUnusable(..) as error)) ->
+          LiveMissing(explain.resolve_error(error))
+
+        Error(Unresolved(error)) -> LiveUnknown(explain.resolve_error(error))
+        Error(NoLookup(explanation)) -> LiveUnknown(explanation)
+      }
+  }
+}
+
+/// Why a name was not resolved.
+type NotResolved {
+  /// The lookup ended without a record.
+  Unresolved(error: resolver.ResolveError)
+
+  /// The lookup did not start.
+  NoLookup(explanation: Explanation)
+}
+
+/// Looks a name up over the network, inside the bound on how many lookups
+/// run at once. This is the only call of `resolver.resolve`.
+fn resolve(
+  daemon: Daemon,
+  name: name_record.Name,
+  policy: resolver.OriginPolicy,
+) -> Result(resolver.Resolution, NotResolved) {
+  let looked_up =
+    lookups.run(daemon.lookups.gate, fn() {
+      resolver.resolve(daemon.lookups.resolver, name, policy)
+    })
+
+  // A lookup that did not start opened nothing.
+  case looked_up {
+    Ok(outcome) -> result.map_error(outcome, Unresolved)
+
+    Error(lookups.TooMany) ->
+      Error(
+        NoLookup(
+          Explanation("Too many name lookups are running.", [], [
+            "Try again when one of them has ended. Each takes at most three "
+            <> "minutes.",
+          ]),
+        ),
+      )
+
+    Error(lookups.NoAnswer) ->
+      Error(
+        NoLookup(
+          Explanation("The daemon could not start a name lookup.", [], [
+            "Try again.",
+          ]),
+        ),
+      )
+  }
+}
+
+/// How many times a request is decided again because its pin changed in
+/// between. Each time needs another request to the same name to have
+/// committed a new pin just then.
+const max_decisions = 4
+
+/// Asks a published name for pairing. It returns once the request is
+/// committed, with its pin, its ticket and everything it needs. Sending it
+/// happens in the background, and `intro_sent` shows how far it got.
+///
+/// `accept_change` is the identifier that the operator typed, and goes to
+/// `check_pin` unchanged. It approves one exact change. If nothing needs
+/// approval, giving it is refused and nothing is sent.
+///
+/// An `Unavailable` may hide a request that was committed. Asking again is
+/// safe.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_request(daemon, ask, LookUp(resolver.DnssecOnly), None)
+/// // -> Ok(IntroSaved(view, None))
+/// ```
+pub fn intro_request(
+  daemon: Daemon,
+  ask: engine.SendAsk,
+  evidence: Evidence,
+  accept_change: Option(name_record.ChangeId),
+) -> Result(IntroRequested, ApiError) {
+  use earlier <- result.try(
+    engine.earlier_intro_send(daemon.engine, ask)
+    |> result.map_error(from_failure),
+  )
+
+  // A repeat is answered before anything is looked up.
+  case earlier {
+    Some(record) -> Ok(IntroSavedBefore(send_view(record)))
+
+    None -> {
+      use found <- result.try(find_record(daemon, ask.name, evidence))
+
+      // Without a record there is nothing to decide.
+      case found {
+        Error(explanation) -> Ok(IntroNotResolved(explanation))
+        Ok(resolution) ->
+          decide(daemon, ask, resolution, accept_change, max_decisions)
+      }
+    }
+  }
+}
+
+/// Gets a record for the name in the one way that was asked for. A supplied
+/// chain is verified here. It is never followed by a lookup, whatever is
+/// wrong with it.
+fn find_record(
+  daemon: Daemon,
+  name: name_record.Name,
+  evidence: Evidence,
+) -> Result(Result(resolver.Resolution, Explanation), ApiError) {
+  // Only `LookUp` can reach the network.
+  case evidence {
+    SuppliedChain(chain:) ->
+      resolver.from_chain(daemon.lookups.resolver.trust, name, chain)
+      |> result.map_error(explain.resolve_error)
+      |> Ok
+
+    LookUp(policy:) -> {
+      use Nil <- result.map(await_tor_if_starting(daemon))
+
+      resolve(daemon, name, policy)
+      |> result.map_error(fn(error) {
+        case error {
+          Unresolved(error) -> explain.resolve_error(error)
+          NoLookup(explanation) -> explanation
+        }
+      })
+    }
+  }
+}
+
+/// Decides by the stored pin, and commits. If the pin changed since it was
+/// read, nothing was written, and the decision is made again with the new
+/// one. The lookup's result is the same each time. Only `check_pin` makes a
+/// pin, so nothing can be committed that it did not accept.
+fn decide(
+  daemon: Daemon,
+  ask: engine.SendAsk,
+  resolution: resolver.Resolution,
+  accept_change: Option(name_record.ChangeId),
+  tries: Int,
+) -> Result(IntroRequested, ApiError) {
+  use <- bool.guard(tries <= 0, Error(Unavailable))
+  use pin <- result.try(
+    engine.intro_pin(daemon.engine, ask.name)
+    |> result.map_error(from_failure),
+  )
+
+  // The web origin's caution goes with every result, whether or not the
+  // record is the one that was accepted before.
+  let caution = case resolution {
+    resolver.Dnssec(..) -> None
+    resolver.WebOrigin(without:, ..) -> Some(explain.web_origin(without))
+  }
+
+  let checked =
+    name_record.check_pin(
+      daemon.suite.sha256,
+      pin,
+      resolver.finding(ask.name, resolution),
+      accept_change,
+      daemon.rendezvous.clock(),
+    )
+
+  // Each result either gives the pin to commit by, or ends here with
+  // nothing sent.
+  use decided <- result.try(case checked {
+    Ok(name_record.FirstContact(write:))
+    | Ok(name_record.Updated(write:))
+    | Ok(name_record.Approved(write:)) -> Ok(Ok(store.WritePin(write)))
+
+    Ok(name_record.SameRecord(pin:)) -> Ok(Ok(store.KeepPin(pin)))
+
+    Ok(name_record.NeedsApproval(change:, given:)) ->
+      Ok(Error(IntroNeedsApproval(change:, given:, caution:)))
+
+    Error(name_record.ApprovalNotNeeded) ->
+      Error(Refused(
+        "no change needs approval, so nothing was sent; an earlier request with this identifier may already be saved, so look for it with pondline intro sent, and only if it is not there ask again without --accept-change",
+      ))
+
+    // The store looks pins up by name, so this is a damaged row or a
+    // mistake, and never a reason to go on.
+    Error(name_record.PinForAnotherName) -> Error(Unavailable)
+  })
+
+  // Only a decision that gives a pin reaches the store.
+  case decided {
+    Error(ending) -> Ok(ending)
+
+    Ok(pin) -> {
+      use started <- result.try(
+        engine.start_intro_send(daemon.engine, ask, pin)
+        |> result.map_error(from_failure),
+      )
+
+      // A pin that changed in between wrote nothing, so it is decided
+      // again.
+      case started {
+        engine.StartedSend(request:) ->
+          Ok(IntroSaved(request: send_view(request), caution:))
+
+        engine.StartedBefore(request:) ->
+          Ok(IntroSavedBefore(send_view(request)))
+
+        engine.PinChanged ->
+          decide(daemon, ask, resolution, accept_change, tries - 1)
+      }
+    }
+  }
+}
+
+/// The requests this daemon sent, the unfinished ones first and then the
+/// newest, after the first `skip` and at most `max`. A request is kept for
+/// a week after it was made.
+///
+/// ## Examples
+///
+/// ```gleam
+/// api.intro_sent(daemon, 0, 50)
+/// // -> Ok([SendView(..)])
+/// ```
+pub fn intro_sent(
+  daemon: Daemon,
+  skip: Int,
+  max: Int,
+) -> Result(List(SendView), ApiError) {
+  use found <- result.map(
+    engine.intro_sends(daemon.engine, skip, max)
+    |> result.map_error(from_failure),
+  )
+
+  list.map(found, send_view)
+}
+
+/// A stored outgoing request as its operator sees it.
+fn send_view(record: store.SendRecord) -> SendView {
+  SendView(
+    request: record.request,
+    name: record.name,
+    state: record.model.state,
+    deadline: record.model.deadline,
+    created_at: record.created_at,
+    record: record.record,
+    vouched_by: record.vouched_by,
+    trouble: record.trouble,
+    contact_name: record.contact_name,
+    contact: record.contact,
   )
 }
 
@@ -1653,7 +2518,11 @@ fn from_failure(failure: engine.Failure) -> ApiError {
 }
 
 /// A stored relationship as the contract's view of it.
-fn contact_view(suite: Suite, record: store.ContactRecord) -> ContactView {
+fn contact_view(
+  suite: Suite,
+  record: store.ContactRecord,
+  failed_hellos: List(Id(Contact)),
+) -> ContactView {
   let current = record.relationship
   let budget = current.budget
 
@@ -1665,7 +2534,29 @@ fn contact_view(suite: Suite, record: store.ContactRecord) -> ContactView {
     budget_granted: budget.granted,
     budget_used: budget.used,
     held: list.length(budget.held),
+    trouble: contact_trouble(current, failed_hellos),
   )
+}
+
+/// What is wrong with a contact. Only one that still waits for an answer
+/// can have a failed `Hello` that matters: in every later phase the answer
+/// came, or the contact is closed.
+fn contact_trouble(
+  current: relationship.Relationship,
+  failed_hellos: List(Id(Contact)),
+) -> Option(ContactTrouble) {
+  case current.phase {
+    relationship.AwaitingAccept(_) ->
+      case list.contains(failed_hellos, current.contact) {
+        True -> Some(HelloFailed)
+        False -> None
+      }
+
+    relationship.Joining(..)
+    | relationship.PendingApproval(_)
+    | relationship.Active(_)
+    | relationship.Closed(_) -> None
+  }
 }
 
 /// The relationship's phase as the contract names it, without the session.

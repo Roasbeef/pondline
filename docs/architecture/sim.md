@@ -6,7 +6,8 @@ simulated network, clock, timer wheel and store faults that a seed drives.
 This document describes who owns which state, how an event moves through
 the runner, how a seed becomes a run, and what the oracle checks. It also
 holds the measurements that judge the harness: blind recall, mutation score
-and coverage. It reflects the code at `632db2f`.
+and coverage. Those measurements were made at `632db2f`. The text also
+covers what was added since for requests to published names (ADR-017).
 
 The plan and its rulings are in [`docs/dst/plan.md`](../dst/plan.md), the
 evidence for the plan is
@@ -88,6 +89,8 @@ a message: the cells and the fault table.
 | `sim/forge` | A byzantine peer's sealed message and its session commit | The receiving daemon, which processes the forgery as any envelope |
 | `sim/restore` | The `sim_backup` table, its trigger, and the restore statement | Dropping the restored pairs from the tombstone history (`sim/runner`) |
 | `sim/oracle` | Each named check, the excuses | Reading a process's memory; it reads `tables` rows only |
+| `sim/intro_ledger` | Everything known about requests to published names, all of their checks and excuses, the coverage counts | Publishing a record, signing a chain or keeping the world's time (`sim/runner`, `sim/zone`) |
+| `sim/zone` | The signed zone and its anchor, the desks' names | Verifying a chain, which is the daemon's own code |
 | `sim/tables` | Read-only SQL over daemon and mailbox tables, the row digest | Any write |
 | `sim/suite` | Entropy from seed, label and a shared counter; fake ML-KEM and ML-DSA at real sizes | SHA-256, HMAC, the AEAD, X25519 and Ed25519, which are real |
 | `sim/rng` | SplitMix64 as a plain value | The VM's generator, which nothing here touches |
@@ -156,8 +159,8 @@ stateDiagram-v2
 
 `abort` records a `runner` violation. It fires when the VM never becomes
 quiescent, when a run releases more than `max_steps` (400,000) events
-(`sim/runner.gleam:114`), or when one virtual instant holds more than
-`max_steps_per_instant` (20,000) (`sim/runner.gleam:117`), which is how a
+(`sim/runner.gleam:149`), or when one virtual instant holds more than
+`max_steps_per_instant` (20,000) (`sim/runner.gleam:152`), which is how a
 livelock is reported.
 
 ## Pipeline: one step of the event loop
@@ -247,7 +250,7 @@ flowchart TB
 The two recorded sets feed the excuses. `lied` holds the envelope of an
 `Append` whose response was a lie, and `corrupted` holds every envelope in a
 lied-about `Batch`. A reader's deadline is rounded up to a whole second
-(`sim/world.gleam:391`), because the client computes it from the monotonic
+(`sim/world.gleam:515`), because the client computes it from the monotonic
 clock, which differs by a millisecond between two runs of one seed.
 
 ## Seeds and ops
@@ -255,12 +258,12 @@ clock, which differs by a millisecond between two runs of one seed.
 A seed is a byte string, so a campaign can draw one and a failure can print
 one. Byte 0 is the mode (`% 4`: approval and budget), bytes 1 and 2 a
 little-endian fault mask, and the rest two-byte ops (op byte, argument byte),
-at most `max_ops` (48) (`sim/seed.gleam:39`). The op byte selects by `% op_count`
-(26) (`sim/seed.gleam:48`). An op whose class is masked is an honest send or a
+at most `max_ops` (48) (`sim/seed.gleam:43`). The op byte selects by `% op_count`
+(38) (`sim/seed.gleam:53`). An op whose class is masked is an honest send or a
 short advance, so a seed keeps making progress. `swarm.draw` makes `3 + 2n`
 bytes with `n` from 8 to 47.
 
-| Op byte `% 26` | Op | Class |
+| Op byte `% 38` | Op | Class |
 | --- | --- | --- |
 | 0, 1 | `Send`, `Burst` | always |
 | 2 to 5 | `Consume`, `Invite`, `Accept`, `Approve` | always |
@@ -282,6 +285,16 @@ bytes with `n` from 8 to 47.
 | 22, 23 | `CodeAccept`, exact or with one word misheard | always |
 | 24 | `Stranger`, which guesses or walks away | always |
 | 25 | `ArmEngine` on `RendezvousFailures` or `ReserveRendezvousGuess` | `Engine` |
+| 26 | `Publish` (ADR-017) | always |
+| 27, 28 | `Ask`: one, two, six or seventeen requests | always |
+| 29, 30 | `Decide`: approve or refuse up to four requests | always |
+| 31 | `Rotate`, `Unpublish` or `Move` | always |
+| 32 | `AcceptChange`, with a new or a stale identifier, or `Race` | always |
+| 33 | `Sleep`, or `SetSkew` by 90 or 150 minutes | always, or `Skew` |
+| 34 | `ArmJob`: an engine or store fault on one of 32 intro jobs | `Engine` or `StoreDaemon` |
+| 35 | `ArmExchange`: losses and lies on one kind of exchange | `NetLoss` or `Byzantine` |
+| 36 | `Interrupt`, or `Kill` of an intro process | `Restarts` for a crash, always for a sleep, or `Kills` |
+| 37 | `ArmJob` on one of the 15 intro jobs that write | `Engine` or `StoreDaemon` |
 
 Ops 21 to 25 went on the end of the table, so op bytes below 21 kept their
 meaning and so did every corpus seed. A `CodeInvite` reports its code to the
@@ -290,17 +303,23 @@ the other daemon's oldest unentered code from `sim/code_ledger`'s pool, as an
 `Accept` takes a file; a `Stranger` claims a recent code's nameplate with
 capabilities of its own over node `s`'s dialer.
 
+Ops 26 to 37 went on the end in the same way. The section "Requests to
+published names" below describes them.
+
 `NetDelay` has no op: the class turns on the holding rule in `choose`. World
 ops (`Advance`, the arms, `Forge`, `Restart`, `Kill`, `RestoreMailbox`) act in
 the runner; the rest run in a process `spawn_op` starts, because a call blocks
 on an engine whose job the runner has not released. `send`, `invite` and
-`accept` retry `attempts` (3) times (`sim/ops.gleam:68`), `retry_ms` (500) apart
-(`sim/ops.gleam:71`), under an idempotency key. `api.send_with_key` always gets
+`accept` retry `attempts` (3) times (`sim/ops.gleam:87`), `retry_ms` (500) apart
+(`sim/ops.gleam:90`), under an idempotency key. `api.send_with_key` always gets
 no lifetime, so every message lives for the full retention.
 
-Time is a bound on what a seed reaches. `advance_ms` (`sim/seed.gleam:567`)
+Time is a bound on what a seed reaches. A `Sleep` and a sleeping
+`Interrupt` pass this bound on the wall clocks, for at most four days in a
+run. Nothing else does, and no timer fires during a sleep. What follows is
+about a run in which no machine sleeps. `advance_ms` (`sim/seed.gleam:1152`)
 moves at most 156,000 ms, so 48 ops and the 900,000 ms `heal_budget_ms`
-(`sim/runner.gleam:120`) bound a run at 8,388 virtual seconds, and skew adds
+(`sim/runner.gleam:155`) bound a run at 8,388 virtual seconds, and skew adds
 at most 600. That is below the 86,400 s `invitation_window_seconds`
 (`limits.gleam:16`), and below the 601,200 s a sender's message lives
 (`message_retention_seconds` minus `retention_slack_seconds`,
@@ -326,12 +345,12 @@ the hook that hits it.
 | `Peer` | none: `forge_op` runs at once | the real mailbox and receiver | `RepeatId`, `StrayAccept`, `StrayReject`, `Garbage` |
 | `Limits` | none: `ops.exceed` | `daemon/api` | Eleven inputs at or past a limit |
 | `Restarts` | none: `restart` | the supervisor killed | A new tree over the same stores |
-| `Kills` | none: `kill` | one child, by registered role | The supervisor's restart; at most two per incarnation of `daemon.kills` (`sim/runner.gleam:1070`), and two on the mailbox |
+| `Kills` | none: `kill` | one child, by registered role | The supervisor's restart; at most two per incarnation of `daemon.kills` (`sim/runner.gleam:1644`), and two on the mailbox |
 | `Restore` | none: `restore_mailbox` | the mailbox's tables | Every tombstoned envelope back at its old `seq` |
 
-`seed.job_kinds` (`sim/seed.gleam:635`) lists 23 of the engine's kinds: an
+`seed.job_kinds` (`sim/seed.gleam:1220`) lists 23 of the engine's kinds: an
 `ArmEngine` from op 11 never aims at `Retransmit`, `Incidents`,
-`IncidentCount`, `DrainingInboxes` or `ReleaseRendezvousGuess`. ADR-016's
+`IncidentCount`, `IntrosWaiting`, `DrainingInboxes` or `ReleaseRendezvousGuess`. ADR-016's
 `RendezvousFailures` and `ReserveRendezvousGuess` are reached by op 25
 instead, which has its own op so that adding them did not move any corpus
 seed's engine fault.
@@ -371,24 +390,251 @@ resumes from is right.
 | `honest_uncounted` | after heal | In a seed no fault touched, no daemon holds more rows than it owes |
 | `failures_kept` | after heal | Rows lost inside the window are at most the releases the wire shows |
 
-Three excuses exist, each counted and printed by the swarm. `lied_append` matches
-a failed row whose `Append` response was a lie. `corrupted_fetch` matches a
-message, receipt or handshake whose envelope reached its reader in a
-lied-about `Batch`. `code_run_faulted` matches a code run held to an
-ending that did not reach it while a fault was armed, fired or standing.
+Requests to published names have their own checks, which the section below
+describes.
+
+Each excuse is counted and printed by the swarm:
+
+- `lied_append`: a failed row whose `Append` response was a lie.
+- `corrupted_fetch`: a message, receipt, handshake or intro request whose
+  envelope reached its reader in a lied-about `Batch`.
+- `code_run_faulted`: a code run held to an ending that did not reach it
+  while a fault was armed, fired or standing.
+- `invitation_over`: a joiner's contact, or its failed `Hello`, whose
+  invitation was over at the inviter before a `Hello` consumed it. A
+  `Hello` processed in time is never excused. Only a run in which the
+  machines slept can have one.
+- `failed_after_arrival`: a handshake row that says it failed, although the
+  peer has processed its envelope. The record of its append was lost, and
+  its deadline passed before the retry. Only a run in which the machines
+  slept can have one.
+- `intro_untimely`: a request that the named party dropped because its
+  clock said that the deadline was too far ahead.
+- `intro_too_far`: a request that must wait, because both safe retentions
+  are more than a day ahead.
+- `intro_proofs_spent`: a request with no proofs left, after a lie about
+  postage. No campaign has used it.
 
 The heal phase clears armed faults, brings the mailbox up, zeroes skews, stops
 holding the network and lets time run in rounds of `heal_round_ms` (5,000)
-(`sim/runner.gleam:123`). It restarts, reconnects and resets nothing, so a stall
+(`sim/runner.gleam:158`). It restarts, reconnects and resets nothing, so a stall
 a fault caused is still a stall when liveness reads it.
 
 Determinism is checked by `sim.double_run`, which runs a seed twice and compares
 snapshots: the event trace, op outcomes, sorted log lines, and a digest of each
-row of the listed tables. The list (`sim/runner.gleam:2077`) holds nine daemon
-tables and six mailbox tables, `rendezvous_failures`, `rendezvous` and
-`rendezvous_messages` among them. `fingerprints`, `incidents`, `attempts`,
+row of the listed tables. The list (`sim/runner.gleam:3027`) holds fourteen
+daemon tables and nine mailbox tables. The spoken-code and published-name
+tables are among them. `fingerprints`, `incidents`, `attempts`,
 `send_keys` and `blobs` are not in it, so a divergence only those tables show
 is not detected.
+
+## Requests to published names
+
+ADR-017's two sides run as production code: the name keeper, the intro
+fetcher, the redeemer, the sender, the solver, the resolver's chain
+verifier, and the mailbox's intro queue with its postage checks. Either
+daemon can be either side. Each can publish two names: a staffed desk, whose
+operator decides, and an unstaffed one, which approves by itself.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant N as named daemon
+    participant R as sim/runner
+    participant Z as sim/zone
+    participant Q as requester
+    participant M as mailbox
+
+    R->>N: Publish: api.name_create
+    N-->>R: Printed(record line)
+    R->>R: the zone publishes the line
+    R->>Z: chain(name, line, now)
+    Z-->>R: a chain signed with Ed25519
+    R->>Q: Ask: api.intro_request(SuppliedChain, typed identifier)
+    Q-->>R: Saved, or Shown(identifier)
+    Q->>M: PutBlob, GetIntroKey, IntroAppend
+    M-->>N: Batch
+    N->>N: commit, then Ack
+    R->>N: Decide: Choosing is reported, then api.intro_approve
+    N->>M: GetBlob, then the Hello
+```
+
+### What replaces the outside world
+
+- **The zone.** `sim/zone` signs an RFC 9102 chain with real Ed25519 keys.
+  Each daemon verifies it with production's verifier. `config.adjust_resolver`
+  replaces only the root anchors. The requester gives the chain as
+  `--chain-file` would, so there is no network lookup.
+- **The people.** The runner publishes the lines that commands print. It
+  also keeps the identifiers that daemons show, and gives one back as text
+  when an op approves a change. `ops.ask_one` reads that text with
+  `name_record.parse_change_id`, as the command line does. No `ChangeId` is
+  made in any other way.
+- **Proof of work.** The mailbox stores a difficulty for each queue and has
+  no setting for it. The runner installs a trigger that stores the lowest
+  one allowed (16 bits) in each new intro queue. Hashing is real, and
+  happens inside one step. It takes no virtual time.
+- **A sleep.** A deadline is 23 hours away, and a tick a second on both
+  daemons would make that more than a million events. `sleep_until` moves
+  every wall clock to near a request's deadline and fires no timer, as when
+  machines are suspended. The last seconds then pass one at a time.
+
+### Faults
+
+- **On one job:** `ArmJob` fails one kind of engine job. It can also fail
+  the first transaction that the job makes.
+- **On one exchange:** `ArmExchange` aims at `PutBlob`, `GetIntroKey`,
+  `IntroAppend`, `GetBlob` or an intro queue's `Ack`. It can lose either
+  half, or tell one lie a number of times. Some lies last until the heal.
+- **In the middle of an attempt:** `Interrupt` acts when a job has run or an
+  answer has come, before anything else happens. It crashes the daemon or
+  puts the world to sleep. It covers the time before and after sealing, on
+  each side of an append, and between approval, fetch and redemption.
+
+### Evidence and checks
+
+`sim/intro_ledger` compares the rows before and after each step that wrote,
+and checks every request as it is written. It knows what each simulated
+person did. It does not believe a state because a row says so. For example:
+
+- `delivered` needs a matching receipt to have reached the daemon.
+- The sealed bytes must open with the key pair that the record names.
+- A pin may be replaced only with an identifier that the ledger worked out
+  for itself from the two rows.
+- A proof is counted from the parcels to the solver, and must already be in
+  the stored count.
+
+The module doc lists every check, with its exact rule and its excuses. These
+are the names that a violation can have:
+
+| Side | Checks |
+| --- | --- |
+| Requester | `intro_commit`, `intro_evidence`, `intro_pin`, `intro_step`, `intro_ending`, `intro_connected`, `intro_erased`, `intro_sealed`, `intro_append`, `intro_calls`, `intro_proofs` |
+| Named party | `intro_received`, `intro_approved`, `intro_fetch`, `intro_redeemed`, `intro_ended`, `intro_acked`, `intro_kept` |
+| Both, after the heal | `intro_delivered`, `intro_arrived`, `intro_finished`, `intro_over`, `intro_settled` |
+
+**The deadline is not one rule.** A requester sends nothing at or after it.
+The named party may approve and redeem up to and at it, because the code
+compares with `time.is_past`. An approved request past its deadline is still
+attempted, and fails when the invitation is refused. The check is therefore
+that no approval and no contact is committed after the deadline. A fetch
+after the deadline is not a violation.
+
+### Order
+
+A redeemer or a sender can start four attempts in one step. All of them
+report as their actor, and their first parcels are about different requests.
+Without more, their order would be the BEAM's. `runner.task_tag` names such
+a process by a digest of what its first parcel carries. The digest leaves
+out pids, references and the unique parts of process names. The process
+keeps that name, so every later event it causes is ordered by it too.
+
+The race is real and rare. The fixed seed that starts seventeen attempts
+was run with the naming turned off. Two of 212 runs differed. In a later
+search, one of four VMs found another. There, two `intro_ticket` parcels
+with one key were numbered the other way round, and the next `GetBlob` was
+for another request. With the naming, none of 212 runs differed. A double
+run of 80 focused seeds missed the race in the control, so a double run
+alone is weak evidence for a race as rare as this.
+
+### How it was judged
+
+Each mutant changes production code in a scratch copy. Its build starts
+with no compiled core, daemon, mailbox or sim. The code MD5 of every module
+is then compared with a clean build (`beam_lib:md5`), so a mutant that
+changed nothing would be seen.
+
+Two unscripted swarms ran, with one hunt for each mutant until its first
+failure. "Focused" is `--focus intro` on generator seed 51, for at most 600
+seeds. "Unfocused" is the plain swarm on generator seed 52, for at most 300.
+Neither generator seed had been used before. The ops had been changed after
+an earlier hunt on seed 11, so its results are not shown. They were better
+than these. The numbers in the table count runs from 1.
+
+The fixed seeds are all 30 of `sim.intro_corpus()`, and were run apart from
+the swarms. The last column is how many of them caught the mutant. Checks
+that are not about published names failed as well for a few mutants, and are
+left out.
+
+The swarms ran before three later changes, which do not weaken an `intro_*`
+check: the `failed_after_arrival` excuse, which is only about handshake
+rows, the last two fixed seeds, and a change to how the ledger passes its
+claims. The fixed seeds were run again on every mutant after all three.
+`invitation_over` was made narrower after that, and the mutants were not run
+again. That change can only turn an excuse into a violation or into another
+excuse.
+It was checked with 300 focused seeds (generator seed 91) and one
+more mutant, in which an inviter refuses about half of the `Hello`s that come
+in time. With the old rule, 44 cases were excused as `invitation_over`. With
+the new one, 10 were. The same seeds without the mutant had no violations.
+
+| Mutant | Focused | Unfocused | Checks | Fixed seeds |
+| --- | --- | --- | --- | --- |
+| A pending request can be redeemed | 7 | 8 | `intro_fetch` | 26 |
+| A joiner does not check the invitation's deadline | 185 | 46 | `intro_redeemed` | 1 |
+| A request can be approved after its deadline | 21 | 126 | `intro_approved` | 1 |
+| A request is acknowledged when its commit failed | 84 | survived 300 | `intro_acked`, `intro_arrived` | 1 |
+| A request is redeemed twice (the unique index on open contacts is dropped too) | 98 | survived 300 | `intro_redeemed` | 2 |
+| The contact and the request's end are two commits | 195 | survived 300 | `intro_redeemed` | 1 |
+| The sweep expires approved requests | survived 600 | survived 300 | `intro_ended` | 1 |
+| A deleted request does not raise the floor | 2 | 34 | `intro_ended` | 5 |
+| An automatic contact gets the requester's description as its name | 2 | 25 | `intro_approved` | 2 |
+| The limit on automatic approvals is ignored | 195 | survived 300 | `intro_approved` | 2 |
+| A finished request keeps its ticket (the schema check is dropped too) | 2 | 8 | `intro_kept` | 25 |
+| A sealed request is sealed again | 2 | 8 | `intro_erased` | 29 |
+| The same, with the erasure check turned off | 14 | survived 300 | `intro_append`, `intro_calls`, `intro_sealed` | 3 |
+| A request is sealed to whatever key is served | 228 | survived 300 | `intro_acked`, `intro_sealed` | 1 |
+| An append is allowed at and after the deadline, with no limit on the call | 19 | 127 | `intro_append`, `intro_calls` | 1 |
+| Any receipt means delivered | 14 | 136 | `intro_ending` | 1 |
+| A request ends as expired after an append | 2 | 77 | `intro_ending`, `intro_step` | 2 |
+| Proofs are not counted | 2 | 8 | `intro_proofs` | 27 |
+| The pin is written in a transaction of its own | 24 | 168 | `intro_pin` | 1 |
+| The store does not compare the pin | 114 | 126 | `intro_pin` | 1 |
+| Any change identifier approves a change | 446 | survived 300 | `intro_pin` | 1 |
+| A sealed request keeps its ticket (the schema check is dropped too) | 2 | 8 | `intro_erased` | 29 |
+| The shorter retention is two hours shorter | 38 | 58 | `intro_append`, `intro_ending` | 3 |
+| A first append does not commit that it began | 2 | 8 | `intro_append`, `intro_ending` | 29 |
+| A request may make 1,000 proofs | survived 600 | survived 300 | `intro_proofs` | 1 |
+| A change needs no approval | 2 | 126 | `intro_pin` | 3 |
+| A failed send is never tried again | 12 | 20 | `intro_delivered` | 5 |
+| A failed redemption is never tried again | 19 | survived 300 | `intro_finished` | 7 |
+| A lost answer ends a redemption for good | 36 | survived 300 | `intro_ended` | 4 |
+
+There are 29 rows and 28 production mutants, because the reseal mutant was
+run twice. The focused swarm finds 26 of the 28, the unfocused one 18,
+and the fixed seeds all 28.
+
+- **The survivors.** The focused swarm misses two. The mutant with no limit
+  on proofs needs nine failed attempts under a lie that does not end. The
+  waits between them add up to more than eight minutes of virtual time.
+  Restarts skip the waits, so a fixed seed restarts the requester nine times.
+  The mutant whose sweep expires approved requests needs an approved request
+  whose invitation cannot be fetched, and then a sleep past its deadline.
+  The earlier hunt found it after 48 seeds, so it is rare and not out of
+  reach. The unfocused swarm spends about a third of its ops on published
+  names, and misses the mutants that also need a fault in one particular
+  job or exchange.
+- **What the judging changed.** The first version of the ops left several
+  mutants alive, because the faults they needed were too rare. No check was
+  added for them. Op 37 aims faults at the jobs that write. One question in
+  64 asks seventeen times, one lie about fetched invitations lasts until
+  the heal, and a sleep at a point can happen only where a deadline
+  matters.
+- **A mutant that did nothing.** The first mutant that redeemed twice also
+  survived. The unique index on open contacts (ADR-011) still stopped the
+  second contact. The mutant in the table drops that index too.
+- **A fixed seed that was changed.** The fixed seeds first missed the pin
+  that has a transaction of its own. The lost answer came only after a pin
+  existed. Two steps of that seed were swapped, so that it now comes at
+  first contact.
+- **One mutant can no longer be seen.** When this table was made, only the
+  join's own check kept a contact from being made after the deadline. The
+  engine now checks the sealed deadline as well (`join_in_time`). The
+  simulated requester uses one value for both, so removing the join's check
+  changes nothing here. `formal/tla` has a mutant for each check.
+- **The rarest finds.** The mutant that accepts any change identifier took
+  446 seeds, and the one that seals to whatever key is served took 228. A
+  short campaign can miss either, so the fixed seeds matter most for these.
 
 ## Judging the harness
 
@@ -432,7 +678,7 @@ prints `157 passed, no failures`.
 
 The three misses are harness gaps, each for a different reason.
 
-- **Processed id and digest.** The arm (`engine.gleam:1120`) needs one envelope
+- **Processed id and digest.** The arm (`engine.gleam:1341`) needs one envelope
   id to arrive with different bytes after a `Processed` row exists. The only
   source is a `Corrupt` lie on a `Batch` followed by the intact copy being
   fetched again, so the mailbox must keep the envelope past a corrupted round.
@@ -442,7 +688,7 @@ The three misses are harness gaps, each for a different reason.
   anywhere defends it.
 - **Carrier.** The runner starts each daemon with `tor: None`, so the carrier is
   `Unused`, never subscribes to the sidecar and never reaches `followed`
-  (`carrier.gleam:394`). `workers_test` is what defends the fix.
+  (`carrier.gleam:429`). `workers_test` is what defends the fix.
 - **Expired payloads.** The arm (`relationship.gleam:930`) needs a message past
   its `expires_at`, and the bound in "Seeds and ops" leaves a run about 590,000
   virtual seconds short. `sim/forge` also seals with the full lifetime
@@ -644,6 +890,20 @@ Three rules follow.
 - `sim/swarm` exits 0 whatever it finds, so a caller must read its census.
 - Five tables are outside the double-run snapshot, and four engine kinds outside
   `ArmEngine`.
+- Published names are driven only with a supplied chain. The DNS and web
+  lookups, the gate on how many run at once (`daemon/lookups`), the wait for
+  Tor, `name_live`, the CLI and the local API are not. A record vouched for
+  by the web origin, and a pin that moves between the two, are therefore
+  never seen.
+- Both sides share one mailbox. A changed record can name another port of
+  it, or another queue, but never another mailbox.
+- The end of the 49-hour key overlap, and a sent request's deletion after a
+  week, are not reached. The first needs two days of running time and the
+  second a week. A key that a removed or rotated name no longer holds is
+  therefore never asked for. The limits of 60 appends an hour and 256
+  pending requests are not reached either.
+- A lying mailbox never gives a correct receipt for a request that it then
+  throws away. Nothing could tell that from a slow named party.
 - The `Corrupt` lie's interaction with `corrupted_fetch` is from reading the code;
   no campaign reached it.
 - The fresh-context review that `docs/dst/plan.md` item 9 names is not part of

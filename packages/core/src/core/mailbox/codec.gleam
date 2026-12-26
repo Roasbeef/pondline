@@ -38,6 +38,10 @@
 //// | 10   | `RendezvousSend`  | 10 append, 40 rendezvous, 48 index, 50 body |
 //// | 11   | `RendezvousFetch` | 8 read, 20 wait, 40 rendezvous, 52 seen    |
 //// | 12   | `CloseRendezvous` | 8 read, 40 rendezvous                      |
+//// | 13   | `CreateIntroQueue` | 4 queue, 6 provision, 8 read, 12 admin    |
+//// | 14   | `PutIntroKey` | 4 queue, 12 admin, 56 intro keys               |
+//// | 15   | `GetIntroKey` | 4 queue                                        |
+//// | 16   | `IntroAppend` | 4 queue, 16 deadline, 58 intro request, 60 admission |
 ////
 //// ### Responses (kind in type 2)
 ////
@@ -56,6 +60,8 @@
 //// | 11   | `RendezvousSent`     | none                                    |
 //// | 12   | `RendezvousMessages` | 54 rendezvous messages                  |
 //// | 13   | `RendezvousClosed`   | none                                    |
+//// | 14   | `IntroKeyStored` | none                                        |
+//// | 15   | `IntroKeyServed` | 56 intro keys, 62 postage offers            |
 ////
 //// ### Field types
 ////
@@ -89,6 +95,10 @@
 //// | 50   | message body        | bytes, at most `max_rendezvous_body_bytes` |
 //// | 52   | messages seen       | u8, `after + 1`                           |
 //// | 54   | rendezvous messages | sequence of length-prefixed nested streams: 48, 50; at most `max_rendezvous_messages` |
+//// | 56   | intro keys          | `max_intro_keys` slots of `intro_key_bytes`: the current document, then the previous one or zeros |
+//// | 58   | intro request       | exactly `intro_request_bytes`             |
+//// | 60   | admission           | u8 postage kind, then a body of at most `max_intro_admission_bytes` |
+//// | 62   | postage offers      | 1 to `max_intro_offers` offers of different kinds, each a u8 postage kind, a u8 length and a body of at most `max_intro_offer_bytes` |
 ////
 //// Kinds 6 and 7 and types 34 to 38 were added by ADR-009, for the sealed
 //// invitation a ticket names. A peer that predates them refuses either
@@ -106,6 +116,41 @@
 //// per-side bound is the mailbox's `QuotaExceeded`, which a malformed
 //// refusal would hide.
 ////
+//// Request kinds 13 to 16, response kinds 14 and 15, types 56 to 62 and
+//// refusal code 9 were added by ADR-017, for intro queues, and an older
+//// peer refuses them the same way. `CreateIntroQueue` reads no append
+//// capability, so one sent to it is an unknown even type and the request
+//// is refused: there is no encoding of an intro queue that has one. The
+//// key documents are two fixed slots rather than a list, so that anyone's
+//// `GetIntroKey` gets an answer of one size. An absent previous document
+//// is all zeros, which cannot be mistaken for one, because a document
+//// begins with its version byte, 1.
+////
+//// ### Postage kinds (inside types 60 and 62)
+////
+//// | Kind | Postage       | Offer body                        | Admission body |
+//// |------|---------------|-----------------------------------|----------------|
+//// | 0    | reserved      | never assigned                    | never assigned |
+//// | 1    | proof of work | challenge (32), u8 difficulty     | nonce (8)      |
+////
+//// A body of a known kind must be exactly that kind's, and anything else is
+//// malformed. Any other kind decodes, within the bounds, as `UnknownOffer`
+//// or `UnknownAdmission`, with its body dropped. A requester can then skip
+//// an offer that was added after it was built and use the one beside it.
+//// A mailbox answers an admission it does not know with `BadAdmission`
+//// when it comes to judge it, and not `Malformed`, because the message is
+//// well formed (ADR-017). These two fields are the exception to the rule
+//// that whatever decodes encodes back to the same bytes.
+////
+//// A queue with no offers could admit nothing, so an empty list is
+//// malformed. Two offers of one kind are malformed too, whether or not the
+//// kind is known, because nothing says which of them to use. A method with
+//// two prices can put both in one body. Kind 0 is never assigned, so that
+//// `UnknownAdmission`, which keeps no kind, has bytes of its own to encode
+//// to. The difficulty is not bounded here, for the reason the index is
+//// not: `intro_pow.solve` tells the operator that a mailbox asks for too
+//// much work, which a malformed response would hide.
+////
 //// ### Refusal codes (type 32)
 ////
 //// | Code | Refusal             |
@@ -118,6 +163,7 @@
 //// | 6    | `Malformed`         |
 //// | 7    | `UnsupportedVersion`|
 //// | 8    | `Unavailable`       |
+//// | 9    | `BadAdmission`      |
 ////
 //// ## Bounds
 ////
@@ -126,6 +172,22 @@
 //// at most `max_response_bytes`: a `Batch` of `fetch_batch_envelopes`
 //// envelopes holding `fetch_batch_bytes` of ciphertext. The fixed fields
 //// around the ciphertext are far below the overhead allowances.
+////
+//// ## Flow
+////
+//// `encode_request` → `decode_request` → `request_decoder`, and for the
+//// answer `encode_response` → `decode_response` → `response_decoder`
+////
+//// 1. `encode_request` and `encode_response` start from `header`, which
+////    writes the version and the kind, and put each field on after it.
+//// 2. `decode_request` and `decode_response` `parse` the stream under their
+////    size bound, then `check_version` before any other field is read.
+//// 3. `request_decoder` and `response_decoder` read the kind and run that
+////    kind's decoder, such as `append_decoder`, which reads only its own
+////    fields.
+//// 4. Each value is bounded by its own field function, such as `id_field`,
+////    `intro_keys_field`, `offers_field` or `refusal_field`.
+//// 5. `refusal` turns a decoding error into the answer for it.
 ////
 //// ## Errors and secrets
 ////
@@ -137,12 +199,16 @@ import core/capability.{type Capability}
 import core/envelope.{type Padded, type StoredEnvelope}
 import core/field
 import core/id.{type Id}
+import core/intro_key
+import core/intro_pow
 import core/limits
 import core/mailbox/protocol.{type Refusal, type Request, type Response}
 import core/nameplate.{type Nameplate}
 import core/time.{type Instant}
 import core/tlv
+import gleam/bit_array
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/result
 
 /// Bytes allowed around the ciphertext in a request: identifiers,
@@ -340,6 +406,34 @@ pub fn encode_request(request: Request) -> BitArray {
       |> put_capability(read_tag, read)
       |> put_id(rendezvous_tag, rendezvous)
       |> tlv.encode
+
+    protocol.CreateIntroQueue(provision:, queue:, read:, admin:) ->
+      header(13)
+      |> put_id(queue_tag, queue)
+      |> put_capability(provision_tag, provision)
+      |> put_capability(read_tag, read)
+      |> put_capability(admin_tag, admin)
+      |> tlv.encode
+
+    protocol.PutIntroKey(queue:, admin:, keys:) ->
+      header(14)
+      |> put_id(queue_tag, queue)
+      |> put_capability(admin_tag, admin)
+      |> tlv.put(intro_keys_tag, encode_intro_keys(keys))
+      |> tlv.encode
+
+    protocol.GetIntroKey(queue:) ->
+      header(15)
+      |> put_id(queue_tag, queue)
+      |> tlv.encode
+
+    protocol.IntroAppend(queue:, request:, retention_deadline:, admission:) ->
+      header(16)
+      |> put_id(queue_tag, queue)
+      |> put_instant(deadline_tag, retention_deadline)
+      |> tlv.put(intro_request_tag, request)
+      |> tlv.put(admission_tag, encode_admission(admission))
+      |> tlv.encode
   }
 }
 
@@ -380,6 +474,10 @@ fn request_decoder() -> tlv.Decoder(Request) {
     10 -> rendezvous_send_decoder()
     11 -> rendezvous_fetch_decoder()
     12 -> close_rendezvous_decoder()
+    13 -> create_intro_queue_decoder()
+    14 -> put_intro_key_decoder()
+    15 -> get_intro_key_decoder()
+    16 -> intro_append_decoder()
     _ -> tlv.fail(tlv.InvalidField(kind_tag))
   }
 }
@@ -529,6 +627,50 @@ fn close_rendezvous_decoder() -> tlv.Decoder(Request) {
   tlv.success(protocol.CloseRendezvous(rendezvous:, read:))
 }
 
+/// Reads a `CreateIntroQueue`: the queue and three capabilities. It reads
+/// no append capability, so a request that carries one is refused.
+fn create_intro_queue_decoder() -> tlv.Decoder(Request) {
+  use queue <- tlv.required(queue_tag, id_field())
+  use provision <- tlv.required(provision_tag, capability_field())
+  use read <- tlv.required(read_tag, capability_field())
+  use admin <- tlv.required(admin_tag, capability_field())
+
+  tlv.success(protocol.CreateIntroQueue(provision:, queue:, read:, admin:))
+}
+
+/// Reads a `PutIntroKey`: the queue, its admin capability and one or two
+/// key documents.
+fn put_intro_key_decoder() -> tlv.Decoder(Request) {
+  use queue <- tlv.required(queue_tag, id_field())
+  use admin <- tlv.required(admin_tag, capability_field())
+  use keys <- tlv.required(intro_keys_tag, intro_keys_field())
+
+  tlv.success(protocol.PutIntroKey(queue:, admin:, keys:))
+}
+
+/// Reads a `GetIntroKey`: only the queue, because anyone may ask.
+fn get_intro_key_decoder() -> tlv.Decoder(Request) {
+  use queue <- tlv.required(queue_tag, id_field())
+
+  tlv.success(protocol.GetIntroKey(queue:))
+}
+
+/// Reads an `IntroAppend`: the queue, the deadline, the request at its one
+/// length, and the admission.
+fn intro_append_decoder() -> tlv.Decoder(Request) {
+  use queue <- tlv.required(queue_tag, id_field())
+  use retention_deadline <- tlv.required(deadline_tag, instant_field())
+  use request <- tlv.required(intro_request_tag, intro_request_field())
+  use admission <- tlv.required(admission_tag, admission_field())
+
+  tlv.success(protocol.IntroAppend(
+    queue:,
+    request:,
+    retention_deadline:,
+    admission:,
+  ))
+}
+
 // ------------------------------------------------------------ responses
 
 /// The canonical bytes of a response.
@@ -600,6 +742,14 @@ pub fn encode_response(response: Response) -> BitArray {
       |> tlv.encode
 
     protocol.RendezvousClosed -> tlv.encode(header(13))
+
+    protocol.IntroKeyStored -> tlv.encode(header(14))
+
+    protocol.IntroKeyServed(keys:, offers:) ->
+      header(15)
+      |> tlv.put(intro_keys_tag, encode_intro_keys(keys))
+      |> tlv.put(offers_tag, tlv.encode_items(list.map(offers, encode_offer)))
+      |> tlv.encode
   }
 }
 
@@ -680,6 +830,14 @@ fn response_decoder() -> tlv.Decoder(Response) {
     }
 
     13 -> tlv.success(protocol.RendezvousClosed)
+
+    14 -> tlv.success(protocol.IntroKeyStored)
+
+    15 -> {
+      use keys <- tlv.required(intro_keys_tag, intro_keys_field())
+      use offers <- tlv.required(offers_tag, offers_field())
+      tlv.success(protocol.IntroKeyServed(keys:, offers:))
+    }
 
     _ -> tlv.fail(tlv.InvalidField(kind_tag))
   }
@@ -767,6 +925,176 @@ fn rendezvous_messages_field() -> tlv.Field(List(protocol.RendezvousMessage)) {
   )
 }
 
+/// The key documents as fixed slots: the current document, then the
+/// previous one or zeros in its place. One document and two are the same
+/// size on the wire.
+fn encode_intro_keys(keys: protocol.IntroKeys) -> BitArray {
+  // With no previous document, its slot is still written, as zeros.
+  let previous = case keys.previous {
+    Some(key) -> intro_key.encode(key)
+    None -> empty_key_slot()
+  }
+
+  <<intro_key.encode(keys.current):bits, previous:bits>>
+}
+
+/// Reads what `encode_intro_keys` writes. The first slot must hold a
+/// document. The second holds one or is all zeros, and anything else is
+/// refused, so each set of documents has exactly one encoding.
+fn intro_keys_field() -> tlv.Field(protocol.IntroKeys) {
+  tlv.try_map(tlv.bytes, fn(raw) {
+    let slot = limits.intro_key_bytes
+    let empty = empty_key_slot()
+
+    // The field is exactly the two slots, so the pattern is the whole bound.
+    use #(current, previous) <- result.try(case raw {
+      <<current:bytes-size(slot), previous:bytes-size(slot)>> ->
+        Ok(#(current, previous))
+      _ -> Error(Nil)
+    })
+
+    use current <- result.try(
+      intro_key.decode(current) |> result.replace_error(Nil),
+    )
+
+    // An empty slot is no document; every other value must be one.
+    case previous == empty {
+      True -> Ok(protocol.IntroKeys(current:, previous: None))
+
+      False -> {
+        use previous <- result.map(
+          intro_key.decode(previous) |> result.replace_error(Nil),
+        )
+        protocol.IntroKeys(current:, previous: Some(previous))
+      }
+    }
+  })
+}
+
+/// The slot of an absent document: zeros. No document is, because a
+/// document's first byte is its version, 1.
+fn empty_key_slot() -> BitArray {
+  <<0:size({ limits.intro_key_bytes * 8 })>>
+}
+
+/// One offer: its kind, its body's length and its body.
+fn encode_offer(offer: protocol.Offer) -> BitArray {
+  // An unknown offer kept no body, so it has none to write.
+  let #(kind, body) = case offer {
+    protocol.ProofOfWorkOffer(challenge:, difficulty:) -> #(proof_of_work_kind, <<
+      challenge:bits,
+      difficulty,
+    >>)
+    protocol.UnknownOffer(kind:) -> #(kind, <<>>)
+  }
+
+  <<kind, { bit_array.byte_size(body) }, body:bits>>
+}
+
+/// Reads the postage offers: at least one, at most
+/// `limits.max_intro_offers`, and no two of one kind.
+fn offers_field() -> tlv.Field(List(protocol.Offer)) {
+  tlv.try_map(tlv.bytes, fn(raw) {
+    use offers <- result.try(read_offers(raw, limits.max_intro_offers, []))
+    let kinds = list.map(offers, offer_kind)
+
+    // A queue offers something, and offers each kind once.
+    case offers != [] && list.unique(kinds) == kinds {
+      True -> Ok(offers)
+      False -> Error(Nil)
+    }
+  })
+}
+
+/// Reads offers off the front of `raw` until it is empty, stopping at the
+/// first that is over a bound, cut short, or one more than `remaining`
+/// allows.
+fn read_offers(
+  raw: BitArray,
+  remaining: Int,
+  read: List(protocol.Offer),
+) -> Result(List(protocol.Offer), Nil) {
+  // Both bounds are checked before the body is read.
+  case raw {
+    <<>> -> Ok(list.reverse(read))
+
+    <<kind, length, body:bytes-size(length), rest:bytes>>
+      if remaining > 0 && length <= limits.max_intro_offer_bytes
+    -> {
+      use offer <- result.try(read_offer(kind, body))
+      read_offers(rest, remaining - 1, [offer, ..read])
+    }
+
+    _ -> Error(Nil)
+  }
+}
+
+/// Reads one offer's body as its kind has it. A known kind's body must be
+/// exactly right, and an unknown kind's is dropped.
+fn read_offer(kind: Int, body: BitArray) -> Result(protocol.Offer, Nil) {
+  let size = intro_pow.challenge_bytes
+
+  // The kind decides first, so a bad body of a known kind can never pass
+  // as an offer of an unknown one.
+  case kind == proof_of_work_kind, body {
+    True, <<challenge:bytes-size(size), difficulty>> ->
+      Ok(protocol.ProofOfWorkOffer(challenge:, difficulty:))
+    True, _ -> Error(Nil)
+    False, _ -> Ok(protocol.UnknownOffer(kind:))
+  }
+}
+
+/// The wire kind of an offer, which no two offers of one answer share.
+fn offer_kind(offer: protocol.Offer) -> Int {
+  case offer {
+    protocol.ProofOfWorkOffer(..) -> proof_of_work_kind
+    protocol.UnknownOffer(kind:) -> kind
+  }
+}
+
+/// An admission: its kind, then that kind's body.
+fn encode_admission(admission: protocol.Admission) -> BitArray {
+  case admission {
+    protocol.ProofOfWork(nonce:) -> <<proof_of_work_kind, nonce:bits>>
+    protocol.UnknownAdmission -> <<reserved_kind>>
+  }
+}
+
+/// Reads an admission: a kind, then a body of at most
+/// `limits.max_intro_admission_bytes`.
+fn admission_field() -> tlv.Field(protocol.Admission) {
+  field.bounded_bytes(1 + limits.max_intro_admission_bytes)
+  |> tlv.try_map(fn(raw) {
+    case raw {
+      <<kind, body:bytes>> -> read_admission(kind, body)
+      _ -> Error(Nil)
+    }
+  })
+}
+
+/// Reads an admission's body as its kind has it. A known kind's body must
+/// be exactly right. An unknown kind is not an error here, because the
+/// mailbox refuses it when it judges the admission, and its body is
+/// dropped.
+fn read_admission(
+  kind: Int,
+  body: BitArray,
+) -> Result(protocol.Admission, Nil) {
+  let size = intro_pow.nonce_bytes
+
+  // The kind decides first, as for an offer.
+  case kind == proof_of_work_kind, body {
+    True, <<nonce:bytes-size(size)>> -> Ok(protocol.ProofOfWork(nonce:))
+    True, _ -> Error(Nil)
+    False, _ -> Ok(protocol.UnknownAdmission)
+  }
+}
+
+/// An intro request, refused at any length but its one.
+fn intro_request_field() -> tlv.Field(BitArray) {
+  tlv.fixed_bytes(limits.intro_request_bytes)
+}
+
 /// The wire code of a refusal, per the table in the module doc.
 fn refusal_code(reason: Refusal) -> Int {
   case reason {
@@ -778,6 +1106,7 @@ fn refusal_code(reason: Refusal) -> Int {
     protocol.Malformed -> 6
     protocol.UnsupportedVersion -> 7
     protocol.Unavailable -> 8
+    protocol.BadAdmission -> 9
   }
 }
 
@@ -793,6 +1122,7 @@ fn refusal_field() -> tlv.Field(Refusal) {
       6 -> Ok(protocol.Malformed)
       7 -> Ok(protocol.UnsupportedVersion)
       8 -> Ok(protocol.Unavailable)
+      9 -> Ok(protocol.BadAdmission)
       _ -> Error(Nil)
     }
   })
@@ -855,6 +1185,20 @@ const body_tag = 50
 const seen_tag = 52
 
 const messages_tag = 54
+
+const intro_keys_tag = 56
+
+const intro_request_tag = 58
+
+const admission_tag = 60
+
+const offers_tag = 62
+
+/// The postage kind of a proof of work, in an offer and in an admission.
+const proof_of_work_kind = 1
+
+/// The postage kind no method will ever have.
+const reserved_kind = 0
 
 fn header(kind: Int) -> tlv.Builder {
   tlv.new()
