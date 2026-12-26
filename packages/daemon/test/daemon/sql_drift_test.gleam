@@ -81,6 +81,14 @@ const shipped = [
     "006_rendezvous_failures.sql",
     "06B646ED0A633E58744AE29266CC45BA95AB6BA5DF9A97E5DB9E70BD6909CDBF",
   ),
+  #(
+    "007_intro.sql",
+    "16104E77C29DDD7D52EA2C406D60729C00B07139BF73279C11AC7A02218A0326",
+  ),
+  #(
+    "008_intro_sends.sql",
+    "113A852BF4FA84B34D620F1A2CCDE1C1D006CE5F8BB853DF6342A4876B0C1C13",
+  ),
 ]
 
 pub fn shipped_migrations_never_change_test() {

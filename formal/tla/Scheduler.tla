@@ -6,18 +6,18 @@
 (*                                                                         *)
 (* The scheduler is one actor. Every message it handles (Nudge, Tick, its  *)
 (* own Finished, and what a run's relay pushes) is one atomic step here,   *)
-(* ending in `dispatch` exactly as `handle` (scheduler.gleam:396) does.    *)
+(* ending in `dispatch` exactly as `handle` (scheduler.gleam:398) does.    *)
 (* The engine asks inside a handler (`due_outbox`, `record_send`,          *)
 (* `retransmit`) are serialised by the engine actor and touch only the row *)
 (* they name, so folding them into the handler's step commutes with every  *)
 (* other engine client in this model.                                      *)
 (*                                                                         *)
-(* A run (`send_batch`, scheduler.gleam:507) is a process per run slot. It *)
+(* A run (`send_batch`, scheduler.gleam:513) is a process per run slot. It *)
 (* starts tasks, completes them with a verdict, hits its deadline, or is   *)
 (* lost, and it pushes each outcome and then exactly one end marker into   *)
 (* the scheduler's single FIFO mailbox (weft `start_relayed`). One         *)
 (* mailbox is what Erlang gives: the selector (`listening`,                *)
-(* scheduler.gleam:429) matches every subject of a live run, so messages   *)
+(* scheduler.gleam:435) matches every subject of a live run, so messages   *)
 (* are taken in arrival order and no source can starve another.           *)
 (*                                                                         *)
 (* Mutation switches, each reintroducing a hazard commit 3035697 fixed:    *)
@@ -107,7 +107,7 @@ DeadlineSeq(s, S, v) ==
 Claimed(c) == {r \in Rows : c[r].kind # "none"}
 
 (***************************************************************************)
-(* `dispatch` (scheduler.gleam:443) and `start_batch` (:479) as one pure   *)
+(* `dispatch` (scheduler.gleam:449) and `start_batch` (:479) as one pure   *)
 (* function of the state after the handler's own change. The run slot is  *)
 (* the lowest free one; with no free slot the dispatch is skipped, which   *)
 (* is what the real code does when `due_outbox` answers Error (:473).      *)
@@ -178,11 +178,11 @@ define
     NudgeQueued == \E i \in 1..Len(mq) : mq[i].type = "nudge"
 
     \* `record_send`'s answer: Ok, Error before the write, or Error after it
-    \* (engine.gleam:429 `answer`, ApplyThenFail).
+    \* (engine.gleam:646 `answer`, ApplyThenFail).
     Fates == IF recFails < MaxRecordFails
              THEN {"apply", "before", "after"} ELSE {"apply"}
 
-    \* The copy a Tick's `retransmit_due` (scheduler.gleam:412) may commit:
+    \* The copy a Tick's `retransmit_due` (scheduler.gleam:418) may commit:
     \* none, or the lowest unused copy row once some row is stored.
     CopyChoice ==
         LET unused == {r \in CopyRows : status[r] = "absent"}
@@ -202,7 +202,7 @@ macro Commit(c1, st1, at1, du1, rn1, m1, hp1) begin
     end with;
 end macro;
 
-\* `finish` (scheduler.gleam:711): record the verdict through the engine,
+\* `finish` (scheduler.gleam:717): record the verdict through the engine,
 \* end the claim on Ok, hold it on Error, then dispatch.
 macro Finish(row_, ver_, mq_) begin
     with fate \in Fates,
@@ -229,7 +229,7 @@ begin
 Handle:
     while TRUE do
         either
-            \* Tick (scheduler.gleam:401): `release_held` (:530), then
+            \* Tick (scheduler.gleam:407): `release_held` (:530), then
             \* `retransmit_due` (:412), then `dispatch`.
             await mq # <<>> /\ Head(mq).type = "tick";
             with cp \in CopyChoice,
@@ -243,12 +243,12 @@ Handle:
                        [r \in Rows |-> FALSE]);
             end with;
         or
-            \* Nudge (scheduler.gleam:400): `dispatch`.
+            \* Nudge (scheduler.gleam:406): `dispatch`.
             await mq # <<>> /\ Head(mq).type = "nudge";
             Commit(claim, status, attempts, due, run, Tail(mq), heldPending);
         or
             \* Finished(row, Refused), sent to itself by `dispatch` for an
-            \* expired row (scheduler.gleam:463): `finish`.
+            \* expired row (scheduler.gleam:469): `finish`.
             await mq # <<>> /\ Head(mq).type = "finished";
             Finish(Head(mq).row, "ref", Tail(mq));
         or
@@ -295,7 +295,7 @@ Handle:
     end while;
 end process;
 
-\* One weft run of sends (`send_batch`, scheduler.gleam:507), relayed.
+\* One weft run of sends (`send_batch`, scheduler.gleam:513), relayed.
 fair process Run \in Slots
 begin
 Work:

@@ -25,8 +25,12 @@
 //// 3. `op_of` picks the op by `byte % op_count` and its arguments from the
 ////    second byte, or the honest stand-in when the class is masked. The
 ////    spoken-code ops (ADR-016) are an operator's and a stranger's, not
-////    faults, so only their engine fault is gated.
+////    faults, so only their engine fault is gated. The published-name ops
+////    (ADR-017) follow the same rule: what an operator does and the time a
+////    world sleeps are not gated, and every fault among them is gated by
+////    the class it belongs to.
 
+import core/limits
 import core/mailbox/protocol
 import daemon/engine
 import daemon/store
@@ -42,10 +46,14 @@ pub const max_ops = 48
 /// each new op went on the end of the table, so a corpus seed keeps its
 /// meaning as long as every op byte in it is below the count it was
 /// written under: 20 to 21 for `RestoreMailbox`, when every corpus op byte
-/// was below 20, and 21 to 26 for the spoken-code ops (ADR-016), when every
-/// corpus op byte was below 21. A swarm seed drawn from the same generator
-/// seed decodes differently after each change.
-pub const op_count = 26
+/// was below 20, 21 to 26 for the spoken-code ops (ADR-016), when every
+/// corpus op byte was below 21, and 26 to 38 for the published-name ops
+/// (ADR-017), when every corpus op byte was below 26. A swarm seed drawn
+/// from the same generator seed decodes differently after each change.
+pub const op_count = 38
+
+/// The first op of the published-name block.
+pub const first_intro_op = 26
 
 /// One of the two daemons.
 pub type Party {
@@ -234,6 +242,30 @@ pub type Lie {
 
   /// The real answer replaced with an answer to a different request.
   WrongKind
+
+  /// An `IntroAppend` answered with a receipt that is wrong in one field.
+  WrongReceipt
+
+  /// A `GetIntroKey` answered with a key that is the mailbox's own.
+  AnotherKey
+
+  /// A `GetIntroKey` answered with other postage offers.
+  Offers(offer: OfferLie)
+}
+
+/// The postage offers of a lying mailbox.
+pub type OfferLie {
+  /// A proof of work harder than the limit.
+  TooHard
+
+  /// A proof of work easier than the limit.
+  TooEasy
+
+  /// Only kinds that nobody knows.
+  UnknownKinds
+
+  /// A challenge that no epoch of this mailbox has.
+  WrongChallenge
 }
 
 /// What an authenticated byzantine peer sends.
@@ -306,6 +338,124 @@ pub type Victim {
 
   /// The mailbox's notifier, and with it every waiting long poll's wake-up.
   KillNotifier
+
+  /// A daemon's name keeper, and every process started after it.
+  KillNameKeeper(party: Party)
+
+  /// A daemon's redeemer, with its attempts.
+  KillRedeemer(party: Party)
+
+  /// A daemon's solver, and the intro sender, which starts after it.
+  KillSolver(party: Party)
+
+  /// A daemon's intro sender, with its attempts and their proofs.
+  KillIntroSender(party: Party)
+}
+
+/// Which of its two names a daemon publishes (ADR-017).
+pub type Desk {
+  /// Its operator approves each request.
+  Staffed
+
+  /// The daemon approves requests by itself, within its limit.
+  Unstaffed
+}
+
+/// The evidence an operator gives for a name's record.
+pub type Evidence {
+  /// The record the zone publishes now.
+  Current
+
+  /// The one it published before that, with signatures that are still
+  /// valid, as anyone can replay it.
+  Older
+
+  /// Another record, signed with a key that the zone does not have.
+  Forged
+}
+
+/// Whether the operator gave a request an idempotency key.
+pub type Keying {
+  Keyed
+  Unkeyed
+}
+
+/// Which identifier, of those the daemon has shown, an operator repeats to
+/// approve a change.
+pub type Copied {
+  /// The last one shown for the name.
+  Newest
+
+  /// The one shown before it, or the only one again.
+  Stale
+}
+
+/// What an operator decides about a stranger's request.
+pub type Decision {
+  /// Approve it and choose the contact's name.
+  ApproveNamed
+
+  /// Approve it and choose nothing.
+  ApproveUnnamed
+
+  /// Drop it.
+  Refusal
+}
+
+/// The mailbox calls a request to a name is made of.
+pub type Exchange {
+  /// `PutBlob`: the requester stores its invitation.
+  Storing
+
+  /// `GetIntroKey`: the requester asks for the keys and the offers.
+  KeyFetch
+
+  /// `IntroAppend`: the request itself.
+  Posting
+
+  /// `GetBlob`: the named party fetches the invitation.
+  BlobFetch
+
+  /// `Ack` on an intro queue: the named party has stored a request.
+  Settling
+}
+
+/// A fault on one kind of exchange.
+pub type ExchangeFault {
+  /// The next one is lost.
+  Lost(loss: Loss)
+
+  /// The next `times` answers to one are lies.
+  Lies(lie: Lie, times: Int)
+}
+
+/// A fault that one job of a daemon's engine meets.
+pub type JobFault {
+  /// The job itself fails, before or after it ran.
+  JobFate(fate: engine.JobFate)
+
+  /// The job runs, and its first transaction fails.
+  JobStore(fault: StoreFault)
+}
+
+/// A point in the work of a daemon at which something happens to it.
+pub type Point {
+  /// A job of this kind has run, and its caller's next step is parked.
+  AfterJob(kind: engine.JobKind)
+
+  /// The mailbox has answered an exchange of this kind, and the answer has
+  /// not arrived.
+  OnAnswer(exchange: Exchange)
+}
+
+/// What happens at a point.
+pub type Interruption {
+  /// The daemon crashes there and starts again.
+  Crash
+
+  /// Every machine sleeps until this many seconds after the deadline of the
+  /// request that ends soonest.
+  SleepUntil(offset: Int)
 }
 
 /// How an operator ends a relationship.
@@ -404,6 +554,55 @@ pub type Op {
   /// claim stands it acts on `intent`. Before the joiner it spends the
   /// code; after the joiner it must be refused.
   Stranger(pick: Int, intent: Intent)
+
+  /// The operator creates a name for one of its desks (`name create`,
+  /// ADR-017) and publishes the record that the command prints. Doing it
+  /// again prints the record the name has now.
+  Publish(party: Party, desk: Desk)
+
+  /// The operator asks the other daemon's desk for pairing, `count` times
+  /// in a row (`intro request`).
+  Ask(party: Party, desk: Desk, evidence: Evidence, keying: Keying, count: Int)
+
+  /// The operator decides the first `count` requests that strangers sent
+  /// it, all in the same way (`intro approve`, `intro decline`).
+  Decide(party: Party, count: Int, decision: Decision)
+
+  /// The operator rotates a desk's key (`name rotate`) and publishes the
+  /// record that the command prints.
+  Rotate(party: Party, desk: Desk)
+
+  /// The operator takes a desk out of use (`name remove`).
+  Unpublish(party: Party, desk: Desk)
+
+  /// The zone's owner publishes another port for a desk's mailbox, which
+  /// answers on every port. It is a real change that a requester must
+  /// approve, and it moves nothing else.
+  Move(party: Party, desk: Desk)
+
+  /// The operator asks again and repeats an identifier that the daemon
+  /// showed (`--accept-change`).
+  AcceptChange(party: Party, desk: Desk, copied: Copied)
+
+  /// Two requests to one desk are asked for at the same instant. One has
+  /// the older record. The other has the current one, and repeats the last
+  /// identifier shown if there is one.
+  Race(party: Party, desk: Desk)
+
+  /// Every machine sleeps until `offset` seconds after the deadline of the
+  /// `pick`th request that is still running. Their wall clocks all move and
+  /// no timer fires, as when the machines are suspended. Without such a
+  /// request it is a short wait.
+  Sleep(pick: Int, offset: Int)
+
+  /// The next engine job of `kind` on `party` meets `fault`.
+  ArmJob(party: Party, kind: engine.JobKind, fault: JobFault)
+
+  /// `party`'s next exchanges of one kind meet `fault`.
+  ArmExchange(party: Party, exchange: Exchange, fault: ExchangeFault)
+
+  /// What happens to `party` when it next reaches `point`.
+  Interrupt(party: Party, point: Point, what: Interruption)
 }
 
 /// What a stranger whose claim stands does next.
@@ -529,7 +728,393 @@ fn op_of(op: Int, arg: Int, enabled: List(FaultClass)) -> Op {
     23 ->
       CodeAccept(party:, pick: arg / 2 % 3, heard: Misheard(1 + arg / 8 % 3))
     24 -> Stranger(pick: arg % 4, intent: intent_of(arg / 4))
-    _ -> gated(Engine, fn() { arm_code_engine(arg) })
+    25 -> gated(Engine, fn() { arm_code_engine(arg) })
+    26 -> Publish(party:, desk: desk_of(arg))
+    27 | 28 -> ask_of(arg)
+    29 | 30 ->
+      Decide(party:, count: 1 + arg / 2 % 4, decision: decision_of(arg / 8))
+    31 -> change_of(arg)
+    32 -> accept_of(arg)
+    33 -> clocks_of(arg, gated)
+    34 -> gated(job_class(arg), fn() { arm_job(arg) })
+    35 -> gated(exchange_class(arg), fn() { arm_exchange(arg) })
+    36 -> interrupt_of(arg, gated)
+    _ -> gated(job_class(arg), fn() { arm_commit(arg) })
+  }
+}
+
+/// The desk an argument byte names.
+fn desk_of(arg: Int) -> Desk {
+  // The bit after the daemon's picks it.
+  case arg / 2 % 2 {
+    0 -> Staffed
+    _ -> Unstaffed
+  }
+}
+
+/// A request to a name: mostly one, with the current record and a key.
+fn ask_of(arg: Int) -> Op {
+  // Two residues in eight give other evidence, and one gives no key.
+  let #(evidence, keying) = case arg / 4 % 8 {
+    5 -> #(Older, Keyed)
+    6 -> #(Forged, Keyed)
+    7 -> #(Current, Unkeyed)
+    _ -> #(Current, Keyed)
+  }
+
+  // More than four at once is more than the sender runs at once. The
+  // largest is one more than an unstaffed desk approves in a day. Each of
+  // these arguments also means the current record and a key.
+  let count = case arg / 4 {
+    60 -> limits.max_auto_approvals + 1
+    56 | 57 | 58 | 59 -> 6
+    48 | 49 | 50 | 51 -> 2
+    _ -> 1
+  }
+
+  Ask(party: party_of(arg), desk: desk_of(arg), evidence:, keying:, count:)
+}
+
+/// A decision from an index: three approvals for each refusal.
+fn decision_of(index: Int) -> Decision {
+  case index % 4 {
+    0 | 1 -> ApproveNamed
+    2 -> ApproveUnnamed
+    _ -> Refusal
+  }
+}
+
+/// A change to a published name. A removal is rare, because it ends every
+/// request to the name.
+fn change_of(arg: Int) -> Op {
+  let party = party_of(arg)
+  let desk = desk_of(arg)
+
+  // Half of the changes move the mailbox's port.
+  case arg / 4 % 8 {
+    0 -> Unpublish(party:, desk:)
+    1 | 2 | 3 -> Rotate(party:, desk:)
+    _ -> Move(party:, desk:)
+  }
+}
+
+/// An approval of a change, or two requests that race for one pin.
+fn accept_of(arg: Int) -> Op {
+  let party = party_of(arg)
+  let desk = desk_of(arg)
+
+  // Half of the arguments approve with what was shown last.
+  case arg / 4 % 4 {
+    0 | 1 -> AcceptChange(party:, desk:, copied: Newest)
+    2 -> AcceptChange(party:, desk:, copied: Stale)
+    _ -> Race(party:, desk:)
+  }
+}
+
+/// A sleep, or a clock that is hours wrong.
+fn clocks_of(arg: Int, gated: fn(FaultClass, fn() -> Op) -> Op) -> Op {
+  // Sleeping is time that passes, and not a fault.
+  case arg % 2 {
+    0 -> Sleep(pick: arg / 2 % 4, offset: sleep_offset(arg / 8))
+    _ -> gated(Skew, fn() { wide_skew(arg / 2) })
+  }
+}
+
+/// How long after a deadline a sleep ends, from an index. The values sit on
+/// both sides of every limit: the hour that a shorter retention takes off,
+/// the deadline itself, and the day after which a redemption that reached
+/// nobody is given up.
+fn sleep_offset(index: Int) -> Int {
+  case index % 10 {
+    0 -> -3601
+    1 -> -3599
+    2 -> -130
+    3 -> -2
+    4 -> -1
+    5 -> 0
+    6 -> 1
+    7 -> 60
+    8 -> 3601
+    _ -> 90_000
+  }
+}
+
+/// A clock 90 or 150 minutes wrong, from an index. 90 minutes ahead is what
+/// the shorter retention is for. 150 minutes is past the two hours that a
+/// request allows for.
+fn wide_skew(index: Int) -> Op {
+  // A third of the arguments aim at each clock.
+  let target = case index % 3 {
+    0 -> Daemon(A)
+    1 -> Daemon(B)
+    _ -> Mailbox
+  }
+
+  // Each size is ahead for half of the arguments and behind for the rest.
+  let seconds = case index / 3 % 4 {
+    0 -> 5400
+    1 -> -5400
+    2 -> 9000
+    _ -> -9000
+  }
+
+  SetSkew(target:, seconds:)
+}
+
+/// Every job the two sides of a published name ask of the engine. The index
+/// of one is part of what a seed means, so a new one goes on the end, and
+/// past 32 an argument byte no longer reaches all of them.
+pub fn intro_job_kinds() -> List(engine.JobKind) {
+  [
+    engine.CreateName,
+    engine.Names,
+    engine.RotateName,
+    engine.HandOutName,
+    engine.RemoveName,
+    engine.NameWork,
+    engine.NameSettled,
+    engine.CountOverlaps,
+    engine.IntroQueues,
+    engine.IntroIntake,
+    engine.ReceiveIntro,
+    engine.SweepIntros,
+    engine.Intros,
+    engine.ApproveIntro,
+    engine.DeclineIntro,
+    engine.ApprovedIntros,
+    engine.IntroTicket,
+    engine.RedeemIntro,
+    engine.FailIntro,
+    engine.EarlierIntroSend,
+    engine.IntroPin,
+    engine.StartIntroSend,
+    engine.IntroSends,
+    engine.SweepIntroSends,
+    engine.OpenIntroSends,
+    engine.IntroSendStep,
+    engine.SealIntroSend,
+    engine.BeginIntroAppend,
+    engine.ReserveIntroProof,
+    engine.MaySendIntro,
+    engine.DeliverIntroSend,
+    engine.NoteIntroTrouble,
+  ]
+}
+
+/// The class of a job fault: the engine's, or the daemon's store's.
+fn job_class(arg: Int) -> FaultClass {
+  // The third bit picks it.
+  case arg / 4 % 2 {
+    0 -> Engine
+    _ -> StoreDaemon
+  }
+}
+
+/// A fault on one job, from its argument byte.
+fn arm_job(arg: Int) -> Op {
+  let kinds = intro_job_kinds()
+  let kind =
+    list.drop(kinds, arg / 8 % list.length(kinds))
+    |> list.first
+    |> unwrap_kind
+
+  ArmJob(party: party_of(arg), kind:, fault: job_fault(arg))
+}
+
+/// What happens to a job, from its argument byte.
+fn job_fault(arg: Int) -> JobFault {
+  // The second and third bits pick one of four fates.
+  case arg / 2 % 4 {
+    0 -> JobFate(engine.ApplyThenFail)
+    1 -> JobFate(engine.FailBeforeApply)
+    2 -> JobStore(StoreAckLost)
+    _ -> JobStore(StoreDown)
+  }
+}
+
+/// The intro jobs that write. A lost answer to one of these is what a retry
+/// must be safe against. They have an op of their own because they are less
+/// than half of `intro_job_kinds`, and a fault on a read changes little.
+fn commit_kinds() -> List(engine.JobKind) {
+  [
+    engine.StartIntroSend,
+    engine.SealIntroSend,
+    engine.BeginIntroAppend,
+    engine.ReserveIntroProof,
+    engine.DeliverIntroSend,
+    engine.ReceiveIntro,
+    engine.ApproveIntro,
+    engine.DeclineIntro,
+    engine.RedeemIntro,
+    engine.FailIntro,
+    engine.CreateName,
+    engine.RotateName,
+    engine.HandOutName,
+    engine.NameSettled,
+    engine.RemoveName,
+  ]
+}
+
+/// A fault on one job that writes, from its argument byte. Its fate and its
+/// class come from the same bits as `arm_job`'s.
+fn arm_commit(arg: Int) -> Op {
+  let kinds = commit_kinds()
+  let kind =
+    list.drop(kinds, arg / 8 % list.length(kinds))
+    |> list.first
+    |> unwrap_kind
+
+  ArmJob(party: party_of(arg), kind:, fault: job_fault(arg))
+}
+
+/// Every fault on one kind of exchange, in the order the argument indexes.
+fn exchange_faults() -> List(#(Exchange, ExchangeFault)) {
+  let losses =
+    list.flat_map(
+      [Storing, KeyFetch, Posting, BlobFetch, Settling],
+      fn(exchange) {
+        [
+          #(exchange, Lost(DropRequest)),
+          #(exchange, Lost(LoseResponse)),
+        ]
+      },
+    )
+
+  // A thousand answers are more than any seed has, so these lies go on
+  // until the heal ends them.
+  let lies = [
+    #(Posting, Lies(WrongReceipt, 2)),
+    #(Posting, Lies(Refuse(protocol.BadAdmission), 1000)),
+    #(Posting, Lies(Refuse(protocol.BadAdmission), 2)),
+    #(Posting, Lies(Refuse(protocol.BadDeadline), 2)),
+    #(Posting, Lies(Refuse(protocol.QuotaExceeded), 2)),
+    #(Posting, Lies(Refuse(protocol.Conflict), 1)),
+    #(Posting, Lies(Corrupt, 1)),
+    #(Posting, Lies(Truncate, 1)),
+    #(KeyFetch, Lies(AnotherKey, 2)),
+    #(KeyFetch, Lies(Offers(TooHard), 3)),
+    #(KeyFetch, Lies(Offers(TooEasy), 3)),
+    #(KeyFetch, Lies(Offers(UnknownKinds), 3)),
+    #(KeyFetch, Lies(Offers(WrongChallenge), 3)),
+    #(KeyFetch, Lies(Refuse(protocol.Unauthorized), 2)),
+    #(Storing, Lies(Refuse(protocol.BadDeadline), 2)),
+    #(Storing, Lies(Refuse(protocol.Conflict), 1)),
+    #(BlobFetch, Lies(Refuse(protocol.Unavailable), 1000)),
+    #(BlobFetch, Lies(Refuse(protocol.Unauthorized), 2)),
+    #(BlobFetch, Lies(Corrupt, 1)),
+  ]
+
+  list.append(losses, lies)
+}
+
+/// The exchange fault an argument byte picks.
+fn exchange_fault(arg: Int) -> #(Exchange, ExchangeFault) {
+  let faults = exchange_faults()
+  let assert Ok(found) =
+    list.drop(faults, arg / 2 % list.length(faults)) |> list.first
+    as "the index is within the list"
+
+  found
+}
+
+/// The class of the exchange fault an argument byte picks.
+fn exchange_class(arg: Int) -> FaultClass {
+  case exchange_fault(arg).1 {
+    Lost(..) -> NetLoss
+    Lies(..) -> Byzantine
+  }
+}
+
+/// A fault on one kind of exchange, from its argument byte.
+fn arm_exchange(arg: Int) -> Op {
+  let #(exchange, fault) = exchange_fault(arg)
+  ArmExchange(party: party_of(arg), exchange:, fault:)
+}
+
+/// The points at which a daemon can be interrupted: after each commit that
+/// a request's progress depends on, on both sides, and on each answer.
+fn points() -> List(Point) {
+  [
+    AfterJob(engine.StartIntroSend),
+    AfterJob(engine.IntroSendStep),
+    AfterJob(engine.SealIntroSend),
+    AfterJob(engine.BeginIntroAppend),
+    AfterJob(engine.ReserveIntroProof),
+    AfterJob(engine.MaySendIntro),
+    AfterJob(engine.DeliverIntroSend),
+    AfterJob(engine.ReceiveIntro),
+    AfterJob(engine.ApproveIntro),
+    AfterJob(engine.IntroTicket),
+    AfterJob(engine.RedeemIntro),
+    AfterJob(engine.FailIntro),
+    AfterJob(engine.CreateName),
+    AfterJob(engine.RotateName),
+    AfterJob(engine.NameSettled),
+    AfterJob(engine.HandOutName),
+    OnAnswer(Storing),
+    OnAnswer(KeyFetch),
+    OnAnswer(Posting),
+    OnAnswer(BlobFetch),
+    OnAnswer(Settling),
+  ]
+}
+
+/// The points at which a deadline can come between a check and what the
+/// check permits. Anywhere else, a sleep at a point does what a `Sleep`
+/// between ops does. A mailbox does not serve an expired invitation, so a
+/// daemon can only redeem one too late if the deadline comes once it has
+/// the invitation. That point is the first.
+fn deadline_points() -> List(Point) {
+  [
+    OnAnswer(BlobFetch),
+    AfterJob(engine.BeginIntroAppend),
+    AfterJob(engine.ReserveIntroProof),
+    OnAnswer(KeyFetch),
+    OnAnswer(Posting),
+    AfterJob(engine.ApproveIntro),
+    AfterJob(engine.IntroTicket),
+  ]
+}
+
+/// The point that an argument byte picks from these.
+fn point_of(points: List(Point), arg: Int) -> Point {
+  let assert Ok(point) =
+    list.drop(points, arg / 8 % list.length(points)) |> list.first
+    as "the index is within the list"
+
+  point
+}
+
+/// An interruption at a point, or the end of one intro process.
+fn interrupt_of(arg: Int, gated: fn(FaultClass, fn() -> Op) -> Op) -> Op {
+  let party = party_of(arg)
+
+  // The top quarter of the arguments kills a process and the rest name a
+  // point.
+  case arg / 192 {
+    0 -> {
+      let at_deadline = point_of(deadline_points(), arg)
+
+      // Half of these crash the daemon and half let the world sleep.
+      case arg / 2 % 4 {
+        0 | 1 ->
+          gated(Restarts, fn() {
+            Interrupt(party, point_of(points(), arg), Crash)
+          })
+        2 -> Interrupt(party, at_deadline, SleepUntil(0))
+        _ -> Interrupt(party, at_deadline, SleepUntil(3601))
+      }
+    }
+
+    _ ->
+      gated(Kills, fn() {
+        Kill(victim: case arg / 2 % 4 {
+          0 -> KillNameKeeper(party:)
+          1 -> KillRedeemer(party:)
+          2 -> KillSolver(party:)
+          _ -> KillIntroSender(party:)
+        })
+      })
   }
 }
 
@@ -838,6 +1423,24 @@ pub fn other(party: Party) -> Party {
   case party {
     A -> B
     B -> A
+  }
+}
+
+/// What an exchange fault is armed under, and what a trace calls it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// seed.exchange_name(seed.Posting)
+/// // -> "posting"
+/// ```
+pub fn exchange_name(exchange: Exchange) -> String {
+  case exchange {
+    Storing -> "storing"
+    KeyFetch -> "key_fetch"
+    Posting -> "posting"
+    BlobFetch -> "blob_fetch"
+    Settling -> "settling"
   }
 }
 

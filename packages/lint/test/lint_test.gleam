@@ -2187,7 +2187,7 @@ pub fn r6_names_what_it_protects_test() {
 // fired before the promotion too, into a report nothing reads.
 
 /// The staging decision, pinned: R0, R1, R2, R4, R6, R7, R10, R11, R13, R14,
-/// R15, R16, R19, R20, R21 and R22 gate; R3, R5, R8, R9, R12, R17 and R18 warn.
+/// R15, R16, R19, R20, R21, R22 and R23 gate; R3, R5, R8, R9, R12, R17 and R18 warn.
 /// R3, R8, R12, R17 and R18 never gate, and R5 and R9 have a census to clear
 /// first, so a change here is a change of policy and not of implementation.
 pub fn the_gating_rules_are_pinned_test() {
@@ -2208,6 +2208,7 @@ pub fn the_gating_rules_are_pinned_test() {
     finding.TestImportWall,
     finding.CaseStanza,
     finding.FunctionDoc,
+    finding.GuardedImport,
   ])
 }
 

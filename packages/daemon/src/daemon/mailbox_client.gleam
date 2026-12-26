@@ -148,7 +148,11 @@ pub fn effective_timeout(request: Request, timeout_ms: Int) -> Int {
     | OpenRendezvous(..)
     | ClaimRendezvous(..)
     | RendezvousSend(..)
-    | CloseRendezvous(..) -> timeout_ms
+    | CloseRendezvous(..)
+    | protocol.CreateIntroQueue(..)
+    | protocol.PutIntroKey(..)
+    | protocol.GetIntroKey(..)
+    | protocol.IntroAppend(..) -> timeout_ms
   }
 }
 

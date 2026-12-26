@@ -69,6 +69,10 @@ const shipped = [
     "003_rendezvous.sql",
     "3E9C56171E10829531DB3064AF5F6CAFDBA62FE4091D80DE138E33C9AA010CCB",
   ),
+  #(
+    "004_intro.sql",
+    "91518D961FCFA1D3B6F61FC72C66D15C7D9F324E972684BD2F55005D1F0F54C2",
+  ),
 ]
 
 pub fn shipped_migrations_never_change_test() {

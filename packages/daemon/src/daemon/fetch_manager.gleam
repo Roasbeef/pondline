@@ -20,6 +20,13 @@
 //// The periodic tick also retires offers whose acceptance deadline passed,
 //// which is what makes their queues stop being live.
 ////
+//// Each published name that receives gets an intro fetcher
+//// (`daemon/intro_fetcher`, ADR-017) in the same way. It comes from a
+//// separate list of a separate type, so the two kinds of fetcher cannot be
+//// given each other's queue. The tick also expires and deletes intro
+//// requests past their deadlines, which makes room for an intro fetcher
+//// that is waiting for some.
+////
 //// ## Timers
 ////
 //// The manager is a `weft/actor`. Its first `Tick` is handled before any
@@ -27,10 +34,12 @@
 //// and `periodic` sends one every `tick_ms`. The period is armed in the
 //// builder and nowhere else; a nudge reconciles without touching it.
 
-import core/id
+import core/crypto/suite.{type Suite}
+import core/id.{type Id, type Queue}
 import core/route.{type Inbox}
 import daemon/engine
 import daemon/fetcher
+import daemon/intro_fetcher
 import daemon/mail.{type Handle}
 import daemon/status
 import daemon/transport.{type Dialer}
@@ -55,6 +64,8 @@ pub type Config {
     engine: Handle(engine.Message),
     /// Told whether the mailbox answered.
     status: Handle(status.Message),
+    /// The primitives intro requests are opened with.
+    suite: Suite,
     /// Where the manager's tick and every fetcher's timers are armed.
     timer: timer.Source,
   )
@@ -129,7 +140,8 @@ pub fn nudge(name: Handle(Message)) -> Nil {
   mail.tell(name, "reconcile", Reconcile)
 }
 
-/// Reconciles on a nudge; on a tick also retires expired offers.
+/// Reconciles on a nudge; on a tick also retires expired offers and
+/// requests.
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   // A nudge reconciles at once; a tick also retires expired offers.
   case message {
@@ -139,6 +151,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       // Expiring first lets a retired offer's queue drop out of the same
       // reconcile's live set.
       let _ = engine.expire_offers(state.config.engine)
+      let _ = engine.sweep_intros(state.config.engine)
       actor.continue(reconcile(state))
     }
   }
@@ -158,15 +171,57 @@ fn reconcile(state: State) -> State {
 
   // A retired queue with committed, unacknowledged envelopes is one a
   // fetcher retired from, or a restart left, before acknowledging them.
-  case engine.draining_inboxes(state.config.engine) {
+  let state = case engine.draining_inboxes(state.config.engine) {
     Ok(inboxes) -> list.fold(inboxes, state, ensure_fetcher)
+    Error(_) -> state
+  }
+
+  // Last, the names that receive requests.
+  case engine.intro_queues(state.config.engine) {
+    Ok(queues) -> list.fold(queues, state, ensure_intro_fetcher)
     Error(_) -> state
   }
 }
 
 /// Starts the fetcher for one inbox unless a live one exists.
 fn ensure_fetcher(state: State, inbox: Inbox) -> State {
-  let key = id.to_bytes(inbox.queue)
+  ensure(state, inbox.queue, fn(holder) {
+    fetcher.start(fetcher.Config(
+      dialer: state.config.dialer,
+      engine: mail.from(state.config.engine, holder),
+      status: mail.from(state.config.status, holder),
+      inbox:,
+      ack_deadline_ms: fetcher.ack_deadline_ms,
+      poll_deadline_ms: fetcher.poll_deadline_ms,
+      timer: state.config.timer,
+    ))
+  })
+}
+
+/// Starts the intro fetcher for one name's queue unless a live one exists.
+fn ensure_intro_fetcher(state: State, queue: engine.IntroQueue) -> State {
+  ensure(state, queue.queue, fn(holder) {
+    intro_fetcher.start(intro_fetcher.Config(
+      dialer: state.config.dialer,
+      engine: mail.from(state.config.engine, holder),
+      status: mail.from(state.config.status, holder),
+      queue:,
+      suite: state.config.suite,
+      timer: state.config.timer,
+    ))
+  })
+}
+
+/// Runs `start` for a queue that has no live fetcher, and records what it
+/// started. `start` is given the name its messages are labelled with, which
+/// is the queue's own, so an interceptor can tell two fetchers' calls
+/// apart.
+fn ensure(
+  state: State,
+  queue: Id(Queue),
+  start: fn(String) -> otp_actor.StartResult(a),
+) -> State {
+  let key = id.to_bytes(queue)
 
   // A recorded process that has since died, by retirement or by crash, is
   // replaced like a missing one.
@@ -179,29 +234,14 @@ fn ensure_fetcher(state: State, inbox: Inbox) -> State {
   case running {
     True -> state
 
-    False -> {
-      // Each fetcher's messages are labelled with its own queue, so an
-      // interceptor can tell two fetchers' calls apart.
-      let holder = "fetcher/" <> bit_array.base16_encode(key)
-      let config =
-        fetcher.Config(
-          dialer: state.config.dialer,
-          engine: mail.from(state.config.engine, holder),
-          status: mail.from(state.config.status, holder),
-          inbox:,
-          ack_deadline_ms: fetcher.ack_deadline_ms,
-          poll_deadline_ms: fetcher.poll_deadline_ms,
-          timer: state.config.timer,
-        )
-
-      // A fetcher that fails to start is simply absent; the next tick tries
-      // again.
-      case fetcher.start(config) {
+    // A fetcher that fails to start is simply absent; the next tick tries
+    // again.
+    False ->
+      case start("fetcher/" <> bit_array.base16_encode(key)) {
         Ok(started) ->
           State(..state, running: dict.insert(state.running, key, started.pid))
 
         Error(_) -> state
       }
-    }
   }
 }

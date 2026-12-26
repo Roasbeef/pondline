@@ -17,8 +17,7 @@ pub fn silent_sidecar_is_given_up_test() {
 
   let config =
     tor.Config(
-      binary_path: script,
-      state_dir: dir,
+      ..tor.config(script, dir),
       max_restarts: 1,
       ready_timeout_ms: 300,
     )
@@ -36,8 +35,7 @@ pub fn crashing_sidecar_is_given_up_test() {
 
   let config =
     tor.Config(
-      binary_path: script,
-      state_dir: dir,
+      ..tor.config(script, dir),
       max_restarts: 2,
       ready_timeout_ms: 300,
     )
@@ -56,12 +54,7 @@ pub fn the_wait_for_ready_covers_the_restart_backoff_test() {
   support.write_script(script, "#!/bin/sh\ncat > /dev/null\n")
 
   let config =
-    tor.Config(
-      binary_path: script,
-      state_dir: dir,
-      max_restarts: 3,
-      ready_timeout_ms: 1,
-    )
+    tor.Config(..tor.config(script, dir), max_restarts: 3, ready_timeout_ms: 1)
   assert tor.start(config) == Error(tor.StartFailed(tor.NeverReady))
   support.remove_dir(dir)
 }

@@ -5,6 +5,7 @@
 # to this code, so they are read on GitHub.
 docs/quickstart.md|Start|Quick start
 docs/agent-quickstart.md|Start|For agents
+docs/names.md|Start|Published names
 docs/demo.md|Start|The demonstration
 docs/architecture/README.md|How it works|Overview
 docs/architecture/system.md|How it works|System architecture
@@ -36,3 +37,4 @@ docs/adr/014-the-name-is-pondline.md|Decisions|014 The name
 docs/adr/015-grant-tokens-and-daemon-config.md|Decisions|015 Grant tokens and config
 docs/adr/016-spoken-pairing-codes.md|Decisions|016 Spoken pairing codes
 docs/adr/017-named-intro-endpoints.md|Decisions|017 Named intro endpoints
+docs/adr/018-agent-boundary.md|Decisions|018 Agent boundary

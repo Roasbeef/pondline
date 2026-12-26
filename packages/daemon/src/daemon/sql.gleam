@@ -421,6 +421,972 @@ pub fn incident_count_decoder() -> decode.Decoder(IncidentCount) {
   decode.success(IncidentCount(total:))
 }
 
+pub fn insert_intro_name(
+  queue queue: BitArray,
+  name name: String,
+  approval approval: String,
+  mailbox mailbox: String,
+  read_capability read_capability: BitArray,
+  admin_capability admin_capability: BitArray,
+  current_pair current_pair: BitArray,
+  current_since current_since: Int,
+) {
+  let sql =
+    "
+INSERT INTO intro_names
+  (queue, name, approval, state, mailbox, read_capability, admin_capability,
+   current_pair, current_since, revision, settled, auto_since, auto_used)
+VALUES (?, ?, ?, 'live', ?, ?, ?, ?, ?, 1, 0, 0, 0)"
+  #(sql, [
+    dev.ParamBitArray(queue),
+    dev.ParamString(name),
+    dev.ParamString(approval),
+    dev.ParamString(mailbox),
+    dev.ParamBitArray(read_capability),
+    dev.ParamBitArray(admin_capability),
+    dev.ParamBitArray(current_pair),
+    dev.ParamInt(current_since),
+  ])
+}
+
+pub type IntroNames {
+  IntroNames(
+    queue: BitArray,
+    name: String,
+    approval: String,
+    state: String,
+    mailbox: String,
+    read_capability: BitArray,
+    admin_capability: BitArray,
+    current_pair: BitArray,
+    current_since: Int,
+    previous_pair: Option(BitArray),
+    previous_since: Option(Int),
+    revision: Int,
+    settled: Int,
+    overlap_left: Option(Int),
+    auto_since: Int,
+    auto_used: Int,
+  )
+}
+
+pub fn intro_names() {
+  let sql =
+    "SELECT queue, name, approval, state, mailbox, read_capability,
+       admin_capability, current_pair, current_since, previous_pair,
+       previous_since, revision, settled, overlap_left, auto_since, auto_used
+FROM intro_names ORDER BY rowid"
+  #(sql, [], intro_names_decoder())
+}
+
+pub fn intro_names_decoder() -> decode.Decoder(IntroNames) {
+  use queue <- decode.field(0, decode.bit_array)
+  use name <- decode.field(1, decode.string)
+  use approval <- decode.field(2, decode.string)
+  use state <- decode.field(3, decode.string)
+  use mailbox <- decode.field(4, decode.string)
+  use read_capability <- decode.field(5, decode.bit_array)
+  use admin_capability <- decode.field(6, decode.bit_array)
+  use current_pair <- decode.field(7, decode.bit_array)
+  use current_since <- decode.field(8, decode.int)
+  use previous_pair <- decode.field(9, decode.optional(decode.bit_array))
+  use previous_since <- decode.field(10, decode.optional(decode.int))
+  use revision <- decode.field(11, decode.int)
+  use settled <- decode.field(12, decode.int)
+  use overlap_left <- decode.field(13, decode.optional(decode.int))
+  use auto_since <- decode.field(14, decode.int)
+  use auto_used <- decode.field(15, decode.int)
+  decode.success(IntroNames(
+    queue:,
+    name:,
+    approval:,
+    state:,
+    mailbox:,
+    read_capability:,
+    admin_capability:,
+    current_pair:,
+    current_since:,
+    previous_pair:,
+    previous_since:,
+    revision:,
+    settled:,
+    overlap_left:,
+    auto_since:,
+    auto_used:,
+  ))
+}
+
+pub fn update_intro_name(
+  state state: String,
+  current_pair current_pair: BitArray,
+  current_since current_since: Int,
+  previous_pair previous_pair: Option(BitArray),
+  previous_since previous_since: Option(Int),
+  revision revision: Int,
+  settled settled: Int,
+  overlap_left overlap_left: Option(Int),
+  auto_since auto_since: Int,
+  auto_used auto_used: Int,
+  queue queue: BitArray,
+) {
+  let sql =
+    "UPDATE intro_names
+SET state = ?, current_pair = ?, current_since = ?, previous_pair = ?,
+    previous_since = ?, revision = ?, settled = ?, overlap_left = ?,
+    auto_since = ?, auto_used = ?
+WHERE queue = ?"
+  #(sql, [
+    dev.ParamString(state),
+    dev.ParamBitArray(current_pair),
+    dev.ParamInt(current_since),
+    dev.ParamNullable(option.map(previous_pair, fn(v) { dev.ParamBitArray(v) })),
+    dev.ParamNullable(option.map(previous_since, fn(v) { dev.ParamInt(v) })),
+    dev.ParamInt(revision),
+    dev.ParamInt(settled),
+    dev.ParamNullable(option.map(overlap_left, fn(v) { dev.ParamInt(v) })),
+    dev.ParamInt(auto_since),
+    dev.ParamInt(auto_used),
+    dev.ParamBitArray(queue),
+  ])
+}
+
+pub fn delete_intro_name(queue queue: BitArray) {
+  let sql = "DELETE FROM intro_names WHERE queue = ?"
+  #(sql, [dev.ParamBitArray(queue)])
+}
+
+pub fn insert_intro_request(
+  locator locator: BitArray,
+  request request: BitArray,
+  queue queue: BitArray,
+  name name: String,
+  state state: String,
+  deadline deadline: Int,
+  keep_until keep_until: Int,
+  received_at received_at: Int,
+  ticket ticket: Option(BitArray),
+  description description: Option(BitArray),
+  contact_description contact_description: Option(String),
+  budget budget: Option(Int),
+) {
+  let sql =
+    "INSERT INTO intro_requests
+  (locator, request, queue, name, state, deadline, keep_until, received_at,
+   ticket, description, contact_description, budget)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  #(sql, [
+    dev.ParamBitArray(locator),
+    dev.ParamBitArray(request),
+    dev.ParamBitArray(queue),
+    dev.ParamString(name),
+    dev.ParamString(state),
+    dev.ParamInt(deadline),
+    dev.ParamInt(keep_until),
+    dev.ParamInt(received_at),
+    dev.ParamNullable(option.map(ticket, fn(v) { dev.ParamBitArray(v) })),
+    dev.ParamNullable(option.map(description, fn(v) { dev.ParamBitArray(v) })),
+    dev.ParamNullable(
+      option.map(contact_description, fn(v) { dev.ParamString(v) }),
+    ),
+    dev.ParamNullable(option.map(budget, fn(v) { dev.ParamInt(v) })),
+  ])
+}
+
+pub type FindIntroRequest {
+  FindIntroRequest(
+    request: BitArray,
+    name: String,
+    state: String,
+    deadline: Int,
+    keep_until: Int,
+    received_at: Int,
+    description: Option(BitArray),
+    contact_description: Option(String),
+    budget: Option(Int),
+    contact: Option(BitArray),
+  )
+}
+
+pub fn find_intro_request(
+  request request: Option(BitArray),
+  locator locator: Option(BitArray),
+) {
+  let sql =
+    "
+SELECT request, name, state, deadline, keep_until, received_at, description,
+       contact_description, budget, contact
+FROM intro_requests
+WHERE request = ?1 OR locator = ?2"
+  #(
+    sql,
+    [
+      dev.ParamNullable(option.map(request, fn(v) { dev.ParamBitArray(v) })),
+      dev.ParamNullable(option.map(locator, fn(v) { dev.ParamBitArray(v) })),
+    ],
+    find_intro_request_decoder(),
+  )
+}
+
+pub fn find_intro_request_decoder() -> decode.Decoder(FindIntroRequest) {
+  use request <- decode.field(0, decode.bit_array)
+  use name <- decode.field(1, decode.string)
+  use state <- decode.field(2, decode.string)
+  use deadline <- decode.field(3, decode.int)
+  use keep_until <- decode.field(4, decode.int)
+  use received_at <- decode.field(5, decode.int)
+  use description <- decode.field(6, decode.optional(decode.bit_array))
+  use contact_description <- decode.field(7, decode.optional(decode.string))
+  use budget <- decode.field(8, decode.optional(decode.int))
+  use contact <- decode.field(9, decode.optional(decode.bit_array))
+  decode.success(FindIntroRequest(
+    request:,
+    name:,
+    state:,
+    deadline:,
+    keep_until:,
+    received_at:,
+    description:,
+    contact_description:,
+    budget:,
+    contact:,
+  ))
+}
+
+pub type IntroRequests {
+  IntroRequests(
+    request: BitArray,
+    name: String,
+    state: String,
+    deadline: Int,
+    keep_until: Int,
+    received_at: Int,
+    description: Option(BitArray),
+    contact_description: Option(String),
+    budget: Option(Int),
+    contact: Option(BitArray),
+  )
+}
+
+pub fn intro_requests(limit limit: Int, offset offset: Int) {
+  let sql =
+    "
+SELECT request, name, state, deadline, keep_until, received_at, description,
+       contact_description, budget, contact
+FROM intro_requests
+ORDER BY state NOT IN ('pending', 'approved'), seq
+LIMIT ? OFFSET ?"
+  #(sql, [dev.ParamInt(limit), dev.ParamInt(offset)], intro_requests_decoder())
+}
+
+pub fn intro_requests_decoder() -> decode.Decoder(IntroRequests) {
+  use request <- decode.field(0, decode.bit_array)
+  use name <- decode.field(1, decode.string)
+  use state <- decode.field(2, decode.string)
+  use deadline <- decode.field(3, decode.int)
+  use keep_until <- decode.field(4, decode.int)
+  use received_at <- decode.field(5, decode.int)
+  use description <- decode.field(6, decode.optional(decode.bit_array))
+  use contact_description <- decode.field(7, decode.optional(decode.string))
+  use budget <- decode.field(8, decode.optional(decode.int))
+  use contact <- decode.field(9, decode.optional(decode.bit_array))
+  decode.success(IntroRequests(
+    request:,
+    name:,
+    state:,
+    deadline:,
+    keep_until:,
+    received_at:,
+    description:,
+    contact_description:,
+    budget:,
+    contact:,
+  ))
+}
+
+pub type PendingIntroCount {
+  PendingIntroCount(total: Int)
+}
+
+pub fn pending_intro_count(queue queue: BitArray) {
+  let sql =
+    "SELECT CAST(COUNT(*) AS INTEGER) AS total FROM intro_requests
+WHERE queue = ? AND state = 'pending'"
+  #(sql, [dev.ParamBitArray(queue)], pending_intro_count_decoder())
+}
+
+pub fn pending_intro_count_decoder() -> decode.Decoder(PendingIntroCount) {
+  use total <- decode.field(0, decode.int)
+  decode.success(PendingIntroCount(total:))
+}
+
+pub type ApproveIntroRequest {
+  ApproveIntroRequest(request: BitArray)
+}
+
+pub fn approve_intro_request(
+  contact_description contact_description: Option(String),
+  budget budget: Option(Int),
+  request request: BitArray,
+) {
+  let sql =
+    "UPDATE intro_requests
+SET state = 'approved', contact_description = ?, budget = ?
+WHERE request = ? AND state = 'pending'
+RETURNING request"
+  #(
+    sql,
+    [
+      dev.ParamNullable(
+        option.map(contact_description, fn(v) { dev.ParamString(v) }),
+      ),
+      dev.ParamNullable(option.map(budget, fn(v) { dev.ParamInt(v) })),
+      dev.ParamBitArray(request),
+    ],
+    approve_intro_request_decoder(),
+  )
+}
+
+pub fn approve_intro_request_decoder() -> decode.Decoder(ApproveIntroRequest) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(ApproveIntroRequest(request:))
+}
+
+pub type EndIntroRequest {
+  EndIntroRequest(request: BitArray)
+}
+
+pub fn end_intro_request(
+  state state: String,
+  contact contact: Option(BitArray),
+  request request: BitArray,
+) {
+  let sql =
+    "
+UPDATE intro_requests
+SET state = ?, contact = ?, ticket = NULL, description = NULL
+WHERE request = ? AND state IN ('pending', 'approved')
+RETURNING request"
+  #(
+    sql,
+    [
+      dev.ParamString(state),
+      dev.ParamNullable(option.map(contact, fn(v) { dev.ParamBitArray(v) })),
+      dev.ParamBitArray(request),
+    ],
+    end_intro_request_decoder(),
+  )
+}
+
+pub fn end_intro_request_decoder() -> decode.Decoder(EndIntroRequest) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(EndIntroRequest(request:))
+}
+
+pub fn decline_pending_intro_requests(queue queue: BitArray) {
+  let sql =
+    "UPDATE intro_requests
+SET state = 'declined', ticket = NULL, description = NULL
+WHERE queue = ? AND state = 'pending'"
+  #(sql, [dev.ParamBitArray(queue)])
+}
+
+pub fn keep_intro_request(
+  keep_until keep_until: Int,
+  locator locator: BitArray,
+) {
+  let sql = "UPDATE intro_requests SET keep_until = ? WHERE locator = ?"
+  #(sql, [dev.ParamInt(keep_until), dev.ParamBitArray(locator)])
+}
+
+pub type ApprovedIntroRequests {
+  ApprovedIntroRequests(request: BitArray)
+}
+
+pub fn approved_intro_requests() {
+  let sql =
+    "SELECT request FROM intro_requests WHERE state = 'approved' ORDER BY seq"
+  #(sql, [], approved_intro_requests_decoder())
+}
+
+pub fn approved_intro_requests_decoder() -> decode.Decoder(
+  ApprovedIntroRequests,
+) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(ApprovedIntroRequests(request:))
+}
+
+pub type ApprovedIntroTicket {
+  ApprovedIntroTicket(ticket: Option(BitArray))
+}
+
+pub fn approved_intro_ticket(request request: BitArray) {
+  let sql =
+    "SELECT ticket FROM intro_requests WHERE request = ? AND state = 'approved'"
+  #(sql, [dev.ParamBitArray(request)], approved_intro_ticket_decoder())
+}
+
+pub fn approved_intro_ticket_decoder() -> decode.Decoder(ApprovedIntroTicket) {
+  use ticket <- decode.field(0, decode.optional(decode.bit_array))
+  decode.success(ApprovedIntroTicket(ticket:))
+}
+
+pub type IntroSweepDue {
+  IntroSweepDue(seq: Int)
+}
+
+pub fn intro_sweep_due(now now: Int) {
+  let sql =
+    "
+SELECT seq FROM intro_requests
+WHERE (state = 'pending' AND deadline < ?1)
+   OR (state NOT IN ('pending', 'approved') AND keep_until < ?1)
+LIMIT 1"
+  #(sql, [dev.ParamInt(now)], intro_sweep_due_decoder())
+}
+
+pub fn intro_sweep_due_decoder() -> decode.Decoder(IntroSweepDue) {
+  use seq <- decode.field(0, decode.int)
+  decode.success(IntroSweepDue(seq:))
+}
+
+pub fn expire_intro_requests(now now: Int) {
+  let sql =
+    "
+UPDATE intro_requests
+SET state = 'expired', ticket = NULL, description = NULL
+WHERE state = 'pending' AND deadline < ?1"
+  #(sql, [dev.ParamInt(now)])
+}
+
+pub type LatestFinishedIntroRequest {
+  LatestFinishedIntroRequest(keep_until: Int)
+}
+
+pub fn latest_finished_intro_request(now now: Int) {
+  let sql =
+    "
+SELECT keep_until FROM intro_requests
+WHERE state NOT IN ('pending', 'approved') AND keep_until < ?1
+ORDER BY keep_until DESC LIMIT 1"
+  #(sql, [dev.ParamInt(now)], latest_finished_intro_request_decoder())
+}
+
+pub fn latest_finished_intro_request_decoder() -> decode.Decoder(
+  LatestFinishedIntroRequest,
+) {
+  use keep_until <- decode.field(0, decode.int)
+  decode.success(LatestFinishedIntroRequest(keep_until:))
+}
+
+pub fn prune_intro_requests(now now: Int) {
+  let sql =
+    "DELETE FROM intro_requests
+WHERE state NOT IN ('pending', 'approved') AND keep_until < ?1"
+  #(sql, [dev.ParamInt(now)])
+}
+
+pub type IntroFloor {
+  IntroFloor(floor: Int)
+}
+
+pub fn intro_floor() {
+  let sql = "SELECT floor FROM intro_floor WHERE id = 1"
+  #(sql, [], intro_floor_decoder())
+}
+
+pub fn intro_floor_decoder() -> decode.Decoder(IntroFloor) {
+  use floor <- decode.field(0, decode.int)
+  decode.success(IntroFloor(floor:))
+}
+
+pub fn set_intro_floor(floor floor: Int) {
+  let sql = "UPDATE intro_floor SET floor = ? WHERE id = 1"
+  #(sql, [dev.ParamInt(floor)])
+}
+
+pub type ContactNamesInUse {
+  ContactNamesInUse(description: String)
+}
+
+pub fn contact_names_in_use() {
+  let sql =
+    "
+SELECT description FROM relationships WHERE phase <> 'closed'
+UNION ALL
+SELECT COALESCE(contact_description, '') FROM intro_requests
+WHERE state = 'approved'
+UNION ALL
+SELECT intro_sends.contact_name AS description
+FROM intro_sends JOIN offers ON offers.invitation = intro_sends.invitation
+WHERE offers.phase IN ('provisioning', 'open')"
+  #(sql, [], contact_names_in_use_decoder())
+}
+
+pub fn contact_names_in_use_decoder() -> decode.Decoder(ContactNamesInUse) {
+  use description <- decode.field(0, decode.string)
+  decode.success(ContactNamesInUse(description:))
+}
+
+pub type IntroPin {
+  IntroPin(
+    name: String,
+    record: String,
+    vouched_by: String,
+    pinned_at: Int,
+    revision: Int,
+  )
+}
+
+pub fn intro_pin(name name: String) {
+  let sql =
+    "
+SELECT name, record, vouched_by, pinned_at, revision FROM intro_pins
+WHERE name = ?"
+  #(sql, [dev.ParamString(name)], intro_pin_decoder())
+}
+
+pub fn intro_pin_decoder() -> decode.Decoder(IntroPin) {
+  use name <- decode.field(0, decode.string)
+  use record <- decode.field(1, decode.string)
+  use vouched_by <- decode.field(2, decode.string)
+  use pinned_at <- decode.field(3, decode.int)
+  use revision <- decode.field(4, decode.int)
+  decode.success(IntroPin(name:, record:, vouched_by:, pinned_at:, revision:))
+}
+
+pub fn put_intro_pin(
+  name name: String,
+  record record: String,
+  vouched_by vouched_by: String,
+  pinned_at pinned_at: Int,
+  revision revision: Int,
+) {
+  let sql =
+    "INSERT INTO intro_pins (name, record, vouched_by, pinned_at, revision)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (name) DO UPDATE SET
+  record = excluded.record, vouched_by = excluded.vouched_by,
+  pinned_at = excluded.pinned_at, revision = excluded.revision"
+  #(sql, [
+    dev.ParamString(name),
+    dev.ParamString(record),
+    dev.ParamString(vouched_by),
+    dev.ParamInt(pinned_at),
+    dev.ParamInt(revision),
+  ])
+}
+
+pub fn insert_intro_send(
+  request request: BitArray,
+  invitation invitation: BitArray,
+  name name: String,
+  record record: String,
+  vouched_by vouched_by: String,
+  deadline deadline: Int,
+  created_at created_at: Int,
+  contact_name contact_name: String,
+  ticket ticket: Option(BitArray),
+  description description: Option(BitArray),
+  key key: Option(String),
+  digest digest: Option(BitArray),
+) {
+  let sql =
+    "INSERT INTO intro_sends
+  (request, invitation, name, record, vouched_by, state, deadline,
+   created_at, contact_name, ticket, description, proofs, key, digest)
+VALUES (?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, 0, ?, ?)"
+  #(sql, [
+    dev.ParamBitArray(request),
+    dev.ParamBitArray(invitation),
+    dev.ParamString(name),
+    dev.ParamString(record),
+    dev.ParamString(vouched_by),
+    dev.ParamInt(deadline),
+    dev.ParamInt(created_at),
+    dev.ParamString(contact_name),
+    dev.ParamNullable(option.map(ticket, fn(v) { dev.ParamBitArray(v) })),
+    dev.ParamNullable(option.map(description, fn(v) { dev.ParamBitArray(v) })),
+    dev.ParamNullable(option.map(key, fn(v) { dev.ParamString(v) })),
+    dev.ParamNullable(option.map(digest, fn(v) { dev.ParamBitArray(v) })),
+  ])
+}
+
+pub type FindIntroSend {
+  FindIntroSend(
+    request: BitArray,
+    invitation: BitArray,
+    name: String,
+    record: String,
+    vouched_by: String,
+    state: String,
+    deadline: Int,
+    created_at: Int,
+    contact_name: String,
+    proofs: Int,
+    trouble: Option(String),
+    contact: Option(BitArray),
+    digest: Option(BitArray),
+  )
+}
+
+pub fn find_intro_send(
+  request request: Option(BitArray),
+  key key: Option(String),
+) {
+  let sql =
+    "
+SELECT request, invitation, name, record, vouched_by, state, deadline,
+       created_at, contact_name, proofs, trouble, contact, digest
+FROM intro_sends
+WHERE request = ?1 OR key = ?2"
+  #(
+    sql,
+    [
+      dev.ParamNullable(option.map(request, fn(v) { dev.ParamBitArray(v) })),
+      dev.ParamNullable(option.map(key, fn(v) { dev.ParamString(v) })),
+    ],
+    find_intro_send_decoder(),
+  )
+}
+
+pub fn find_intro_send_decoder() -> decode.Decoder(FindIntroSend) {
+  use request <- decode.field(0, decode.bit_array)
+  use invitation <- decode.field(1, decode.bit_array)
+  use name <- decode.field(2, decode.string)
+  use record <- decode.field(3, decode.string)
+  use vouched_by <- decode.field(4, decode.string)
+  use state <- decode.field(5, decode.string)
+  use deadline <- decode.field(6, decode.int)
+  use created_at <- decode.field(7, decode.int)
+  use contact_name <- decode.field(8, decode.string)
+  use proofs <- decode.field(9, decode.int)
+  use trouble <- decode.field(10, decode.optional(decode.string))
+  use contact <- decode.field(11, decode.optional(decode.bit_array))
+  use digest <- decode.field(12, decode.optional(decode.bit_array))
+  decode.success(FindIntroSend(
+    request:,
+    invitation:,
+    name:,
+    record:,
+    vouched_by:,
+    state:,
+    deadline:,
+    created_at:,
+    contact_name:,
+    proofs:,
+    trouble:,
+    contact:,
+    digest:,
+  ))
+}
+
+pub type LiveIntroSend {
+  LiveIntroSend(request: BitArray)
+}
+
+pub fn live_intro_send(name name: String, now now: Int) {
+  let sql =
+    "
+SELECT request FROM intro_sends
+WHERE name = ?1 AND deadline > ?2
+LIMIT 1"
+  #(sql, [dev.ParamString(name), dev.ParamInt(now)], live_intro_send_decoder())
+}
+
+pub fn live_intro_send_decoder() -> decode.Decoder(LiveIntroSend) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(LiveIntroSend(request:))
+}
+
+pub type IntroSends {
+  IntroSends(
+    request: BitArray,
+    invitation: BitArray,
+    name: String,
+    record: String,
+    vouched_by: String,
+    state: String,
+    deadline: Int,
+    created_at: Int,
+    contact_name: String,
+    proofs: Int,
+    trouble: Option(String),
+    contact: Option(BitArray),
+    digest: Option(BitArray),
+  )
+}
+
+pub fn intro_sends(limit limit: Int, offset offset: Int) {
+  let sql =
+    "
+SELECT request, invitation, name, record, vouched_by, state, deadline,
+       created_at, contact_name, proofs, trouble, contact, digest
+FROM intro_sends
+ORDER BY state NOT IN ('preparing', 'sealed', 'sending'), seq DESC
+LIMIT ? OFFSET ?"
+  #(sql, [dev.ParamInt(limit), dev.ParamInt(offset)], intro_sends_decoder())
+}
+
+pub fn intro_sends_decoder() -> decode.Decoder(IntroSends) {
+  use request <- decode.field(0, decode.bit_array)
+  use invitation <- decode.field(1, decode.bit_array)
+  use name <- decode.field(2, decode.string)
+  use record <- decode.field(3, decode.string)
+  use vouched_by <- decode.field(4, decode.string)
+  use state <- decode.field(5, decode.string)
+  use deadline <- decode.field(6, decode.int)
+  use created_at <- decode.field(7, decode.int)
+  use contact_name <- decode.field(8, decode.string)
+  use proofs <- decode.field(9, decode.int)
+  use trouble <- decode.field(10, decode.optional(decode.string))
+  use contact <- decode.field(11, decode.optional(decode.bit_array))
+  use digest <- decode.field(12, decode.optional(decode.bit_array))
+  decode.success(IntroSends(
+    request:,
+    invitation:,
+    name:,
+    record:,
+    vouched_by:,
+    state:,
+    deadline:,
+    created_at:,
+    contact_name:,
+    proofs:,
+    trouble:,
+    contact:,
+    digest:,
+  ))
+}
+
+pub type OpenIntroSends {
+  OpenIntroSends(request: BitArray)
+}
+
+pub fn open_intro_sends() {
+  let sql =
+    "
+SELECT intro_sends.request AS request
+FROM intro_sends JOIN offers ON offers.invitation = intro_sends.invitation
+WHERE intro_sends.state IN ('sealed', 'sending')
+   OR (intro_sends.state = 'preparing' AND offers.phase = 'open')
+ORDER BY intro_sends.seq"
+  #(sql, [], open_intro_sends_decoder())
+}
+
+pub fn open_intro_sends_decoder() -> decode.Decoder(OpenIntroSends) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(OpenIntroSends(request:))
+}
+
+pub type IntroSendParts {
+  IntroSendParts(
+    ticket: Option(BitArray),
+    description: Option(BitArray),
+    file: BitArray,
+    inbox: BitArray,
+  )
+}
+
+pub fn intro_send_parts(request request: BitArray) {
+  let sql =
+    "
+SELECT intro_sends.ticket AS ticket, intro_sends.description AS description,
+       offers.file AS file, offers.inbox AS inbox
+FROM intro_sends JOIN offers ON offers.invitation = intro_sends.invitation
+WHERE intro_sends.request = ? AND intro_sends.state = 'preparing'
+  AND offers.phase = 'open'"
+  #(sql, [dev.ParamBitArray(request)], intro_send_parts_decoder())
+}
+
+pub fn intro_send_parts_decoder() -> decode.Decoder(IntroSendParts) {
+  use ticket <- decode.field(0, decode.optional(decode.bit_array))
+  use description <- decode.field(1, decode.optional(decode.bit_array))
+  use file <- decode.field(2, decode.bit_array)
+  use inbox <- decode.field(3, decode.bit_array)
+  decode.success(IntroSendParts(ticket:, description:, file:, inbox:))
+}
+
+pub type SealIntroSend {
+  SealIntroSend(request: BitArray)
+}
+
+pub fn seal_intro_send(
+  sealed sealed: Option(BitArray),
+  request request: BitArray,
+) {
+  let sql =
+    "UPDATE intro_sends
+SET state = 'sealed', sealed = ?, ticket = NULL, description = NULL,
+    trouble = NULL
+WHERE request = ? AND state = 'preparing'
+RETURNING request"
+  #(
+    sql,
+    [
+      dev.ParamNullable(option.map(sealed, fn(v) { dev.ParamBitArray(v) })),
+      dev.ParamBitArray(request),
+    ],
+    seal_intro_send_decoder(),
+  )
+}
+
+pub fn seal_intro_send_decoder() -> decode.Decoder(SealIntroSend) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(SealIntroSend(request:))
+}
+
+pub type BeginIntroSend {
+  BeginIntroSend(request: BitArray)
+}
+
+pub fn begin_intro_send(request request: BitArray) {
+  let sql =
+    "UPDATE intro_sends SET state = 'sending'
+WHERE request = ? AND state = 'sealed'
+RETURNING request"
+  #(sql, [dev.ParamBitArray(request)], begin_intro_send_decoder())
+}
+
+pub fn begin_intro_send_decoder() -> decode.Decoder(BeginIntroSend) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(BeginIntroSend(request:))
+}
+
+pub type IntroSendSealed {
+  IntroSendSealed(sealed: Option(BitArray))
+}
+
+pub fn intro_send_sealed(request request: BitArray) {
+  let sql =
+    "SELECT sealed FROM intro_sends
+WHERE request = ? AND state IN ('sealed', 'sending')"
+  #(sql, [dev.ParamBitArray(request)], intro_send_sealed_decoder())
+}
+
+pub fn intro_send_sealed_decoder() -> decode.Decoder(IntroSendSealed) {
+  use sealed <- decode.field(0, decode.optional(decode.bit_array))
+  decode.success(IntroSendSealed(sealed:))
+}
+
+pub type CountIntroProof {
+  CountIntroProof(proofs: Int)
+}
+
+pub fn count_intro_proof(request request: BitArray, most most: Int) {
+  let sql =
+    "UPDATE intro_sends SET proofs = proofs + 1
+WHERE request = ?1 AND state IN ('sealed', 'sending')
+  AND proofs < ?2
+RETURNING proofs"
+  #(
+    sql,
+    [dev.ParamBitArray(request), dev.ParamInt(most)],
+    count_intro_proof_decoder(),
+  )
+}
+
+pub fn count_intro_proof_decoder() -> decode.Decoder(CountIntroProof) {
+  use proofs <- decode.field(0, decode.int)
+  decode.success(CountIntroProof(proofs:))
+}
+
+pub type DeliverIntroSend {
+  DeliverIntroSend(request: BitArray)
+}
+
+pub fn deliver_intro_send(request request: BitArray) {
+  let sql =
+    "
+UPDATE intro_sends SET state = 'delivered', sealed = NULL, trouble = NULL
+WHERE request = ? AND state IN ('sending', 'unconfirmed')
+RETURNING request"
+  #(sql, [dev.ParamBitArray(request)], deliver_intro_send_decoder())
+}
+
+pub fn deliver_intro_send_decoder() -> decode.Decoder(DeliverIntroSend) {
+  use request <- decode.field(0, decode.bit_array)
+  decode.success(DeliverIntroSend(request:))
+}
+
+pub fn note_intro_send_trouble(
+  trouble trouble: Option(String),
+  request request: BitArray,
+) {
+  let sql =
+    "UPDATE intro_sends SET trouble = ?
+WHERE request = ? AND state IN ('preparing', 'sealed', 'sending')"
+  #(sql, [
+    dev.ParamNullable(option.map(trouble, fn(v) { dev.ParamString(v) })),
+    dev.ParamBitArray(request),
+  ])
+}
+
+pub fn connect_intro_send(
+  contact contact: Option(BitArray),
+  invitation invitation: BitArray,
+) {
+  let sql =
+    "
+UPDATE intro_sends
+SET state = 'connected', contact = ?, ticket = NULL, description = NULL,
+    sealed = NULL, trouble = NULL
+WHERE invitation = ?"
+  #(sql, [
+    dev.ParamNullable(option.map(contact, fn(v) { dev.ParamBitArray(v) })),
+    dev.ParamBitArray(invitation),
+  ])
+}
+
+pub type IntroSendSweepDue {
+  IntroSendSweepDue(seq: Int)
+}
+
+pub fn intro_send_sweep_due(now now: Int, forget_before forget_before: Int) {
+  let sql =
+    "
+SELECT seq FROM intro_sends
+WHERE (state IN ('preparing', 'sealed', 'sending')
+       AND deadline <= ?1)
+   OR (state NOT IN ('preparing', 'sealed', 'sending')
+       AND deadline <= ?1 AND created_at < ?2)
+LIMIT 1"
+  #(
+    sql,
+    [dev.ParamInt(now), dev.ParamInt(forget_before)],
+    intro_send_sweep_due_decoder(),
+  )
+}
+
+pub fn intro_send_sweep_due_decoder() -> decode.Decoder(IntroSendSweepDue) {
+  use seq <- decode.field(0, decode.int)
+  decode.success(IntroSendSweepDue(seq:))
+}
+
+pub fn expire_intro_sends(now now: Int) {
+  let sql =
+    "
+UPDATE intro_sends
+SET state = 'expired', ticket = NULL, description = NULL, sealed = NULL
+WHERE state IN ('preparing', 'sealed') AND deadline <= ?1"
+  #(sql, [dev.ParamInt(now)])
+}
+
+pub fn lose_intro_sends(now now: Int) {
+  let sql =
+    "
+UPDATE intro_sends SET state = 'unconfirmed', sealed = NULL
+WHERE state = 'sending' AND deadline <= ?1"
+  #(sql, [dev.ParamInt(now)])
+}
+
+pub fn prune_intro_sends(now now: Int, forget_before forget_before: Int) {
+  let sql =
+    "DELETE FROM intro_sends
+WHERE state NOT IN ('preparing', 'sealed', 'sending')
+  AND deadline <= ?1 AND created_at < ?2"
+  #(sql, [dev.ParamInt(now), dev.ParamInt(forget_before)])
+}
+
 pub type MetaGet {
   MetaGet(value: BitArray)
 }
@@ -582,6 +1548,22 @@ WHERE envelope = ?"
 pub fn mark_failed(envelope envelope: BitArray) {
   let sql = "UPDATE outbox SET status = 'failed' WHERE envelope = ?"
   #(sql, [dev.ParamBitArray(envelope)])
+}
+
+pub type FailedHellos {
+  FailedHellos(contact: BitArray)
+}
+
+pub fn failed_hellos() {
+  let sql =
+    "
+SELECT contact FROM outbox WHERE status = 'failed' AND kind = 'handshake'"
+  #(sql, [], failed_hellos_decoder())
+}
+
+pub fn failed_hellos_decoder() -> decode.Decoder(FailedHellos) {
+  use contact <- decode.field(0, decode.bit_array)
+  decode.success(FailedHellos(contact:))
 }
 
 pub fn reschedule(

@@ -154,6 +154,11 @@ pub type Rule {
   /// R22. A public function, or a private function longer than the policy
   /// threshold, with no `///` doc comment above it.
   FunctionDoc
+
+  /// R23. An import of a guarded module from outside the modules allowed to
+  /// use it. The guards keep exit streams, the one path out of Tor, within
+  /// name resolution (`policy.import_guards`, ADR-001).
+  GuardedImport
 }
 
 /// Every rule, in report order.
@@ -182,6 +187,7 @@ pub fn rules() -> List(Rule) {
     TestImportWall,
     CaseStanza,
     FunctionDoc,
+    GuardedImport,
   ]
 }
 
@@ -357,6 +363,14 @@ pub fn rules() -> List(Rule) {
 /// remains the public sweep record, not the gate boundary; `client` is included
 /// there while its sweep is in flight, so this policy does not claim a measured
 /// zero census for that package.
+///
+/// **R23 gates from the day it was written, as R6 did, and for the same
+/// reason.** Its census is zero, it is decidable from an import alone, and
+/// its whole purpose is to keep that zero. ADR-001 allows exit traffic for
+/// name resolution and for nothing else, and the compiler cannot see the
+/// difference. An import of `tor/exit` from a mailbox module typechecks and
+/// passes every test while it opens a path to clearnet. A warning would
+/// report that beside hundreds of others.
 pub fn error_by_default() -> List(Rule) {
   [
     Unparseable,
@@ -375,6 +389,7 @@ pub fn error_by_default() -> List(Rule) {
     TestImportWall,
     CaseStanza,
     FunctionDoc,
+    GuardedImport,
   ]
 }
 
@@ -439,7 +454,8 @@ fn is_ratcheted_literate(found: Finding) -> Bool {
     | FlowOrder
     | UnnamedHelper
     | StdoutSkip
-    | TestImportWall -> False
+    | TestImportWall
+    | GuardedImport -> False
   }
 }
 
@@ -482,6 +498,7 @@ pub fn id(rule: Rule) -> String {
     TestImportWall -> "R20"
     CaseStanza -> "R21"
     FunctionDoc -> "R22"
+    GuardedImport -> "R23"
   }
 }
 
@@ -511,6 +528,7 @@ pub fn name(rule: Rule) -> String {
     TestImportWall -> "test-import-wall"
     CaseStanza -> "case-stanza"
     FunctionDoc -> "function-doc"
+    GuardedImport -> "guarded-import"
   }
 }
 

@@ -72,9 +72,9 @@
 //// (production: `timer.WallClock`), a mail `interceptor` that every call to
 //// the coordinator and the notifier goes through (production: `None`, a
 //// direct send), `store_faults` for the coordinator's transactions
-//// (production: `None`), and `random`, the source a rendezvous nameplate is
-//// drawn from (production: `None`, the system CSPRNG), so a replayed seed
-//// draws the same nameplates. The database location is already `path`.
+//// (production: `None`), and `random`, the source a rendezvous nameplate and
+//// the intro queues' challenge secret are drawn from (production: `None`,
+//// the system CSPRNG), so a replayed seed draws the same values. The database location is already `path`.
 
 import core/id
 import core/limits
@@ -135,8 +135,9 @@ pub type Config {
     /// A fault hook for the coordinator's transactions. Production passes
     /// `None`.
     store_faults: Option(store.Faults),
-    /// The randomness a rendezvous nameplate is drawn from. Production
-    /// passes `None`, which is the system CSPRNG.
+    /// The randomness a rendezvous nameplate and the intro queues'
+    /// challenge secret are drawn from. Production passes `None`, which is
+    /// the system CSPRNG.
     random: Option(service.Random),
   )
 }
@@ -259,7 +260,11 @@ pub fn handle(node: Node, request: Request) -> Response {
     | protocol.ClaimRendezvous(..)
     | protocol.RendezvousSend(..)
     | protocol.RendezvousFetch(..)
-    | protocol.CloseRendezvous(..) -> run(node, request)
+    | protocol.CloseRendezvous(..)
+    | protocol.CreateIntroQueue(..)
+    | protocol.PutIntroKey(..)
+    | protocol.GetIntroKey(..)
+    | protocol.IntroAppend(..) -> run(node, request)
   }
 }
 
@@ -326,6 +331,8 @@ fn is_empty(response: Response) -> Bool {
     | protocol.RendezvousClaimed(..)
     | protocol.RendezvousSent
     | protocol.RendezvousClosed
+    | protocol.IntroKeyStored
+    | protocol.IntroKeyServed(..)
     | protocol.Refused(..) -> False
   }
 }

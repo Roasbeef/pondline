@@ -11,13 +11,13 @@
 //// the opener, and the socket closes when that process exits. Nothing here
 //// retries; a stream that reports an error is finished.
 
-import gleam/bit_array
 import gleam/int
 import gleam/list
 import gleam/result
 import gleam/string
 import tor/address.{type OnionAddress, type Port}
 import tor/internal/ffi_socket.{type Socket}
+import tor/internal/handshake
 
 /// The longest isolation group name, in bytes. The sidecar's handshake
 /// line is limited to 256 bytes in all.
@@ -53,9 +53,6 @@ pub type Refusal {
 
   /// The sidecar has as many streams open as it allows.
   Busy
-
-  /// The sidecar remembers as many isolation groups as it allows.
-  TooManyGroups
 
   /// The Tor client has not bootstrapped.
   NotBootstrapped
@@ -116,10 +113,6 @@ pub fn open(
   timeout: Int,
 ) -> Result(Stream, OpenError) {
   use Nil <- result.try(validate_group(isolation_group))
-  use socket <- result.try(
-    ffi_socket.connect_unix(socket_path, timeout)
-    |> result.map_error(fn(e) { SidecarUnreachable(stream_error(e)) }),
-  )
 
   let line =
     "CONNECT "
@@ -130,43 +123,17 @@ pub fn open(
     <> isolation_group
     <> "\n"
 
-  // On any failure the socket is closed here, so a refused or failed
-  // handshake never leaves a descriptor behind.
-  case handshake(socket, line, timeout) {
-    Ok(Nil) -> Ok(Stream(socket))
-    Error(error) -> {
-      let _ = ffi_socket.close(socket)
-      Error(error)
-    }
-  }
+  handshake.exchange(socket_path, line, timeout)
+  |> result.map(Stream)
+  |> result.map_error(open_error)
 }
 
-/// Sends the request line, reads the one-line reply, and switches the
-/// socket to raw mode on `OK`.
-fn handshake(
-  socket: Socket,
-  line: String,
-  timeout: Int,
-) -> Result(Nil, OpenError) {
-  use Nil <- result.try(
-    ffi_socket.send(socket, <<line:utf8>>, timeout)
-    |> result.map_error(fn(e) { SidecarUnreachable(stream_error(e)) }),
-  )
-  use reply <- result.try(
-    ffi_socket.recv(socket, 512, timeout)
-    |> result.map_error(fn(e) { SidecarUnreachable(stream_error(e)) }),
-  )
-
-  // Only the first line is the reply; bytes after it, if the far end
-  // spoke first, stay in the socket for the first `recv`.
-  case bit_array.to_string(reply) {
-    Ok("OK\n") ->
-      ffi_socket.set_raw(socket)
-      |> result.map_error(fn(e) { SidecarUnreachable(stream_error(e)) })
-
-    Ok("ERR " <> code) -> Error(Refused(refusal(string.trim(code))))
-
-    _ -> Error(HandshakeViolation)
+/// Maps the shared handshake's failure to this verb's typed error.
+fn open_error(failure: handshake.Failure) -> OpenError {
+  case failure {
+    handshake.Unreachable(reason) -> SidecarUnreachable(stream_error(reason))
+    handshake.Coded(code) -> Refused(refusal(code))
+    handshake.Violation -> HandshakeViolation
   }
 }
 
@@ -176,7 +143,6 @@ fn refusal(code: String) -> Refusal {
     "not-onion" -> NotOnion
     "bad-request" -> BadRequest
     "busy" -> Busy
-    "too-many-groups" -> TooManyGroups
     "not-bootstrapped" -> NotBootstrapped
     "onion-invalid" -> OnionInvalid
     "onion-not-found" -> OnionNotFound

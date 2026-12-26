@@ -372,6 +372,12 @@ What v1 does not provide:
 | `Pondline_Rendezvous_v1` | first field of the spoken-code PAKE's public context, the one string here that is length-prefixed (`lv`), and the rendezvous HKDF-Extract salt (§12) |
 | `Pondline_RendezvousConfirm_v1` | rendezvous confirmation key HKDF info (§12) |
 | `Pondline_RendezvousHandoff_v1` | rendezvous hand-off key and nonce HKDF info, and prefix of `m4`'s associated data (§12) |
+| `Pondline_IntroSeal_v1` | intro request seal HKDF-Extract salt (§13) |
+| `Pondline_IntroSealKey_v1` | intro request AEAD key and nonce HKDF info (§13) |
+| `Pondline_IntroSealCommitment_v1` | intro request commitment key HKDF info (§13) |
+| `Pondline_IntroRequest_v1` | prefix of the intro request's associated data (§13) |
+| `Pondline_IntroPow_v1` | prefix of the intro append's proof-of-work input (§13) |
+| `Pondline_IntroChallenge_v1` | prefix of the mailbox's proof-of-work challenge input (§13) |
 
 All are ASCII, with no terminator or length prefix. Each signature input is
 the string followed immediately by fixed-size fields; only the transcript
@@ -669,3 +675,147 @@ draft's argument carries over to a store-and-forward rendezvous, that the
 confirmation and hand-off derivations above are sound uses of the session
 key, and the timing argument. No outside cryptographer has reviewed this
 code.
+
+## 13. Intro requests
+
+*Added by ADR-017.* A named daemon publishes an intro key; a stranger
+seals a ticket to it and appends the result to the intro queue. This is
+the suite's one seal to a static published key. It is part of V1 for the
+reason §11 and §12 are: the profile is not frozen (`docs/spec.md` §5.2),
+and ADR-017 is the decision behind these bytes.
+
+### Intro key
+
+```text
+IntroKey  = 0x01 || x25519_public (32) || mlkem1024_ek (1568)        1601 bytes
+key_hash  = SHA-256(IntroKey)                                         the name record's `ik`
+prefix    = key_hash[0:8]
+```
+
+The named daemon draws both key pairs from the CSPRNG and holds the
+private halves; one key serves one name. Decoding a document checks its
+length and version only. FIPS 203 §7.2's check of the encapsulation key is
+made by the encapsulation itself (OpenSSL's, through OTP), so a key that
+fails it makes the seal fail and no request is produced.
+
+### Seal
+
+The requester has fetched `IntroKey` and checked `key_hash` against the
+verified record. It then draws an ephemeral X25519 key pair `(e, E)` and
+encapsulates to the ML-KEM half:
+
+```text
+ss_x            = X25519(e, x25519_public)          abort if all zero
+(ct_m, ss_m)    = ML-KEM-1024.Encaps(mlkem1024_ek)
+PRK             = HKDF-Extract(salt = "Pondline_IntroSeal_v1",
+                    ikm = ss_m || ss_x || E || ct_m || key_hash)
+key, nonce      = HKDF-Expand(PRK, "Pondline_IntroSealKey_v1", 44)        32 then 12
+commit_key      = HKDF-Expand(PRK, "Pondline_IntroSealCommitment_v1", 32)
+
+header          = 0x01 || prefix (8) || E (32) || ct_m (1568)
+commitment      = HMAC-SHA-256(commit_key, plaintext)
+request         = header || commitment (32)
+                  || ChaCha20-Poly1305(key, nonce,
+                       aad = "Pondline_IntroRequest_v1" || header, plaintext)
+                                                                      2169 bytes
+```
+
+The combiner has X-Wing's shape at the suite's level. Both shared secrets
+enter one extract, and so do the ephemeral X25519 key, the whole ML-KEM
+ciphertext and `key_hash`, which commits to both halves of the recipient's
+key. PQXDH's HKDF can leave the ciphertext and the recipient key out
+because a signature binds them there (§10); a stranger's seal has no
+signature. The AEAD's associated data also binds `E`, `ct_m` and the
+prefix, and the symbolic model finds the two bindings redundant: it
+finds an attack only when `ct_m` is in neither and the KEM is not
+ciphertext-binding (`docs/formal/crypto.md`, "Named intro requests").
+The binding in the extract is kept for the combiner's computational
+argument, which a symbolic model cannot check. HMAC-SHA-256 is a dual PRF in
+either input under the usual assumption, so `PRK` stays secret while
+either `ss_m` or `ss_x` does. ML-KEM-1024 comes first in `ikm` because it
+is the half that must hold against a quantum adversary, and its
+fixed length keeps the concatenation unambiguous. Every field has a fixed
+length, so the concatenation needs no framing.
+
+`e` and the encapsulation randomness are fresh per seal, so each key and
+nonce is used once. A requester seals once, stores the request, and
+resends exactly those bytes on a retry. The mailbox derives the envelope
+identifier from the request, so a second seal would be another request,
+need its own proof and take another slot (§6.2 of the spec).
+
+### Plaintext
+
+```text
+plaintext = len(ticket) (1) || ticket || deadline (8, big-endian unix seconds)
+            || len(description) (2, big-endian) || description
+            || zero bytes to 512
+```
+
+The ticket is at most `max_ticket_bytes` (192) and the description at
+most `max_description_bytes` (256), so the plaintext before padding is at
+most 459 bytes and always pads to 512. Every request is one length, which
+keeps the description's length from the mailbox. The description is
+bytes with no required encoding, and the opener does not check that it
+is UTF-8. It is a stranger's text, so whatever shows it to an operator
+must escape it.
+
+### Open
+
+The named daemon refuses, returning nothing, unless each of these holds,
+in this order: the request is exactly 2169 bytes; the version is `0x01`;
+the prefix matches a key it holds (the current one or, during a rotation,
+its predecessor); `X25519(x25519_secret, E)` is not all zero;
+decapsulation, then the AEAD under the associated data above; the
+commitment, compared in constant time; the lengths within their limits;
+and every padding byte zero. ML-KEM's implicit rejection means a damaged
+`ct_m` yields a wrong `ss_m` rather than an error, which the AEAD then
+refuses. The commitment makes the request key-committing, as §11's blob
+is: no request opens to two plaintexts under two keys.
+
+### Proof of work
+
+An intro append carries an 8-byte nonce such that
+
+```text
+SHA-256("Pondline_IntroPow_v1" || queue_id (16) || challenge (32)
+        || SHA-256(request) || nonce)
+```
+
+has at least `difficulty` leading zero bits, counted from the most
+significant bit of the first byte. The challenge is the mailbox's:
+
+```text
+challenge = HMAC-SHA-256(mailbox_secret, "Pondline_IntroChallenge_v1"
+                         || queue_id (16) || epoch (8, big-endian))
+epoch     = floor(unix seconds / intro_challenge_seconds)
+```
+
+and the mailbox accepts the current epoch's and the previous one's.
+
+### What the seal does not give
+
+- **No sender authentication.** Anyone holding the published key can
+  seal; the requester is a stranger by construction, and the plaintext's
+  description is unverified.
+- **No forward secrecy against the intro key.** Whoever holds the intro
+  private key, and has the request's bytes, opens it, for as long as the
+  key exists. Rotation bounds this; deleting the old key after the
+  overlap ends it for requests made before.
+- **Nothing about the requester beyond the bytes.** The ticket is a
+  bearer credential; a holder of the intro key who opens a request can
+  redeem it first (ADR-017, Security analysis).
+
+### Vectors
+
+`packages/primitives/test/primitives/intro_seal_vectors.txt` is generated by
+`scripts/vectors/intro_seal.py`, which shares no code with the Gleam: it
+uses pyca/cryptography for X25519, HKDF, HMAC and ChaCha20-Poly1305, and
+the OpenSSL command line for ML-KEM-1024, keyed from a fixed seed and
+encapsulating with a fixed message. Two vectors seal and open (a short
+ticket with an empty description, and both at their limits) and list
+every intermediate value. Eleven refusals each break one thing: the
+version, the key prefix, the ML-KEM ciphertext, the ephemeral key, the
+commitment, the AEAD, the length either way, a nonzero padding byte, and
+a ticket or description length past its limit, each of the last three
+sealed validly so that only the decoder can refuse it. Run the script
+again and compare before trusting an edit to either side.

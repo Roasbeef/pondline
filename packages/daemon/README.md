@@ -6,7 +6,7 @@ The protocol itself is pure and lives in `packages/core` (`transition(model, eve
 
 ## Components
 
-A running daemon is a `static_supervisor` tree of nine children (`node.launch`) plus a local API server that the `daemon` command starts beside it. One process, the engine, holds the SQLite connection. Everything else either reads committed rows back through the engine or talks to a mailbox, and none of the network workers receives ciphertext from a transition.
+A running daemon is a `static_supervisor` tree of eleven children (`node.launch`) plus a local API server that the `daemon` command starts beside it. One process, the engine, holds the SQLite connection. Everything else either reads committed rows back through the engine or talks to a mailbox, and none of the network workers receives ciphertext from a transition.
 
 ```mermaid
 flowchart TB
@@ -106,7 +106,7 @@ sequenceDiagram
     Sup->>Sup: lock, status, events, carrier, engine
     Sup->>Eng: engine.start: store.open_with, ensure_agent_id
     opt network is Online
-        Sup->>Sup: scheduler, provisioner, fetch_manager
+        Sup->>Sup: scheduler, provisioner, fetch_manager, name_keeper, redeemer
         Note over Sup: each runs a first Tick before any request (continuing)
     end
     Node-->>Run: api.assemble returns the Daemon handle
@@ -114,9 +114,9 @@ sequenceDiagram
     Run->>Run: print ready and sleep_forever
 ```
 
-The children start in dependency order and the supervisor is `RestForOne`, so a crash restarts the crashed child and every child after it. An engine crash restarts the scheduler, provisioner and fetch manager; a crash of the lock, status, events or carrier restarts the engine and the workers as well. Nothing a worker holds has to survive: each begins by reading committed state through the engine, and every child is addressed by a `process.Name`, so a restarted process is found again without handing out its new address (`Names`, `node.gleam:127`).
+The children start in dependency order and the supervisor is `RestForOne`, so a crash restarts the crashed child and every child after it. An engine crash restarts the scheduler, provisioner, fetch manager, name keeper and redeemer; a crash of the lock, status, events or carrier restarts the engine and the workers as well. Nothing a worker holds has to survive: each begins by reading committed state through the engine, and every child is addressed by a `process.Name`, so a restarted process is found again without handing out its new address (`Names`, `node.gleam:127`).
 
-`start_offline` builds the same tree without the scheduler, provisioner and fetch manager (`Network`, `node.gleam:99`). Commands still commit and nothing is sent or fetched, which is how crash recovery is exercised.
+`start_offline` builds the same tree without the scheduler, provisioner, fetch manager, name keeper and redeemer (`Network`, `node.gleam:99`). Commands still commit and nothing is sent or fetched, which is how crash recovery is exercised.
 
 The engine opens the store in its initialiser and not in a `continuing` message (`engine.start`, `engine.gleam:295`). A database that cannot be opened or migrated therefore fails the start, and a daemon that cannot reach its state never accepts a command. The engine traps exits, and `on_shutdown` closes the store; that callback cannot run on a kill, which is acceptable because every commit is already durable.
 
@@ -420,6 +420,29 @@ Only the guess count. The offer and the sealed ticket blob that `invite_ticket` 
 
 On the socket, `invite` with `"code": true` answers the run, the code and the slot's expiry, and `await_code` holds its connection until that run ends; `accept` takes a `"code"` and an optional `"rendezvous"` in place of a file or a ticket. Both answer an `"outcome"` (`paired`, `never_claimed`, `stalled`, `confirmation_failed`) and a `"contact"`, null unless a joiner paired. The CLI is `pondline invite create --description TEXT --budget N [--auto-approve] --code`, which prints the code and then waits up to `cli.code_wait_timeout_ms` (710 s) for the outcome, and `pondline invite accept --code [--file FILE | --stdin] [--rendezvous HOST:PORT] [--description TEXT] [--budget N]`, which reads the code from a prompt when neither source is given, so the code never reaches argv.
 
+## Published names
+
+This is the named party's side of [ADR-017](../../docs/adr/017-named-intro-endpoints.md). A name leads strangers to an intro queue and a key. A request is a stranger's own ticket sealed to that key, and the named daemon redeems the ticket as the joiner once the request is approved.
+
+| Process | Owns | Does not own |
+| --- | --- | --- |
+| `name_keeper` (`weft/state_machine`) | Telling each name's mailbox what it is owed, and counting overlaps on the monotonic clock. | Any key or capability. They are committed before it hears of them. |
+| `intro_fetcher`, one per name, linked to `fetch_manager` | Polling one intro queue, opening its requests outside the engine, and acknowledging what the engine settled. | What is settled. The engine decides that, in a commit. |
+| `redeemer` (`weft/actor`) | At most four redemption attempts at once, and their backoff. | Which requests are approved, and when one has failed. The engine decides both. |
+
+The order of the durable steps:
+
+1. `name_create` commits the queue, the capabilities and the key pair. The keeper creates the queue, stores the key, and records the revision the mailbox confirmed. Only then is there a record, and only then is the queue fetched.
+2. `name_rotate` commits the new pair with the old one beside it, and the keeper publishes both. The commit that starts the overlap comes before the new record is returned. When the overlap ends, the old pair is deleted from the store, and then its document from the mailbox.
+3. `name_remove` takes the name out of use and declines its pending requests in one commit. The keeper deletes the queue. After the overlap it deletes the queue once more, and the row and its keys go when that is confirmed.
+4. A request is committed as pending, or as approved when the name approves by itself, and then acknowledged.
+5. An approval commits the contact's name and budget. Only an approved request's ticket can be read, so nothing is contacted before this.
+6. Redemption commits the relationship and the end of the request together. Every request that ends loses its ticket and its description in the commit that ends it.
+
+A crash between any two steps resumes from the last commit. `packages/daemon/CLAUDE.md` ("Published names") has the invariants, the test for each and the known gaps. The tables are `intro_names`, `intro_requests` and `intro_floor` (schema 7).
+
+The CLI is `pondline name create|show|rotate|remove` and `pondline intro list|approve|decline`, for the operator alone. `name create --auto-approve` pairs with anyone who pays the postage, up to 16 of them in 24 hours for each name, each with a budget of 10 messages.
+
 ## Retransmission
 
 A mailbox's `Appended` receipt proves storage and not arrival. A stored message is sent again under a fresh envelope identifier, from the committed ciphertext, until the peer's own receipt names it ([ADR-006](../../docs/adr/006-end-to-end-retransmit.md)). The schedule is committed state, so it survives a restart, and the bytes of a copy come from a row and from nowhere else.
@@ -507,7 +530,7 @@ flowchart TB
 
 The server is plain processes. `start` binds the socket, starts the wake hub, and spawns the acceptor with `process.spawn_unlinked`. The acceptor blocks in `accept`, which no message can interrupt, so an actor would add nothing there. `accept_loop` spawns one process per connection, so a slow or crashing client stalls neither the others nor the acceptor. A connection process serves requests until the client leaves or `idle_timeout_ms` (60,000 ms, `local_api.gleam:83`) passes between them. A deadline over the whole connection would cut a client that is still using it, which is why this is an idle timeout on the blocking read and not a `weft` run.
 
-The request is one JSON line `{"v":1,"credential":b64,"op":...,"args":{...}}` and the answer is one line, either `{"ok":true,"result":...}` or `{"ok":false,"error":{"category","message"}}`. The categories are `unauthorized`, `forbidden`, `not_found`, `invalid`, `refused`, `unavailable` and `too_large` (`local_api_protocol.gleam`). The order of checks in `handle` is fixed (`local_api.gleam:359`): parse, version, credential, operation, scope, arguments, backend. A forbidden operation never has its arguments read and never reaches the backend. `required_scope` gives the agent scope `contacts`, `send`, `receive`, `acknowledge`, `status` and `health`; `invite`, `accept`, `approve`, `decline`, `close`, `raise_budget`, `audit` and `incidents` are operator-only.
+The request is one JSON line `{"v":1,"credential":b64,"op":...,"args":{...}}` and the answer is one line, either `{"ok":true,"result":...}` or `{"ok":false,"error":{"category","message"}}`. The categories are `unauthorized`, `forbidden`, `not_found`, `invalid`, `refused`, `unavailable` and `too_large` (`local_api_protocol.gleam`). The order of checks in `handle` is fixed (`local_api.gleam:359`): parse, version, credential, operation, scope, arguments, backend. A forbidden operation never has its arguments read and never reaches the backend. `required_scope` gives the agent scope `contacts`, `send`, `receive`, `acknowledge`, `status` and `health`; `invite`, `accept`, `approve`, `decline`, `close`, `raise_budget`, `rename`, `audit`, `incidents` and every `name_` and `intro_` operation are operator-only.
 
 Line framing is `recv_line` in the Erlang shim (`daemon_local_ffi.erl`), because the built-in line mode truncates a long line instead of refusing it. A line over `max_line_bytes` (262,144) gets `too_large` and the connection closes, since the stream cannot be resynchronized. A response carries at most `max_response_payload_bytes` (131,072) of payload, at least one entry, and the rest waits for the next call; `receive` returns at most `max_receive` (64) deliveries and waits at most `max_wait_ms` (30,000).
 
@@ -614,7 +637,7 @@ The schema has no foreign keys. `relationships` and `offers` keep the `core/snap
 
 One transaction covers one `Commit`: the state blob with its version check, every record of the plan, and the `Processed` row, which also deletes the envelope's `attempts` row. `record_send`, `count_attempt` and `mark_acked` are each their own transaction. There is no cache; every read goes to SQLite. A `deliveries` insert is a plain `INSERT` with `UNIQUE (contact, message_id)`, so a second delivery of a message fails the commit and rolls it back, which exposes state and store divergence instead of hiding it. The fault hook `Config.store_faults` is consulted once per transaction after the migrations: `Down` fails before `BEGIN`, and `AckLost` commits and then fails.
 
-Schema versions: 1 initial; 2 retransmission (`outbox.retransmits`, `outbox.retransmit_at`, `fingerprints`); 3 `incidents`; 4 `attempts`; 5 `relationships.invitation` and `send_keys`. A shipped migration never changes: a schema change is a new file, and `test/daemon/sql_drift_test.gleam` pins each shipped file's SHA-256.
+Schema versions: 1 initial; 2 retransmission (`outbox.retransmits`, `outbox.retransmit_at`, `fingerprints`); 3 `incidents`; 4 `attempts`; 5 `relationships.invitation` and `send_keys`; 6 `rendezvous_failures`; 7 `intro_names`, `intro_requests` and `intro_floor`. A shipped migration never changes: a schema change is a new file, and `test/daemon/sql_drift_test.gleam` pins each shipped file's SHA-256.
 
 ## Concurrency
 

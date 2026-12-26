@@ -35,6 +35,18 @@
 //// guessed, counting nothing. None of the three retries: a code is one
 //// run, and an operator who wants another makes a new code.
 ////
+//// ## Published names
+////
+//// `publish`, `rotate` and `unpublish` are the named party's commands
+//// (ADR-017), and a printed line goes back to the runner, which publishes
+//// it in the zone. `decide` lists the strangers' requests and approves or
+//// refuses one. It reports its choice first with a `Choosing`, because the
+//// answer can be lost after the choice took effect. `ask` is the
+//// requester's side. The runner gives it a signed chain and the text of an
+//// identifier that a daemon showed, if the operator copied one. Each
+//// description is a label that no other request has, so the oracle can
+//// find which question made a request.
+////
 //// ## Flow
 ////
 //// 1. `body` maps an op to the closure its process runs.
@@ -42,27 +54,34 @@
 ////    retries or limits; the rest call the API once.
 //// 3. `code_invite`, `code_accept` and `stranger` are the spoken-code
 ////    ops, whose endings `coded` names.
+//// 4. `publish`, `rotate`, `unpublish`, `decide` and `ask` are the
+////    published-name ops.
 
 import core/crypto/suite.{type Suite}
 import core/field
 import core/id
+import core/intro_request
 import core/limits
 import core/mailbox/protocol
+import core/name_record
 import core/offer
 import core/pairing_code
 import core/secret
 import daemon/api
+import daemon/engine
+import daemon/intro
 import daemon/pairing
 import gleam/bit_array
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import sim/internal/ffi_vm.{type Table}
 import sim/seed.{type Mode, type Op, type Party}
 import sim/world.{type Outcome}
+import sim/zone
 
 /// How many times `send`, `invite` and `accept` try before giving up.
 pub const attempts = 3
@@ -158,6 +177,25 @@ pub fn body(
 
     seed.Stranger(intent:, ..) ->
       result.map(code, fn(text) { fn() { stranger(env, index, text, intent) } })
+
+    seed.Publish(party:, desk:) -> Ok(fn() { publish(env, party, desk) })
+
+    seed.Rotate(party:, desk:) -> Ok(fn() { rotate(env, party, desk) })
+
+    seed.Unpublish(party:, desk:) -> Ok(fn() { unpublish(env, party, desk) })
+
+    seed.Decide(party:, count:, decision:) ->
+      Ok(fn() { decide(env, index, party, count, decision) })
+
+    // The runner starts these itself with `ask`, because it has the zone's
+    // records and what the daemons have shown.
+    seed.Ask(..) | seed.AcceptChange(..) | seed.Race(..) -> Error(Nil)
+
+    seed.Move(..)
+    | seed.Sleep(..)
+    | seed.ArmJob(..)
+    | seed.ArmExchange(..)
+    | seed.Interrupt(..) -> Error(Nil)
 
     seed.Advance(..)
     | seed.ArmStore(..)
@@ -547,7 +585,9 @@ fn past(outcome: Outcome) -> Outcome {
     | world.Refused(_)
     | world.Unavailable
     | world.Other(_)
-    | world.Coded(_) -> outcome
+    | world.Coded(_)
+    | world.Printed(_)
+    | world.Asked(_) -> outcome
   }
 }
 
@@ -746,6 +786,252 @@ fn ending_of(ending: pairing.Ending) -> world.CodeEnding {
     pairing.NeverClaimed -> world.CodeNeverClaimed
     pairing.Stalled -> world.CodeStalled
     pairing.ConfirmationFailed -> world.CodeFailed
+  }
+}
+
+/// Creates a name, or asks for its record again, and gives back the line to
+/// publish.
+fn publish(env: Env, party: Party, desk: seed.Desk) -> Outcome {
+  // An unstaffed desk is one that approves requests by itself.
+  let approval = case desk {
+    seed.Staffed -> offer.OperatorApproves
+    seed.Unstaffed -> offer.AutoApprove
+  }
+
+  retrying(
+    env,
+    party,
+    fn(daemon) { api.name_create(daemon, zone.name_of(party, desk), approval) },
+    attempts,
+    0,
+  )
+  |> fn(answer) {
+    // The operator looks at the names as well. The answer is not kept.
+    let _ = result.try(handle(env, party), api.name_show(_, None))
+    printed(answer)
+  }
+}
+
+/// Rotates a name's key and gives back the new line to publish. An operator
+/// who is told that it failed tries again, which finishes the same
+/// rotation.
+fn rotate(env: Env, party: Party, desk: seed.Desk) -> Outcome {
+  retrying(
+    env,
+    party,
+    fn(daemon) { api.name_rotate(daemon, zone.name_of(party, desk)) },
+    attempts,
+    0,
+  )
+  |> printed
+}
+
+/// The line a command printed. A name that has no record to publish prints
+/// none.
+fn printed(answer: #(Result(api.NameView, api.ApiError), Int)) -> Outcome {
+  case answer.0 {
+    Ok(api.NameView(record: Some(record), ..)) ->
+      world.Printed(name_record.encode(record))
+    Ok(api.NameView(record: None, ..)) ->
+      world.Other("a name was handed out with no record")
+    Error(error) -> failure(error)
+  }
+}
+
+/// Takes a name out of use.
+fn unpublish(env: Env, party: Party, desk: seed.Desk) -> Outcome {
+  let name = zone.name_of(party, desk)
+
+  retrying(
+    env,
+    party,
+    fn(daemon) { api.name_remove(daemon, name) },
+    attempts,
+    0,
+  ).0
+  |> answered
+}
+
+/// Decides the first `count` requests that strangers sent and that are
+/// still pending. With none, the operator tries those that are already
+/// decided, which must change nothing. Each choice is reported before its
+/// call. The outcome is the last decision's.
+fn decide(
+  env: Env,
+  index: Int,
+  party: Party,
+  count: Int,
+  decision: seed.Decision,
+) -> Outcome {
+  let #(listed, _) =
+    retrying(
+      env,
+      party,
+      fn(daemon) { api.intro_list(daemon, 0, 50) },
+      attempts,
+      0,
+    )
+
+  // A daemon that cannot list its requests has none to decide.
+  let found = case listed {
+    Ok(views) -> {
+      let pending =
+        list.filter(views, fn(view) { view.state == intro_request.Pending })
+
+      // The decided ones are only for an operator with none pending.
+      case pending {
+        [] -> Ok(views)
+        _ -> Ok(pending)
+      }
+    }
+
+    Error(error) -> Error(error)
+  }
+
+  // Nothing to decide is an answer of its own.
+  case found {
+    Error(error) -> failure(error)
+
+    Ok(views) ->
+      list.take(views, count)
+      |> list.index_map(fn(view, n) { #(n, view.request) })
+      |> list.fold(world.Done, fn(_, one) {
+        let #(n, request) = one
+        let name = "peer " <> int.to_string(index) <> "." <> int.to_string(n)
+        decide_one(env, index, party, request, decision, name)
+      })
+  }
+}
+
+/// Reports and then makes one decision. A repeat after an unknown answer is
+/// the same decision, so it is safe.
+fn decide_one(
+  env: Env,
+  index: Int,
+  party: Party,
+  request: id.Id(intro.Request),
+  decision: seed.Decision,
+  name: String,
+) -> Outcome {
+  // Only a named approval gives the contact a name.
+  let name = case decision {
+    seed.ApproveNamed -> Some(name)
+    seed.ApproveUnnamed | seed.Refusal -> None
+  }
+
+  process.send(
+    env.inbox,
+    world.Choosing(
+      op: index,
+      node: seed.party_name(party),
+      request: id.to_bytes(request),
+      decision:,
+      name:,
+    ),
+  )
+
+  let #(answer, _) =
+    retrying(
+      env,
+      party,
+      fn(daemon) {
+        case decision {
+          seed.ApproveNamed | seed.ApproveUnnamed ->
+            api.intro_approve(daemon, request, name, None)
+            |> result.replace(Nil)
+          seed.Refusal -> api.intro_decline(daemon, request)
+        }
+      },
+      attempts,
+      0,
+    )
+
+  answered(answer)
+}
+
+/// One question for a daemon: what `intro request` is given.
+pub type Inquiry {
+  Inquiry(
+    /// The label, which the description is and the key repeats.
+    label: String,
+    /// The name asked for pairing.
+    name: name_record.Name,
+    /// The operator's chain file.
+    chain: BitArray,
+    /// The identifier that the operator copied from what a daemon showed.
+    typed: Option(String),
+    /// Whether it has an idempotency key.
+    keying: seed.Keying,
+  )
+}
+
+/// Asks each question in turn. An operator who is told `Unavailable` asks
+/// the same question again. It is the same request if it has a key, and
+/// otherwise it is refused while the first one may exist.
+///
+/// ## Examples
+///
+/// ```gleam
+/// ops.ask(env, seed.B, [inquiry])
+/// // -> world.Asked([world.Saved])
+/// ```
+pub fn ask(env: Env, party: Party, inquiries: List(Inquiry)) -> Outcome {
+  world.Asked(list.map(inquiries, fn(inquiry) { ask_one(env, party, inquiry) }))
+}
+
+/// One question, and its answer. The identifier goes from its text to a
+/// `ChangeId` the way the command line's argument does, and in no other
+/// way.
+fn ask_one(env: Env, party: Party, inquiry: Inquiry) -> world.Answer {
+  let typed =
+    option.map(inquiry.typed, fn(text) {
+      let assert Ok(typed) = name_record.parse_change_id(text)
+        as "what a daemon showed is an identifier"
+      typed
+    })
+
+  // The run's mode decides who approves the named party's `Hello`.
+  let approval = case env.mode.approval {
+    seed.Automatic -> offer.AutoApprove
+    seed.ByOperator -> offer.OperatorApproves
+  }
+
+  let request =
+    engine.SendAsk(
+      name: inquiry.name,
+      description: secret.new(<<inquiry.label:utf8>>),
+      approval:,
+      budget: env.mode.budget,
+      key: case inquiry.keying {
+        seed.Keyed -> Some(inquiry.label)
+        seed.Unkeyed -> None
+      },
+    )
+
+  let #(answer, _) =
+    retrying(
+      env,
+      party,
+      fn(daemon) {
+        let evidence = api.SuppliedChain(inquiry.chain)
+        api.intro_request(daemon, request, evidence, typed)
+      },
+      attempts,
+      0,
+    )
+
+  // The operator also asks how the requests are doing, as `intro sent`
+  // does. The answer is not kept.
+  let _ = result.try(handle(env, party), api.intro_sent(_, 0, 50))
+
+  // Every way the command can end has its own answer.
+  case answer {
+    Ok(api.IntroSaved(..)) -> world.Saved
+    Ok(api.IntroSavedBefore(..)) -> world.SavedBefore
+    Ok(api.IntroNeedsApproval(change:, ..)) ->
+      world.Shown(name_record.change_id(change))
+    Ok(api.IntroNotResolved(..)) -> world.NotResolved
+    Error(error) -> world.NotSaved(string.inspect(error))
   }
 }
 

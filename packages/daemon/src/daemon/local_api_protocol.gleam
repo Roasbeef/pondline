@@ -10,6 +10,12 @@
 //// {"ok":false,"error":{"category":"forbidden","message":"..."}}
 //// ```
 ////
+//// An `approval_needed` error also has a `change` object, which says what
+//// the operator is asked to approve (ADR-017). It is an error and not a
+//// result, because nothing was done. A program that only looks at `ok`
+//// cannot take it for success, and neither can one that does not know the
+//// category.
+////
 //// Binary values (payloads, invitation files, the credential) are base64 in
 //// the JSON and identifiers are hex. The error `category` is a stable
 //// word a program can branch on; the `message` is for a person and never
@@ -59,6 +65,9 @@ pub type Category {
 
   /// A request line or payload exceeds its bound.
   TooLarge
+
+  /// The operator has to approve one exact change first. Nothing was sent.
+  ApprovalNeeded
 }
 
 /// What a client gets back for one request.
@@ -84,6 +93,7 @@ pub fn category_name(category: Category) -> String {
     Refused -> "refused"
     Unavailable -> "unavailable"
     TooLarge -> "too_large"
+    ApprovalNeeded -> "approval_needed"
   }
 }
 
@@ -104,6 +114,7 @@ pub fn category_from_name(name: String) -> Result(Category, Nil) {
     "refused" -> Ok(Refused)
     "unavailable" -> Ok(Unavailable)
     "too_large" -> Ok(TooLarge)
+    "approval_needed" -> Ok(ApprovalNeeded)
     _ -> Error(Nil)
   }
 }
@@ -130,6 +141,29 @@ pub fn success_json(result: Json) -> String {
 /// // -> "{\"ok\":false,\"error\":{\"category\":\"invalid\",\"message\":\"bad op\"}}"
 /// ```
 pub fn failure_json(category: Category, message: String) -> String {
+  error_json(category, message, [])
+}
+
+/// The JSON of a response that asks the operator to approve a change. The
+/// change is in the error, beside its message.
+///
+/// ## Examples
+///
+/// ```gleam
+/// local_api_protocol.approval_json("approve it first", json.object([]))
+/// // -> "{\"ok\":false,\"error\":{...,\"change\":{}}}"
+/// ```
+pub fn approval_json(message: String, change: Json) -> String {
+  error_json(ApprovalNeeded, message, [#("change", change)])
+}
+
+/// A failed response, with any fields it has besides the two that every one
+/// has.
+fn error_json(
+  category: Category,
+  message: String,
+  more: List(#(String, Json)),
+) -> String {
   json.object([
     #("ok", json.bool(False)),
     #(
@@ -137,6 +171,7 @@ pub fn failure_json(category: Category, message: String) -> String {
       json.object([
         #("category", json.string(category_name(category))),
         #("message", json.string(message)),
+        ..more
       ]),
     ),
   ])

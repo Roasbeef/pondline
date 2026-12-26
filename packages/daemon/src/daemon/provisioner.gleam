@@ -264,7 +264,9 @@ fn create(data: Data, inbox: Inbox) -> Bool {
     | Ok(protocol.RendezvousClaimed(..))
     | Ok(protocol.RendezvousSent)
     | Ok(protocol.RendezvousMessages(_))
-    | Ok(protocol.RendezvousClosed) -> False
+    | Ok(protocol.RendezvousClosed)
+    | Ok(protocol.IntroKeyStored)
+    | Ok(protocol.IntroKeyServed(..)) -> False
 
     Error(_) -> {
       status.set_mailbox(data.config.status, status.MailboxUnreachable)
