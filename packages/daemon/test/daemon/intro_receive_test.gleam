@@ -155,6 +155,7 @@ pub fn bad_requests_are_acknowledged_and_leave_nothing_test() {
   assert names.stored(world, name) == []
   let assert [only] = names.listed(daemon)
   assert only.state == intro_request.Pending
+  assert api.health(daemon).intros_waiting == Some(1)
   assert table_sizes(settings)
     == list.map(before, fn(size) {
       case size {
@@ -473,7 +474,9 @@ pub fn a_repeat_never_changes_or_revives_a_request_test() {
 
   // Every final state, each reached as it is reached in use.
   let assert [pending, approved] = before
+  assert api.health(daemon).intros_waiting == Some(1)
   let assert Ok(Nil) = api.intro_decline(daemon, pending.request)
+  assert api.health(daemon).intros_waiting == Some(0)
   let assert Ok(engine.Ended) =
     engine.fail_intro(engine, approved.request, intro.Final)
   let finished = names.listed(daemon)

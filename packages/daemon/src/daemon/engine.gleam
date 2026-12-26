@@ -191,6 +191,7 @@ import daemon/mail.{type Handle}
 import daemon/store.{type Store}
 import gleam/bool
 import gleam/erlang/process.{type Name, type Subject}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/supervision
@@ -436,6 +437,7 @@ pub type JobKind {
   ReleaseRendezvousGuess
   CreateName
   Names
+  IntrosWaiting
   RotateName
   HandOutName
   RemoveName
@@ -2053,6 +2055,28 @@ pub fn names(name: Handle(Message)) -> Result(List(intro.Name), Failure) {
   run(name, Names, fn(state) { fault(store.intro_names(state.store)) })
 }
 
+/// How many strangers' requests wait for the operator, over every name this
+/// daemon holds, for the daemon's health. It is a number alone, so it can be
+/// shown where the requests' own words may not be.
+///
+/// ## Examples
+///
+/// ```gleam
+/// engine.intros_waiting(engine)
+/// // -> Ok(0)
+/// ```
+pub fn intros_waiting(name: Handle(Message)) -> Result(Int, Failure) {
+  run(name, IntrosWaiting, fn(state) {
+    use names <- result.try(fault(store.intro_names(state.store)))
+
+    list.try_fold(names, 0, fn(total, held) {
+      store.pending_intro_count(state.store, held.queue)
+      |> fault
+      |> result.map(int.add(total, _))
+    })
+  })
+}
+
 /// Starts a rotation: a new pair becomes current and the old one is kept
 /// beside it, in one commit. `hand_out_name` finishes it. Calling this
 /// again before that finishes the same rotation, and calling it during the
@@ -3599,6 +3623,7 @@ pub fn kind_label(kind: JobKind) -> String {
     ReleaseRendezvousGuess -> "release_rendezvous_guess"
     CreateName -> "create_name"
     Names -> "names"
+    IntrosWaiting -> "intros_waiting"
     RotateName -> "rotate_name"
     HandOutName -> "hand_out_name"
     RemoveName -> "remove_name"

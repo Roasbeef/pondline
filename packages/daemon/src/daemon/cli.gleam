@@ -130,10 +130,11 @@ commands:
   contact approve|decline|close --contact CONTACT
   contact budget --contact CONTACT --add N
   contact alias --contact CONTACT --name NAME
-  name create --name USER@DOMAIN [--auto-approve]
+  name create USER@DOMAIN [--auto-approve]
        (--auto-approve pairs with anyone who pays the postage, unasked)
-  name show [--name USER@DOMAIN]
-  name rotate|remove --name USER@DOMAIN
+  name show [USER@DOMAIN]
+  name rotate|remove USER@DOMAIN
+       (--name USER@DOMAIN is the same as the bare name)
   intro list [--limit N] [--skip N]
   intro approve --request ID [--description TEXT] [--budget N]
   intro decline --request ID
@@ -646,14 +647,14 @@ pub fn parse_with_env(
       })
 
     ["name", "create", ..rest] ->
-      client(rest, env, ["--name"], ["--auto-approve"], fn(options) {
+      client(bare_name(rest), env, ["--name"], ["--auto-approve"], fn(options) {
         use name <- result.map(published_name(options))
 
         CreateName(name:, approval: approval_of(options))
       })
 
     ["name", "show", ..rest] ->
-      client(rest, env, ["--name"], [], fn(options) {
+      client(bare_name(rest), env, ["--name"], [], fn(options) {
         // Without a name it lists them all.
         case dict.has_key(options.values, "--name") {
           True ->
@@ -665,12 +666,12 @@ pub fn parse_with_env(
       })
 
     ["name", "rotate", ..rest] ->
-      client(rest, env, ["--name"], [], fn(options) {
+      client(bare_name(rest), env, ["--name"], [], fn(options) {
         result.map(published_name(options), RotateName)
       })
 
     ["name", "remove", ..rest] ->
-      client(rest, env, ["--name"], [], fn(options) {
+      client(bare_name(rest), env, ["--name"], [], fn(options) {
         result.map(published_name(options), RemoveName)
       })
 
@@ -686,9 +687,9 @@ pub fn parse_with_env(
         ListSent(limit:, skip:)
       })
 
-    // The name is the one argument here that is not an option. It is
-    // public, so it may be in a command line, and a refusal still does not
-    // repeat it.
+    // A published name is the one argument that need not be an option. It
+    // is public, so it may be in a command line, and a refusal still does
+    // not repeat it.
     ["intro", "request", name, ..rest] ->
       client(
         rest,
@@ -1690,6 +1691,18 @@ fn is_hex_ascii(text: String) -> Bool {
 fn message(options: Options) -> Result(Id(Message), String) {
   use text <- result.try(required(options, "--message"))
   hex(text, "--message")
+}
+
+/// Reads a name written as the first word after a `name` command as its
+/// `--name`, so these commands take a name as `intro request` does. A name
+/// given both ways is then a repeated option, which is refused.
+fn bare_name(rest: List(String)) -> List(String) {
+  case rest {
+    // An option is left for the option reader.
+    ["-" <> _, ..] | [] -> rest
+
+    [word, ..others] -> ["--name", word, ..others]
+  }
 }
 
 /// The required `--name`, a published name in its one spelling. A refusal

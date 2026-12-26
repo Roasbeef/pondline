@@ -626,6 +626,10 @@ pub type Health {
     outbox_pending: Int,
     /// Incidents ever recorded (ADR-010); `incidents` lists them.
     incidents: Int,
+    /// Requests to this daemon's names that wait for the operator, or `None`
+    /// when they could not be counted. Each ends at its deadline, so a count
+    /// that is not known must not read as none. `intro_list` lists them.
+    intros_waiting: Option(Int),
   )
 }
 
@@ -1882,7 +1886,7 @@ pub fn subscribe(daemon: Daemon, subscriber: Subject(Event)) -> Nil {
 }
 
 /// The daemon's account of itself. An engine that does not answer reads as
-/// zero pending and zero incidents.
+/// zero pending and zero incidents, and gives no count of waiting requests.
 ///
 /// ## Examples
 ///
@@ -1911,6 +1915,8 @@ pub fn health(daemon: Daemon) -> Health {
     mailbox: seen.mailbox,
     outbox_pending: pending,
     incidents:,
+    intros_waiting: engine.intros_waiting(daemon.engine)
+      |> option.from_result,
   )
 }
 

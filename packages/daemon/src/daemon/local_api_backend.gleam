@@ -651,5 +651,10 @@ fn health(report: api.Health) -> local_api_types.Health {
     }),
     #("outbox_pending", int.to_string(report.outbox_pending)),
     #("incidents", int.to_string(report.incidents)),
+    #(
+      "intros_waiting",
+      option.map(report.intros_waiting, int.to_string)
+        |> option.unwrap("unknown"),
+    ),
   ])
 }
