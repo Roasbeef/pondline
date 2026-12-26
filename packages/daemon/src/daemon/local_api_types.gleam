@@ -25,6 +25,7 @@ import core/time.{type Instant}
 import daemon/api.{type Evidence, type IntroRequested, type Live, type SendView}
 import daemon/engine.{type SendAsk}
 import daemon/intro
+import daemon/name_trouble
 import gleam/erlang/process.{type Subject}
 import gleam/option.{type Option}
 
@@ -199,6 +200,8 @@ pub type NameView {
     overlap_left: Option(Int),
     /// The record to publish, only while the mailbox serves its key.
     record: Option(name_record.Record),
+    /// Why the mailbox has not confirmed what it is still owed.
+    trouble: Option(name_trouble.Trouble),
   )
 }
 

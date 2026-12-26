@@ -92,9 +92,6 @@ doesn't stop someone from filling a queue's slots. Paid postage isn't built.
   `--web-roots FILE`. Shipping them needs a choice of source and the
   owner's approval.
 - Closing a contact doesn't delete its mailbox queue.
-- If the mailbox refuses a name's queue or key, for example because it is
-  an older version or the grant is used up, only the log says so. `name
-  show` says `publishing` while the daemon keeps trying.
 - In the live run, watch for a resolver that closes its connection after
   one answer. All of a chain's queries use one connection, so that fails
   the attempt with that resolver.

@@ -1128,3 +1128,14 @@ who did not think to run `intro list` would never learn of a request before
 its deadline. It is a number alone, so the agent's credential may read it. It
 is `unknown` when it cannot be counted, because a wrong zero would hide a
 request. `docs/names.md` is the guide for both sides.
+
+### Why a name is still publishing
+
+*2026-12-24.* `name show` has a `trouble` line, and the local API the fields
+`trouble` and `trouble_text`, for a name whose mailbox has not confirmed what
+it is owed. Before this, a grant with no queue left and a mailbox that was
+down for a minute both read as `publishing`, and only the log told them
+apart. The cause is what the last attempt met, held in memory by
+`daemon/status` for the name's current revision. Nothing decides anything
+from it, and it is one of a fixed set of words, so nothing the mailbox wrote
+reaches the operator through it.

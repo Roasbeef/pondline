@@ -317,7 +317,7 @@ this before changing any of them.
   and their reservations stand.
 - `daemon/lock`: the exclusive SQLite lock held by a trapping `weft/actor`
   whose `on_shutdown` closes the connection. `daemon/status` (the Tor and
-  mailbox cell) and `daemon/events` (the subscriber list) are plain
+  mailbox cell, which also keeps why each unconfirmed name is unconfirmed) and `daemon/events` (the subscriber list) are plain
   `weft/actor`s: the subscribers are all alike and hold no state, so the
   list stays a list and is not a `weft/event_manager`.
 - `daemon/mail` (soft `tell` and `ask` to named actors, through a `Handle`
@@ -712,7 +712,10 @@ side is "Requests to published names" below.
   reports the elapsed seconds for the overlaps it saw counting the whole
   time, and after an engine error it gives those seconds up. It has its own
   process, so a name whose old mailbox is gone cannot hold up the
-  provisioner.
+  provisioner. Each call's end goes to `daemon/status` in one message
+  (`set_name`), with a `daemon/name_trouble` cause when it was not
+  confirmed. `api.name_show` shows the cause only for the revision that is
+  still owed. It is memory alone and drives nothing.
 - `daemon/intro_fetcher` (`weft/state_machine`, `Working` and `Resting`),
   one for each published name, started by the fetch manager from
   `engine.intro_queues`. A round asks for room, long-polls, reads the keys

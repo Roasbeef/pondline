@@ -17,11 +17,13 @@ import daemon/config
 import daemon/engine
 import daemon/intro
 import daemon/intro_support.{Call, Home, agents} as names
+import daemon/name_trouble
 import daemon/node
 import daemon/support
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
+import simplifile
 
 /// Whether a call is a step of a name's setup at its mailbox, as a word.
 fn step(call: names.Call) -> Result(String, Nil) {
@@ -218,6 +220,63 @@ pub fn the_record_waits_for_the_key_test() {
     api.name_create(daemon, agents(), OperatorApproves)
   assert queue_count(world) == 1
   let _ = node.stop(daemon)
+}
+
+/// While a name is publishing, `name_show` says what the last attempt met,
+/// and it says nothing once the mailbox has confirmed the name.
+pub fn a_publishing_name_says_what_is_in_the_way_test() {
+  let world = names.start_world()
+  let settings = names.named_config(world)
+  names.network(world, fn(call) {
+    case step(call) {
+      Ok("create") -> names.Unanswered
+      _ -> names.Pass
+    }
+  })
+  let assert Ok(daemon) = node.start(settings)
+  let assert Ok(Nil) =
+    engine.create_name(api.engine_handle(daemon), agents(), OperatorApproves)
+  await_trouble(daemon, name_trouble.Unreachable)
+
+  // The mailbox answers again, and the same name goes on without a trace.
+  names.network(world, fn(_) { names.Pass })
+  let assert Ok(made) = api.name_create(daemon, agents(), OperatorApproves)
+  assert made.trouble == None
+  let assert Ok([shown]) = api.name_show(daemon, None)
+  assert shown.status == api.Published && shown.trouble == None
+  let _ = node.stop(daemon)
+}
+
+/// A grant the mailbox does not know never works, so the operator has to be
+/// told that it is the grant, and not that the daemon is still trying.
+pub fn a_refused_grant_is_named_as_the_trouble_test() {
+  let world = names.start_world()
+  let settings = names.named_config(world)
+  let file = support.fresh("wrong-grant") <> ".cap"
+  let assert Ok(Nil) = simplifile.write_bits(file, <<7:256>>)
+  let refused =
+    config.Config(
+      ..settings,
+      mailbox: config.Mailbox(..settings.mailbox, provisioning_file: file),
+    )
+
+  let assert Ok(daemon) = node.start(refused)
+  let assert Ok(Nil) =
+    engine.create_name(api.engine_handle(daemon), agents(), OperatorApproves)
+  await_trouble(daemon, name_trouble.NotAuthorized)
+  assert queue_count(world) == 0
+  let _ = node.stop(daemon)
+}
+
+/// Waits until the daemon's one name is publishing with this trouble.
+fn await_trouble(daemon: api.Daemon, expected: name_trouble.Trouble) -> Nil {
+  support.eventually(15_000, fn() {
+    let assert Ok([shown]) = api.name_show(daemon, None)
+
+    support.when(
+      shown.status == api.Publishing && shown.trouble == Some(expected),
+    )
+  })
 }
 
 /// Both engine faults on each job of creation, with the daemon stopped

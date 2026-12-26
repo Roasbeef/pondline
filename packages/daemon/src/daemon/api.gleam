@@ -162,6 +162,7 @@ import daemon/intro_send
 import daemon/lookups
 import daemon/mail.{type Handle}
 import daemon/mailbox_client
+import daemon/name_trouble
 import daemon/pairing
 import daemon/redemption
 import daemon/resolver
@@ -480,6 +481,9 @@ pub type NameView {
     overlap_left: Option(Int),
     /// The record to publish, only while it names a key the mailbox serves.
     record: Option(name_record.Record),
+    /// Why the mailbox did not confirm the last attempt at what it is still
+    /// owed. `None` when it is owed nothing or no attempt has ended yet.
+    trouble: Option(name_trouble.Trouble),
   )
 }
 
@@ -2059,16 +2063,26 @@ fn await_record(
 fn name_view(daemon: Daemon, held: intro.Name) -> NameView {
   // A rotation that was never handed out needs the operator, so it is shown
   // even while the mailbox is still being told of it.
-  let status = case held.state, intro.awaits_hand_out(held) {
+  let place = case held.state, intro.awaits_hand_out(held) {
     intro.Removing, _ -> Removing
     intro.Live, True -> Rotating
     intro.Live, False if held.settled < held.revision -> Publishing
     intro.Live, False -> Published
   }
 
+  // The cell is asked only about a name the mailbox still owes an answer
+  // for. A settled name has no trouble, whatever an older attempt met.
+  let trouble = case held.settled < held.revision {
+    True ->
+      status.read(daemon.status)
+      |> status.trouble_of(held.queue, held.revision)
+
+    False -> None
+  }
+
   NameView(
     name: held.name,
-    status:,
+    status: place,
     approval: held.approval,
     mailbox: held.mailbox,
     queue: held.queue,
@@ -2076,6 +2090,7 @@ fn name_view(daemon: Daemon, held: intro.Name) -> NameView {
     previous: option.map(held.previous, key_view(daemon, _)),
     overlap_left: held.overlap_left,
     record: intro.record(daemon.suite, held),
+    trouble:,
   )
 }
 
