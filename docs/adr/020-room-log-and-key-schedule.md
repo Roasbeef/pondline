@@ -212,6 +212,17 @@ bytes at a filed slot answer the first receipt, as in §6.4. `LogRekey` names
 the epoch it replaces, so of two admins changing the room at once, exactly one
 succeeds.
 
+`LogFetch` marks each slot that `LogRekey` filled. A member refuses a change
+in an unmarked slot and anything else in a marked one, so the epoch at the
+mailbox and the epoch in every member's state move together. A change stored
+with `LogAppend` would advance the members' epoch while the mailbox kept the
+old credentials, and a removed member would keep its access.
+
+An author commits its next generation before sealing, and the sealed bytes
+before the append. A crash then retries the same bytes, and an entry rebuilt
+after a `Conflict` uses a new generation, so no message key seals two
+plaintexts.
+
 The read credential of epoch `e` reads up to and including the slot of the
 change that ended `e`. A member who is behind can still reach that change,
 and a removed member learns that it was removed and nothing after. An append
