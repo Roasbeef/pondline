@@ -82,7 +82,7 @@ replay, and two claims are proved over it. `agree_or_collide` (core Lean) says
 two members with the same head hash hold the same entries and roster unless
 the hash collides. `unforgeable_le_min` (`formal/lean-vcv`, VCVio) says a
 forged entry needs both halves of its signature forged: libp521's P-521
-Schnorr and ML-DSA-65. Room keys are sealed with libp521's P-521 ECDH and
+Schnorr and ML-DSA-65. Room keys are sealed with P-521 ECDH (ADR-022) and
 ML-KEM-1024, so rooms use no Curve25519. `docs/formal/lean.md` ("Rooms") and
 `docs/formal/lean-vcv.md` cover the proofs and what is still open.
 

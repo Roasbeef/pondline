@@ -32,8 +32,8 @@ def digestBytes : Nat := 32
 Schnorr (ADR-021), and a room key is a separate key. -/
 def signingBytes : Nat := 2018
 
-/-- A room sealing key: a packed P-521 point for libp521's ECDH (66) then an
-ML-KEM-1024 key (1568). Like the signing key, it uses no Curve25519. -/
+/-- A room sealing key: a packed P-521 point for the ECDH of ADR-022 (66),
+then an ML-KEM-1024 key (1568). Like the signing key, it uses no Curve25519. -/
 def sealingBytes : Nat := 1634
 
 /-- The most members a room holds. A key change carries one sealed box per
