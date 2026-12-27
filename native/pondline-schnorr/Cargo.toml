@@ -1,0 +1,27 @@
+[package]
+name = "pondline-schnorr"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "BIP 340 Schnorr signatures over secp256k1 for pondline: a NIF around libsecp256k1."
+publish = false
+
+[lib]
+name = "pondline_schnorr"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Rust bindings to Bitcoin Core's libsecp256k1. The crate compiles the C
+# source it vendors, so the NIF links no host library. The versions are
+# exact because this is the code that signs: moving either is a reviewed
+# change, not a lock-file refresh.
+secp256k1 = { version = "=0.33.1", default-features = false, features = ["std"] }
+# The NIF glue. No default features: the serializers are unused.
+rustler = { version = "=0.39.0", default-features = false, features = ["nif_version_2_17"] }
+
+[profile.release]
+# A panic must unwind, never abort: rustler catches an unwind at the NIF
+# boundary and raises it in the calling process, while an abort would take
+# the whole VM down.
+panic = "unwind"
+lto = "thin"

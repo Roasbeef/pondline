@@ -13,3 +13,6 @@ target/
 /.sessions/
 /.worktrees/
 /.claude/worktrees/
+
+# The Schnorr NIF, built by `make schnorr`.
+/packages/primitives/priv/
