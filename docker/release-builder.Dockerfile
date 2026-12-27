@@ -129,7 +129,7 @@ RUN set -eux; \
   echo "${REBAR3_SHA256}  /usr/local/bin/rebar3" | sha256sum -c -; \
   chmod +x /usr/local/bin/rebar3
 
-# --- Rust toolchain for native/pondline-tor ----------------------------------
+# --- Rust toolchain for native/pondline-tor and native/pondline-schnorr -------
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
 ENV PATH="/root/.cargo/bin:${PATH}"
 
