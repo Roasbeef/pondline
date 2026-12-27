@@ -3,7 +3,8 @@
 # Ubuntu 24.04 provides the glibc 2.39 baseline while keeping system OpenSSL
 # 3.0 isolated from the release toolchain:
 #   - OpenSSL 3.5.9 LTS in /opt/pondline-openssl (provides ML-KEM-1024 and
-#     ML-DSA-65);
+#     ML-DSA-65), with its constant-time 64-bit code for the NIST curves,
+#     which is about six times faster at P-521 ECDH (ADR-022);
 #   - Prebuilt Erlang/OTP 29.1.2 from Hex.pm's ubuntu-24.04 builds, with OTP's
 #     `crypto` NIF (`lib/crypto/c_src`) recompiled against /opt/pondline-openssl
 #     so compile-time OpenSSL >= 3.5 symbols (ML-KEM, ML-DSA) and runtime
@@ -65,6 +66,7 @@ RUN set -eux; \
     shared \
     no-tests \
     no-docs \
+    enable-ec_nistp_64_gcc_128 \
     "-Wl,-rpath,/opt/pondline-openssl/lib"; \
   make -j"$(nproc)"; \
   make install_sw; \
