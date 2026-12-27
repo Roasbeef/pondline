@@ -8,8 +8,8 @@ import VCVio.OracleComp.QueryTracking.LoggingOracle.Relabel
 
 A room entry is signed twice, with libp521's P-521 Schnorr and with
 ML-DSA-65, and a check needs both halves. (Pondline's pairwise identities
-pair Ed25519 with ML-DSA-65 the same way, ADR-005; the theorem covers that
-too.) This file proves what that buys, for any two schemes over
+pair Schnorr on secp256k1 with ML-DSA-65 the same way, ADR-005 and ADR-021;
+the theorem covers that too.) This file proves what that buys, for any two schemes over
 the same messages: a forger against the pair is turned into a forger against
 either half, with at least the same success. So an adversary who forges the
 pair has broken both schemes, and the pair is at least as strong as the
