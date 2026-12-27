@@ -106,3 +106,11 @@ through a small NIF in `native/pondline-schnorr`. "The primitives in OTP's
 decision stands: the protocols and the ratchet state are Gleam values, and
 the module gives three pure functions and holds no protocol state. The OTP
 binding for Ed25519 now only verifies, for DNSSEC (ADR-017).
+
+## Addendum (2026-12-27): key agreement is P-521
+
+[ADR-022](022-p521-key-agreement.md) amends this record. Pairing, the
+ratchet and the intro seal agree on P-521 instead of X25519. P-521 ECDH is in
+OTP's `crypto`, so it adds no native code, and the decision above holds for it
+as written. X25519 stays one of the primitives, for the spoken-code PAKE
+alone (ADR-016).

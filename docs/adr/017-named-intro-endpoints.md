@@ -1139,3 +1139,17 @@ apart. The cause is what the last attempt met, held in memory by
 `daemon/status` for the name's current revision. Nothing decides anything
 from it, and it is one of a fixed set of words, so nothing the mailbox wrote
 reaches the operator through it.
+
+## Addendum: 2026-12-27, the classical half of the intro key is P-521
+
+[ADR-022](022-p521-key-agreement.md) amends this record. The intro key is a
+P-521 key, packed into 66 bytes, and an ML-KEM-1024 key, so the document is
+1635 bytes (`intro_key_bytes`) and a request 2203 (`intro_request_bytes`).
+The ephemeral key of a request is P-521 too. Wherever this record says
+X25519 for the seal, read P-521. The combiner, its labels and its version
+bytes are unchanged, since no release has made a request. The all-zero
+check is gone: P-521 has a prime order, so an agreement either fails, for a
+key that is no point of the curve, or gives a secret nobody chose. The
+padded size a mailbox stores, 4 KiB, did not move. "X-Wing's shape" still
+describes the combiner. X-Wing itself is X25519 with ML-KEM-768, so it was
+never this exact instance.

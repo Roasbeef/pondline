@@ -214,3 +214,13 @@ mixed-order keys don't exist for an identity. And "nothing has been released"
 under Stored state was true then. Releases v0.1.0 and v0.1.1 came after it,
 and ADR-021 says what happens to their contacts. The model's row
 `ed_only_leak_quantum` is now called `ec_only_leak_quantum`.
+
+## Addendum (2026-12-27): the key agreement is P-521
+
+[ADR-022](022-p521-key-agreement.md) amends this record. Wherever it says
+X25519, the key agreement is now ECDH over P-521, with 66-byte keys, so the
+identity is 5423 bytes, the bundle 13 804 and the initial message's fixed
+part 10 463. The construction is unchanged: three agreements and an ML-KEM
+secret into one HKDF, and the same fields under the same labels, except the
+HKDF `info`, which names the new curve. The reasoning about DH1 in the
+addendum on the symbolic model holds for P-521 as it did for X25519.

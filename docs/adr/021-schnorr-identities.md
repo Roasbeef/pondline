@@ -174,3 +174,14 @@ The third is the likely choice, with the Go library as the reference. Before
 any of them, the scheme has to be frozen: the library's own README calls it
 experimental and not for real keys, and its transcript format is a draft.
 Constant-time behaviour is to be measured, whichever is chosen.
+
+## Addendum (2026-12-27): X25519 goes too
+
+The owner asked for X25519 to go from pairing as well, so "What this does
+not change" above no longer holds. [ADR-022](022-p521-key-agreement.md)
+moves the key agreement, the ratchet and the intro seal to P-521 ECDH. It
+ships in the same release, so contacts pair again only once, and version 2
+of the handshake and the snapshot names both changes. The sizes above, an
+identity of 5389 bytes and a bundle of 13 736, are those before ADR-022:
+they are now 5423 and 13 804. Only the spoken-code PAKE (ADR-016) still uses
+X25519.
