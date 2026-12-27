@@ -17,7 +17,7 @@
  * model stops once the joiner has authenticated the Accept.
  *
  * Scenario macros (adversary capabilities):
- *   BREAK_DH          the attacker computes any X25519 shared secret.
+ *   BREAK_DH          the attacker computes any P-521 shared secret.
  *   BREAK_EC          the attacker forges any secp256k1 Schnorr signature.
  *   BREAK_ML          the attacker forges any ML-DSA-65 signature.
  *   BREAK_KEM         the attacker decapsulates any ML-KEM ciphertext.
@@ -31,8 +31,8 @@
  *                     the session (phase 1), as if they were never retired.
  *   REVEAL_LT_BEFORE  both parties publish their identity secrets before
  *                     the session starts.
- *   DH_EQUATION       use the commutative X25519 encoding instead of the
- *                     oriented one (reference only; see the X25519 section).
+ *   DH_EQUATION       use the commutative encoding instead of the
+ *                     oriented one (reference only; see the key agreement section).
  *   ONLY=n            keep query n alone, for a run on one property.
  *
  * Mutation macros (protocol defects, each expected to produce an attack):
@@ -54,8 +54,8 @@ set ignoreTypes = false.
 
 (* ---------------------------------------------------------------- types *)
 
-type xsk.      (* X25519 secret *)
-type xpk_t.    (* X25519 public *)
+type xsk.      (* P-521 ECDH secret *)
+type xpk_t.    (* P-521 ECDH public, packed *)
 type ecsk.     (* secp256k1 Schnorr secret *)
 type ecpk_t.   (* secp256k1 Schnorr public, x-only *)
 type mlsk.     (* ML-DSA-65 secret *)
@@ -78,7 +78,7 @@ const label_binding: bitstring.    (* Pondline_IdentityBinding_v1 *)
 const label_spk: bitstring.        (* Pondline_SignedPrekey_v1 *)
 const label_pqspk: bitstring.      (* Pondline_PQSignedPrekey_v1 *)
 const label_transcript: bitstring. (* Pondline_InitiatorTranscript_v1 *)
-const label_pqxdh: bitstring.      (* Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1 *)
+const label_pqxdh: bitstring.      (* Pondline_PQXDH_P-521_SHA-256_ML-KEM-1024_v1 *)
 const label_ratchet: bitstring.    (* Pondline_Ratchet_v1 *)
 const label_mkeys: bitstring.      (* Pondline_MessageKeys_v1 *)
 const version: bitstring.          (* the handshake version byte 0x02 *)
@@ -90,7 +90,7 @@ const two: bitstring.              (* HMAC input 0x02 *)
 const empty_ad: bitstring.
 const accept_body: bitstring.      (* the Accept control message *)
 
-(* --------------------------------------------------------------- X25519 *)
+(* ------------------------------------------------- P-521 key agreement *)
 
 fun xpk(xsk): xpk_t.
 
@@ -117,7 +117,7 @@ reduc forall a: xsk, b: xsk; breakdh(xpk(a), xpk(b)) = dh(a, xpk(b)).
  * identification of dhpk(X, Y) with dhpk(Y, X): an attack that needs an
  * honest party to agree against a key in the opposite orientation from the
  * one it was generated for is not representable. In this profile every
- * X25519 key has one role for the life of the relationship (joiner identity,
+ * P-521 key has one role for the life of the relationship (joiner identity,
  * EK and joiner ratchet keys are always left operands; SPK, inviter identity
  * and inviter ratchet keys always right operands) and the honest processes
  * below only ever put their own secret on their own side, so no honest
@@ -219,7 +219,7 @@ reduc forall k: bitstring, ad: bitstring, m: bitstring; adec(k, ad, aead(k, ad, 
 
 (* ------------------------------------------------------------ identities *)
 
-(* PublicIdentity = schnorr_public || mldsa65_public || x25519_public ||
+(* PublicIdentity = schnorr_public || mldsa65_public || p521_public ||
  * binding, where the binding is a hybrid signature by the two signing keys
  * over the label and all three public keys. A data constructor: anyone can
  * assemble one and take one apart, and the fingerprint hashes the whole. *)
@@ -372,7 +372,7 @@ let inviter() =
 #ifdef REVEAL_LT_BEFORE
   out(c, (ecR, mlR, xR));
 #endif
-  (* generate_prekeys: a signed X25519 prekey and a signed ML-KEM prekey. *)
+  (* generate_prekeys: a signed P-521 prekey and a signed ML-KEM prekey. *)
   new spkS: xsk; let SPK = xpk(spkS) in
   new pqS: kemsk; let PQSPK = kempk(pqS) in
   new r1: rand; new r2: rand; new q1: rand; new q2: rand;
