@@ -347,20 +347,25 @@ verified).
 
 ## What the Lean side must change
 
-This record departs from `Room.lean` in four places. Each must be made in
-Lean, and its theorems re-proved, before the record is accepted:
+This record departed from `Room.lean` in four places. All four have now been
+made, and the checks pass (`docs/formal/lean.md`, "Rooms"):
 
-1. **Skip, don't stop.** `replay` must skip a refused entry. `agree_or_collide`
-   then needs restating over the accepted entries.
-2. **Size.** `Entry.Ok` bounds the boxes alone by 262 144 bytes. The real bound
-   is the whole sealed entry, so a full room's change fits in Lean only if it
-   fits on the wire.
-3. **Join from a state.** A newcomer starts from a state, not from the setup.
-   The agreement theorem should be stated for two members who start from the
-   same state.
-4. **Bind keys to history.** `RoomKeys.lean` models the schedule without `H`.
-   Adding it changes no leak rule, but the model should show that two heads
-   give two keys.
+1. **Skip, don't stop.** `run` skips a refused entry. `run_accepted` shows
+   that the entries it accepts replay strictly to the same state, and
+   `agree_or_collide_run` states agreement in that form. `run_sound` and
+   `run_gone` keep the roster invariants.
+2. **Size.** `step` refuses `tooLarge` when the signed entry, plus the seal's
+   64 bytes, would not fit `max_ciphertext_bytes`.
+3. **Join from a state.** `agree_or_collide_from` gives agreement for two
+   members who start from the same state. It needs them to agree on position
+   as well as on the head.
+4. **Bind keys to history.** In `RoomKeys.lean`, `keyAfter_injective` and
+   `split_keys` show that one epoch secret means one history of log hashes.
+
+One rule is still outside the model. A member refuses a change in a slot that
+`LogFetch` did not mark, and anything else in a marked one. That refusal
+depends on what the mailbox reports as well as on the entry, so it lives in
+the daemon, before `step`.
 
 ## Security and privacy
 

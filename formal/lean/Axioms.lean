@@ -115,6 +115,11 @@ open Pondline
 #print axioms Room.replay_sound
 #print axioms Room.removed_is_gone
 #print axioms Room.gone_stays_gone
+#print axioms Room.run_accepted
+#print axioms Room.agree_or_collide_from
+#print axioms Room.agree_or_collide_run
+#print axioms Room.run_sound
+#print axioms Room.run_gone
 
 -- Rooms: the symbolic key schedule.
 #print axioms RoomKeys.learns_iff
@@ -124,3 +129,5 @@ open Pondline
 #print axioms RoomKeys.removed
 #print axioms RoomKeys.one_stale_key_blocks_healing
 #print axioms RoomKeys.leaked_newcomer_key
+#print axioms RoomKeys.keyAfter_injective
+#print axioms RoomKeys.split_keys
