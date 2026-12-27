@@ -51,20 +51,20 @@ check-sim test-sim: export ERL_FLAGS += +P 8192
 # The NIF behind the primitives package's Schnorr signatures (ADR-021). It
 # goes into the package's priv directory, which Gleam links into every build
 # and copies into every shipment. Cargo names the library for the platform
-# and Erlang looks for .so on both. The copy is a rename, so a VM that has
-# the old file mapped keeps it.
+# and Erlang looks for .so on both. Only this platform's name is copied: a
+# Linux build in a tree that a macOS build also used would otherwise find the
+# old .dylib too. The copy is a rename, so a VM that has the old file mapped
+# keeps it.
 SCHNORR_PRIV := packages/primitives/priv
 
 .PHONY: schnorr
 schnorr: ## Build the Schnorr NIF (libsecp256k1); every package that signs or verifies needs it
 	@cargo build --release --locked --quiet --manifest-path native/pondline-schnorr/Cargo.toml
 	@mkdir -p $(SCHNORR_PRIV)
-	@for lib in native/pondline-schnorr/target/release/libpondline_schnorr.so \
-	            native/pondline-schnorr/target/release/libpondline_schnorr.dylib; do \
-		[ ! -f "$$lib" ] || { cp "$$lib" $(SCHNORR_PRIV)/.pondline_schnorr.new \
-			&& mv $(SCHNORR_PRIV)/.pondline_schnorr.new $(SCHNORR_PRIV)/pondline_schnorr.so; }; \
-	done
-	@[ -f $(SCHNORR_PRIV)/pondline_schnorr.so ]
+	@case "$$(uname -s)" in Darwin) ext=dylib ;; *) ext=so ;; esac; \
+	cp native/pondline-schnorr/target/release/libpondline_schnorr.$$ext \
+		$(SCHNORR_PRIV)/.pondline_schnorr.new \
+	&& mv $(SCHNORR_PRIV)/.pondline_schnorr.new $(SCHNORR_PRIV)/pondline_schnorr.so
 
 # ---------------------------------------------------------------- sidecar
 
