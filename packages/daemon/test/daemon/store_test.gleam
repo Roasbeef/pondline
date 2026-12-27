@@ -107,6 +107,57 @@ pub fn contacts_of_an_older_release_are_refused_test() {
   assert node.start(settings) == Error(node.StateFromOlderRelease)
 }
 
+/// The refusal comes before the migrations. A file from a release with an
+/// older schema is left at that schema, so the operator can go back to the
+/// release that wrote it. The file here claims schema 5, v0.1.1's; it holds
+/// today's tables, so a migration that ran would fail instead of refusing.
+pub fn an_older_release_file_is_refused_before_it_is_migrated_test() {
+  let mailbox = support.start_mailbox()
+  let directory = support.fresh("older-schema")
+  let settings = support.daemon_config(mailbox, directory)
+  let path = directory <> "/daemon.db"
+  let assert Ok(Nil) = simplifile.create_directory_all(directory)
+
+  let assert Ok(opened) = store.open(path, suite.suite())
+  let _ = joined(opened)
+  let assert Ok(Nil) = store.close(opened)
+
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "UPDATE relationships
+       SET blob = CAST(x'000101' || substr(blob, 4) AS BLOB);
+       PRAGMA user_version=5;",
+      connection,
+    )
+  let assert Ok(Nil) = sqlight.close(connection)
+
+  assert store.file_age(path) == Ok(store.OlderRelease)
+  assert node.start(settings) == Error(node.StateFromOlderRelease)
+
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok([5]) =
+    sqlight.query(
+      "PRAGMA user_version",
+      on: connection,
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+  let assert Ok(Nil) = sqlight.close(connection)
+}
+
+/// A file of today's release, and one that does not exist yet, are not
+/// refused.
+pub fn a_current_or_missing_file_is_not_refused_test() {
+  let #(opened, path) = open()
+  let _ = started(opened)
+  let assert Ok(Nil) = store.close(opened)
+
+  assert store.file_age(path) == Ok(store.NotOlder)
+  assert store.file_age(support.fresh("none") <> "-missing.db")
+    == Ok(store.NotOlder)
+}
+
 /// A pending offer holds an identity too.
 pub fn offers_of_an_older_release_are_refused_test() {
   let #(opened, path) = open()

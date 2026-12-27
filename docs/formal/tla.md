@@ -407,7 +407,7 @@ mirrors, with its line. The tables below give the same map, against main at
   outcome being handled.
 - Each half of the closed-queue fix is necessary: ack-first alone loses a
   commit across a crash, and draining alone loops without acknowledging.
-- The outbox writes in `record_send` (`daemon/store.gleam:1604`) are not guarded
+- The outbox writes in `record_send` (`daemon/store.gleam:1679`) are not guarded
   by `status = 'queued'` (`MarkStored`, `MarkFailed` and `Reschedule` in
   `outbox.sql`). The claims are what keep two outcomes for one row from
   landing, so the store relies on `OneOwner`; the model writes the rows the

@@ -281,20 +281,38 @@ fn probe(config: Config) -> Result(Nil, StartError) {
     False -> Error(StateDirLocked)
 
     True -> {
-      use opened <- result.try(
-        store.open(database_path(config), config.suite)
+      use age <- result.try(
+        store.file_age(database_path(config))
         |> result.replace_error(StartupFailed),
       )
 
-      // The database is closed whatever the check says.
-      let checked = store.refuse_older_state(opened)
-      use _ <- result.try(
-        store.close(opened) |> result.replace_error(StartupFailed),
-      )
-
-      checked |> result.replace_error(StateFromOlderRelease)
+      // Asked before `open`, which migrates: a refused operator must be
+      // able to go back to the release that wrote the file.
+      case age {
+        store.OlderRelease -> Error(StateFromOlderRelease)
+        store.NotOlder -> open_and_check(config)
+      }
     }
   }
+}
+
+/// Opens the store, migrating it, and refuses it if it holds an older
+/// release's rows after all. `file_age` has read the same rows already, from
+/// their first bytes; this reads them again through the store's own
+/// decoders, as every later read will, so the two can't disagree unseen.
+fn open_and_check(config: Config) -> Result(Nil, StartError) {
+  use opened <- result.try(
+    store.open(database_path(config), config.suite)
+    |> result.replace_error(StartupFailed),
+  )
+
+  // The database is closed whatever the check says.
+  let checked = store.refuse_older_state(opened)
+  use _ <- result.try(
+    store.close(opened) |> result.replace_error(StartupFailed),
+  )
+
+  checked |> result.replace_error(StateFromOlderRelease)
 }
 
 /// A configured Tor binary must exist, because a sidecar that cannot be

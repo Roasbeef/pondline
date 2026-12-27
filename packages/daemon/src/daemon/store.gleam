@@ -669,6 +669,81 @@ pub fn refuse_older_state(store: Store) -> Result(Nil, Error) {
   }
 }
 
+/// What `file_age` found in a database file it has not opened as a store.
+pub type FileAge {
+  /// Some contact or pending offer was written by an older release, whose
+  /// snapshots this one cannot read. The daemon must not start on it.
+  OlderRelease
+
+  /// No row is from an older release: the file is this release's, is empty,
+  /// or does not exist yet. A newer schema is `open`'s to refuse.
+  NotOlder
+}
+
+/// Finds whether a database file holds contacts or pending offers that an
+/// older release wrote, before anything changes it. `refuse_older_state` asks the
+/// same of an open store, but `open` migrates first, and a file migrated
+/// past the schema of the release that wrote it can no longer be opened by
+/// that release. An operator who is refused should still be able to go back
+/// to it and keep their contacts, so a daemon asks this before it opens.
+///
+/// The connection is a plain one, with no pragmas and no migration, and it
+/// changes nothing in a file that exists (SQLite creates an empty one that
+/// does not). Both tables have held their snapshots in a `blob` column
+/// since the first schema, so one query serves every release. A file that
+/// does not exist yet, or has no schema, has nothing to refuse.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.file_age("/var/lib/pondline/daemon.db")
+/// // -> Ok(OlderRelease)
+/// ```
+pub fn file_age(path: String) -> Result(FileAge, Error) {
+  use connection <- result.try(sqlight.open(path) |> result.map_error(Sql))
+  let checked = older_rows(connection)
+  let closed = sqlight.close(connection) |> result.map_error(Sql)
+
+  // The connection is closed whatever the rows say.
+  use heads <- result.try(checked)
+  use Nil <- result.try(closed)
+
+  // One old row is enough: the release that wrote it wrote them all.
+  case list.any(heads, snapshot.is_older) {
+    True -> Ok(OlderRelease)
+    False -> Ok(NotOlder)
+  }
+}
+
+/// The first bytes of every stored snapshot, enough for `snapshot.is_older`,
+/// or none for a file with no schema yet.
+fn older_rows(connection: sqlight.Connection) -> Result(List(BitArray), Error) {
+  use versions <- result.try(
+    sqlight.query(
+      "PRAGMA user_version",
+      on: connection,
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+    |> result.map_error(Sql),
+  )
+
+  // Version 0 is a new or empty file, which has neither table.
+  case versions {
+    [0] | [] -> Ok([])
+
+    _ ->
+      sqlight.query(
+        "SELECT substr(blob, 1, 8) FROM relationships
+         UNION ALL SELECT substr(blob, 1, 8) FROM offers",
+        on: connection,
+        with: [],
+        expecting: decode.at([0], decode.bit_array),
+      )
+      |> result.map_error(Sql)
+  }
+}
+
 /// Closes the database.
 ///
 /// ## Examples
