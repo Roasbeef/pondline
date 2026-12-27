@@ -9,8 +9,10 @@
 ////
 //// The fakes are chosen to keep the properties the protocol relies on:
 ////
-//// - Agreement is commutative (XOR of two 32-byte values), and a public key
-////   equals its secret, so `x25519(a, b) == x25519(b, a)`.
+//// - Agreement is commutative (XOR of two values of the curve's size), and a
+////   public key equals its secret, so `agree(a, b) == agree(b, a)`. A pair
+////   whose XOR is zero fails, which stands in for a key the real curve
+////   refuses.
 //// - Every hash lane multiplies by an odd constant modulo 2^64, so changing
 ////   any single input byte changes every lane of the output. That is what
 ////   makes "any single corrupted byte is rejected" a deterministic property
@@ -97,7 +99,12 @@ fn build(draw: fn(Int) -> BitArray) -> Suite {
       let secret = draw(32)
       #(secret, secret)
     },
-    x25519: agree,
+    x25519: fn(secret, public) { agree(secret, public, 32) },
+    p521_keypair: fn() {
+      let secret = draw(66)
+      #(secret, secret)
+    },
+    p521_agree: fn(secret, public) { agree(secret, public, 66) },
     schnorr_keypair: fn() {
       let secret = draw(32)
       #(secret, secret)
@@ -231,8 +238,14 @@ fn is_zero(bytes: BitArray) -> Bool {
   }
 }
 
-fn agree(secret: BitArray, public: BitArray) -> Result(BitArray, Nil) {
-  case bit_array.byte_size(secret) == 32 && bit_array.byte_size(public) == 32 {
+fn agree(
+  secret: BitArray,
+  public: BitArray,
+  size: Int,
+) -> Result(BitArray, Nil) {
+  case
+    bit_array.byte_size(secret) == size && bit_array.byte_size(public) == size
+  {
     False -> Error(Nil)
     True ->
       case is_zero(xor(secret, public)) {

@@ -20,6 +20,10 @@ import primitives/internal/ffi_crypto
 /// The size of an X25519 public or secret key, and of its shared secret.
 pub const x25519_bytes = 32
 
+/// The size of a P-521 public key (packed) or secret key, and of its shared
+/// secret.
+pub const p521_bytes = 66
+
 /// The size of a Schnorr public key (BIP 340's x-only form) and of a secret
 /// key.
 pub const schnorr_key_bytes = 32
@@ -161,6 +165,48 @@ pub fn x25519_public(secret: BitArray) -> Result(BitArray, Nil) {
 /// ```
 pub fn x25519(secret: BitArray, public: BitArray) -> Result(BitArray, Nil) {
   ffi_crypto.x25519(secret, public)
+}
+
+/// A fresh P-521 key pair for key agreement, as `#(secret, public)`, the
+/// public key packed: the parity of y in the top bit, six zero bits, then
+/// the 521 bits of x (`docs/adr/022-p521-key-agreement.md`).
+///
+/// ## Examples
+///
+/// ```gleam
+/// let #(secret, public) = p521_keypair()
+/// p521_public(secret)
+/// // -> Ok(public)
+/// ```
+pub fn p521_keypair() -> #(BitArray, BitArray) {
+  ffi_crypto.p521_keypair()
+}
+
+/// The packed public key of a P-521 secret key; an error for a secret of
+/// the wrong size or a zero one.
+///
+/// ## Examples
+///
+/// ```gleam
+/// p521_public(<<1, 2, 3>>)
+/// // -> Error(Nil)
+/// ```
+pub fn p521_public(secret: BitArray) -> Result(BitArray, Nil) {
+  ffi_crypto.p521_public(secret)
+}
+
+/// The P-521 ECDH shared secret: the x coordinate of the shared point, 66
+/// bytes. An error for a wrong-sized input and for a public key that is no
+/// point of the curve or has a spare bit set.
+///
+/// ## Examples
+///
+/// ```gleam
+/// p521_agree(secret, <<1:528>>)
+/// // -> Error(Nil)
+/// ```
+pub fn p521_agree(secret: BitArray, public: BitArray) -> Result(BitArray, Nil) {
+  ffi_crypto.p521_agree(secret, public)
 }
 
 /// A fresh secp256k1 key pair for Schnorr signatures, as `#(secret, public)`.

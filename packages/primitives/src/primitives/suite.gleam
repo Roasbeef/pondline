@@ -28,6 +28,8 @@ pub fn suite() -> Suite {
     constant_time_equal: primitives.constant_time_equal,
     x25519_keypair: primitives.x25519_keypair,
     x25519: primitives.x25519,
+    p521_keypair: primitives.p521_keypair,
+    p521_agree: primitives.p521_agree,
     schnorr_keypair: primitives.schnorr_keypair,
     schnorr_sign: primitives.schnorr_sign,
     schnorr_verify: primitives.schnorr_verify,

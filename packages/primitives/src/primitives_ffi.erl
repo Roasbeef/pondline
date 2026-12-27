@@ -14,6 +14,7 @@
 -export([random_bytes/1,
          sha256/1, sha512/1, hmac_sha256/2, equal/2,
          x25519_keypair/0, x25519_public/1, x25519/2,
+         p521_keypair/0, p521_public/1, p521_agree/2,
          schnorr_public/1, schnorr_sign/3, schnorr_verify/3,
          mlkem1024_keypair/0, mlkem1024_encapsulate/1, mlkem1024_decapsulate/2,
          mldsa65_keypair/0, mldsa65_sign/2, mldsa65_verify/3,
@@ -59,6 +60,41 @@ x25519_public(_) -> {error, nil}.
 x25519(Secret, Public) when byte_size(Secret) =:= 32, byte_size(Public) =:= 32 ->
     ?GUARD(crypto:compute_key(ecdh, Public, Secret, x25519));
 x25519(_, _) -> {error, nil}.
+
+%% ECDH over P-521 (NIST SP 800-56A, the x coordinate alone). A public key
+%% crosses this boundary in the packed form of libp521 and ADR-020: 66
+%% bytes, big-endian, the parity of y in the top bit, six zero bits, then
+%% the 521 bits of x. OTP speaks SEC1, so pack and unpack translate, and
+%% nothing above this file sees a SEC1 point.
+p521_keypair() ->
+    {Public, Secret} = crypto:generate_key(ecdh, secp521r1),
+    {ok, Packed} = p521_pack(Public),
+    {Secret, Packed}.
+
+%% OTP answers the point at infinity, in one byte, for a zero secret.
+%% p521_pack/1 has no clause for it, so a zero secret is an error here.
+p521_public(Secret) when byte_size(Secret) =:= 66 ->
+    try crypto:generate_key(ecdh, secp521r1, Secret) of
+        {Public, _} -> p521_pack(Public)
+    catch _:_ -> {error, nil}
+    end;
+p521_public(_) -> {error, nil}.
+
+%% The head refuses a nonzero spare bit, so one point has one encoding.
+%% OpenSSL then refuses an x at or above the field prime and an x that is on
+%% no point of the curve. The group has prime order, so no public key that
+%% passes can give a predictable result.
+p521_agree(Secret, <<Parity:1, 0:6, X:521/bitstring>>)
+  when byte_size(Secret) =:= 66 ->
+    Point = <<(2 + Parity), 0:7, X/bitstring>>,
+    ?GUARD(crypto:compute_key(ecdh, Point, Secret, secp521r1));
+p521_agree(_, _) -> {error, nil}.
+
+%% From OTP's uncompressed SEC1 point. The seven leading bits of x are zero
+%% for every field element, and the last bit of y is its parity.
+p521_pack(<<4, 0:7, X:521/bitstring, _:527, Parity:1>>) ->
+    {ok, <<Parity:1, 0:6, X/bitstring>>};
+p521_pack(_) -> {error, nil}.
 
 %% BIP 340 Schnorr over secp256k1. The NIF checks every size and value and
 %% answers {ok, Bytes}, {error, nil} or a boolean by itself. The catch is for
