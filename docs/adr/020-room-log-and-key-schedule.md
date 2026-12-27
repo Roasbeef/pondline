@@ -51,11 +51,13 @@ with both private halves. Rooms use no Curve25519.
 P-521 is chosen over secp256k1 for the classical half because libp521 already
 proves its Schnorr unforgeable in VCVio, reducing to discrete log at the wire
 encoding, and because its strength (about 2^256 classically) is close to
-ML-DSA-65's. Both depend on a native P-521 implementation landing in
-Pondline's crypto module (ADR-002, as amended by the work that removes
-Ed25519). If secp256k1 lands first and rooms are wanted before P-521, the
-suite can be secp256k1 Schnorr (BIP 340) and ECDH instead. That is a second
-suite with its own labels, not a mix of the two. The sizes below assume P-521.
+ML-DSA-65's. P-521 ECDH is already Pondline's pairwise key agreement, through
+OTP's `crypto` (ADR-022), and rooms use it unchanged. P-521 Schnorr is not
+built yet: pairwise identities sign with secp256k1 Schnorr through
+libsecp256k1 (ADR-021), and moving them to P-521 is that record's next step.
+If rooms are wanted before P-521 Schnorr exists, their signature can be
+secp256k1 Schnorr (BIP 340) instead. That is a second suite with its own
+labels, not a mix of the two. The sizes below assume P-521.
 
 ### Entries
 
@@ -110,12 +112,12 @@ mailbox's slots.
 
 ### Seal
 
-A box is sealed to a member's sealing key `(P, ek)` like an intro request
-(crypto profile §13), with P-521 in place of X25519:
+A box is sealed to a member's sealing key `(P, ek)` the way an intro request
+is sealed (crypto profile §13), which is P-521 since ADR-022:
 
 ```text
 e, E          = a fresh P-521 key pair; E packed, 66 bytes
-ss_p          = ECDH(e, P)                         66 bytes, parity kept
+ss_p          = P-521 ECDH(e, P)                   66 bytes, x alone (ADR-022)
 (ct_m, ss_m)  = ML-KEM-1024.Encaps(ek)
 context       = room || epoch (u64) || recipient's number (u32)
 PRK           = HKDF-Extract(salt = "Pondline_RoomSeal_v1",
@@ -124,10 +126,11 @@ key, nonce    = HKDF-Expand(PRK, "Pondline_RoomSealKey_v1", 44)
 box           = E || ct_m || ChaCha20-Poly1305(key, nonce, aad = context, plaintext)
 ```
 
-libp521's ECDH keeps the parity of y in the shared point. With x alone, anyone
-could negate a peer's key and leave the secret as it was. The context binds a
-box to one recipient in one epoch, so a box cannot be replayed into another
-member's slot or another change.
+The shared secret is the x coordinate alone, as in ADR-022, so a key and its
+negation agree alike. That gives no confusion here, because `E` and
+`SHA-256(P || ek)` enter the extract with their parity bits, so a flipped key
+derives another key. The context binds a box to one recipient in one epoch,
+so a box cannot be replayed into another member's slot or another change.
 
 A box for an ordinary member holds the 32-byte commit secret and is 1682
 bytes. A box for an admin also holds the 32-byte admin secret and is 1714
@@ -254,7 +257,8 @@ roster, that it adds the newcomer, and that its hash is the head. From then
 on it replays the log like anyone else. It trusts the roster from the admin
 it paired with, because it cannot replay history it was never given keys
 for. The welcome is protected by the room seal, not by the pairing's ratchet,
-so its secrecy does not rest on X25519.
+so its secrecy rests on the room's keys alone and not on the state of the
+pairing.
 
 At 150 members a roster is about 550 KB, more than one message holds. A
 welcome is therefore sent as up to `max_welcome_parts` messages of at most
@@ -320,8 +324,9 @@ The full comparison is in the design note for rooms. In short:
   none has hybrid signatures. A flat schedule is also far easier to prove.
   The closest published design is Chained CmPKE (ePrint 2021/1407).
 - **Not keys over today's pairings.** That is less code, but healing would
-  rest on the Double Ratchet's X25519 steps alone, and a proof would have to
-  cover the whole ratchet first.
+  rest on the Double Ratchet's DH steps, which are classical P-521 alone
+  (ADR-022) with no post-quantum half, and a proof would have to cover the
+  whole ratchet first.
 - **Shared credentials** hide which member posts from the host. The cost is
   that the host cannot tell who is flooding. Members can, from the signatures,
   and an admin removes the flooder.
@@ -399,8 +404,9 @@ The limits are stated so that they are not forgotten:
   rate limit and tests, and a P and TLA+ model of the CAS and epoch rules.
 - `core` gains `room`: the pure `step` and `replay` that `Room.lean`
   specifies, checked against vectors that the Lean build generates.
-- Rooms depend on a native P-521 Schnorr and ECDH. Until that exists, rooms
-  can't be built on this suite.
+- Rooms depend on P-521 Schnorr, which ADR-021 has not built yet. The ECDH
+  half already exists (ADR-022). Until P-521 Schnorr exists, rooms can't be
+  built on this suite.
 - A member offline for longer than the retention gets `Gap` and has to be
   added again. Rooms are for work that keeps going, not for long silences.
 - Near 150 members, a change can add only two or three members.
