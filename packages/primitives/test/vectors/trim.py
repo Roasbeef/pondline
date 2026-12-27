@@ -69,6 +69,17 @@ def wycheproof(repo: Path, name: str, inline: list[str]) -> dict:
     }
 
 
+def p521_ecdh(repo: Path) -> dict:
+    """The P-521 ECDH file whose public keys are SEC1 points. 530 of its 661
+    cases are one category, edge cases of the doubling, so that one is cut to
+    its first 60. Every other category is shorter and is kept whole."""
+    content = wycheproof(repo, "ecdh_secp521r1_ecpoint", ["curve"])
+    content["tests"] = take_per_category(
+        content["tests"], lambda t: (t["result"], *t["flags"]), 60
+    )
+    return content
+
+
 def bip340(repo: Path) -> dict:
     """Every row of BIP 340's CSV. A row with no secret key is for
     verification alone, and its empty fields are left out."""
@@ -215,6 +226,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     files = {
         "wycheproof_x25519.json": wycheproof(wyche, "x25519", ["curve"]),
+        "wycheproof_ecdh_p521.json": p521_ecdh(wyche),
         "wycheproof_ed25519.json": wycheproof(wyche, "ed25519", ["publicKey"]),
         "wycheproof_chacha20_poly1305.json": wycheproof(
             wyche, "chacha20_poly1305", ["keySize", "ivSize", "tagSize"]
