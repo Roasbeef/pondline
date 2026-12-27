@@ -88,13 +88,50 @@ def tamper (f : Entry → Entry) : List Signed → List Signed
 #guard refusal (write 1 5 (.change [2] [] []) opened) = some .notAdmin
 #guard refusal (write 0 1 (.change [7] [] []) opened) = some .unknownMember
 #guard refusal (write 0 1 (.change [0] [] []) opened) = some .removedSelf
-#guard refusal (write 0 1 (.change [] (List.replicate 148 (newcomer 3)) []) opened) = some .roomFull
+#guard refusal (write 0 1 (.change [] (List.replicate 148 (newcomer 3)) []) opened) = some .tooLarge
 #guard refusal (write 1 5 (.refresh (key sealingBytes 5)) opened) = some .sameKey
 #guard refusal (write 2 6 (.post []) closed) = some .unknownAuthor
+
+-- A full room cannot be built in one entry any more, since 148 newcomers do
+-- not fit one sealed entry, so `roomFull` is shown on a state directly: a
+-- room of 149 that tries to take two more.
+#guard (match act ⟨[], 0, 0, [], 149, (List.range 149).map fun n => ⟨n, .admin, [], []⟩⟩
+    ⟨0, .admin, [], []⟩ (.change [] [newcomer 3, newcomer 4] []) with
+  | .error why => some why | .ok _ => none) = some .roomFull
 
 -- `outOfNumbers` needs 2^32 newcomers, so it is shown on a state directly.
 #guard (match act ⟨[], 0, 0, [], 256 ^ 4, [⟨0, .admin, [], []⟩]⟩ ⟨0, .admin, [], []⟩
     (.change [] [newcomer 3] []) with | .error why => some why | .ok _ => none) = some .outOfNumbers
+
+/-! Skipping. A member runs the log it fetched and skips what it refuses;
+the state is the one a log without the junk would give. -/
+
+/-- The state the founder starts from. -/
+def founded : State := match start toy setup with
+  | .ok s => s
+  | .error _ => ⟨[], 0, 0, [], 0, []⟩
+
+/-- `opened` with two pieces of junk stored in between: a forged post and a
+post that names the wrong head. -/
+def noisy : List Signed :=
+  match opened with
+  | post :: change :: [] =>
+    post :: { post with signature := [6] } :: change ::
+      [{ change with entry := { change.entry with previous := key 32 0 } }]
+  | _ => []
+
+#guard (run toy founded noisy).2.length = 2
+#guard some (run toy founded noisy).1 = outcome (replay toy setup opened)
+#guard refusal noisy = some .wrongPrevious
+
+/-- Joining from a state. A newcomer given the state after `opened` and then
+the rest of `closed` reaches what the founder does. -/
+def joined : Option State :=
+  match outcome (replay toy setup opened) with
+  | some s => outcome (replayFrom toy s (closed.take 2))
+  | none => none
+
+#guard joined = outcome (replay toy setup closed)
 
 /-! A split view. With a hash that collides, two logs can share a log hash,
 and `collide` finds the inputs that did it. -/

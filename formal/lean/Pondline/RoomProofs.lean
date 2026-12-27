@@ -181,6 +181,8 @@ theorem step_ok {p : Primitives} {s t : State} {x : Signed} (h : step p s x = .o
   rename_i h1
   split at h
   · cases h
+  split at h
+  · cases h
   rename_i h2
   split at h
   · cases h
@@ -321,6 +323,117 @@ theorem agree_or_collide (p : Primitives) (a b : Setup) :
         exact .inl ⟨r, by simp [e, m], step_entry e hs ht⟩
       · exact .inr ⟨u, v, by simpa [collide, h] using c, r⟩
     · exact .inr ⟨_, _, by simp [collide, h], h, heads⟩
+
+/-! ## Joining from a state, and skipping what is refused -/
+
+theorem replayFrom_cons {p : Primitives} {s₀ : State} {x : Signed} {older : List Signed}
+    {t : State} (h : replayFrom p s₀ (x :: older) = .ok t) :
+    ∃ s, replayFrom p s₀ older = .ok s ∧ step p s x = .ok t := by
+  rw [replayFrom] at h
+  split at h
+  · cases h
+  · rename_i s hs; exact ⟨s, hs, h⟩
+
+/-- An accepted entry moves the position by one. -/
+theorem step_position {p : Primitives} {s t : State} {x : Signed} (h : step p s x = .ok t) :
+    t.position = s.position + 1 := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ := step_ok h
+  rfl
+
+/-- The position counts the accepted entries. -/
+theorem replayFrom_position {p : Primitives} {s₀ : State} :
+    ∀ {l : List Signed} {s : State}, replayFrom p s₀ l = .ok s → s.position = s₀.position + l.length
+  | [], s, h => by cases h; rfl
+  | x :: l, t, h => by
+    obtain ⟨s, hs, h⟩ := replayFrom_cons h
+    rw [step_position h, replayFrom_position hs]
+    simp only [List.length_cons]
+    omega
+
+/-- The founder's replay is a replay from the state `start` gives. -/
+theorem replay_eq_from {p : Primitives} {a : Setup} {s₀ : State} (h : start p a = .ok s₀) :
+    ∀ l : List Signed, replay p a l = replayFrom p s₀ l
+  | [] => by simp [replay, replayFrom, h]
+  | x :: l => by simp only [replay, replayFrom, replay_eq_from h l]
+
+/-- **Skipping reduces to the strict log.** The entries `run` accepts are a
+sublog of what was fetched, and replaying them strictly gives `run`'s state.
+So every theorem about accepted logs holds of what a member runs. -/
+theorem run_accepted (p : Primitives) (s₀ : State) :
+    ∀ l : List Signed,
+      replayFrom p s₀ (run p s₀ l).2 = .ok (run p s₀ l).1 ∧ (run p s₀ l).2.Sublist l
+  | [] => ⟨rfl, List.Sublist.slnil⟩
+  | x :: older => by
+    obtain ⟨ih, sub⟩ := run_accepted p s₀ older
+    simp only [run]
+    split
+    · rename_i t ht
+      refine ⟨?_, sub.cons_cons x⟩
+      simp [replayFrom, ih, ht]
+    · exact ⟨ih, sub.cons x⟩
+
+/-- **Agreement from a state.** Two members who start from one state, as a
+newcomer and an old member do from the state a welcome carries, and who
+reach the same log hash at the same position hold the same entries and the
+same state, or `collideFrom` returns two different inputs with one hash.
+
+The position is needed: from a state whose head has no known preimage, a log
+one entry longer could end at the starting hash itself. Members can compare
+positions, since every entry carries one. -/
+theorem agree_or_collide_from (p : Primitives) (s₀ : State) :
+    ∀ (l l' : List Signed) (s t : State), replayFrom p s₀ l = .ok s →
+      replayFrom p s₀ l' = .ok t → s.head = t.head → s.position = t.position →
+      (l.map Signed.entry = l'.map Signed.entry ∧ s = t) ∨
+        ∃ x y, collideFrom (l.map Signed.entry) (l'.map Signed.entry) = some (x, y) ∧
+          x ≠ y ∧ p.hash x = p.hash y
+  | [], [], s, t, hs, ht, _, _ => by
+    cases hs; cases ht
+    exact .inl ⟨rfl, rfl⟩
+  | [], y :: l', s, t, hs, ht, _, pos => by
+    have a := replayFrom_position hs
+    have b := replayFrom_position ht
+    simp only [List.length_nil, List.length_cons] at a b
+    omega
+  | x :: l, [], s, t, hs, ht, _, pos => by
+    have a := replayFrom_position hs
+    have b := replayFrom_position ht
+    simp only [List.length_nil, List.length_cons] at a b
+    omega
+  | x :: l, y :: l', s, t, hs, ht, same, pos => by
+    obtain ⟨s', rs, hs⟩ := replayFrom_cons hs
+    obtain ⟨t', rt, ht⟩ := replayFrom_cons ht
+    have ps := step_position hs
+    have pt := step_position ht
+    obtain ⟨okx, _, _, px, _, _, _, _, _, _, es⟩ := step_ok hs
+    obtain ⟨oky, _, _, py, _, _, _, _, _, _, et⟩ := step_ok ht
+    have heads : p.hash x.entry.hashed = p.hash y.entry.hashed := by
+      rw [es, et] at same; exact same
+    by_cases h : x.entry.hashed = y.entry.hashed
+    · have e := Entry.hashed_injective okx oky h
+      have prior : s'.head = t'.head := by rw [← px, ← py, e]
+      have prior_pos : s'.position = t'.position := by omega
+      rcases agree_or_collide_from p s₀ l l' s' t' rs rt prior prior_pos with ⟨m, q⟩ | ⟨u, v, c, r⟩
+      · subst q
+        exact .inl ⟨by simp [e, m], step_entry e hs ht⟩
+      · exact .inr ⟨u, v, by simpa [collideFrom, h] using c, r⟩
+    · exact .inr ⟨_, _, by simp [collideFrom, h], h, heads⟩
+
+/-- **Agreement for what members run.** Two members who found rooms from
+setups, run the logs they fetched, skipping what they refuse, and hold the
+same log hash: their setups, the entries they accepted and their states are
+the same, or `collide` names a collision among the accepted entries. -/
+theorem agree_or_collide_run (p : Primitives) {a b : Setup} {s₀ t₀ : State}
+    (ha : start p a = .ok s₀) (hb : start p b = .ok t₀) (l l' : List Signed)
+    (same : (run p s₀ l).1.head = (run p t₀ l').1.head) :
+    (a = b ∧ (run p s₀ l).2.map Signed.entry = (run p t₀ l').2.map Signed.entry ∧
+        (run p s₀ l).1 = (run p t₀ l').1) ∨
+      ∃ x y, collide a b ((run p s₀ l).2.map Signed.entry)
+          ((run p t₀ l').2.map Signed.entry) = some (x, y) ∧ x ≠ y ∧ p.hash x = p.hash y := by
+  have rs := (run_accepted p s₀ l).1
+  have rt := (run_accepted p t₀ l').1
+  rw [← replay_eq_from ha] at rs
+  rw [← replay_eq_from hb] at rt
+  exact agree_or_collide p a b _ _ _ _ rs rt same
 
 /-! ## The roster -/
 
@@ -502,5 +615,43 @@ theorem gone_stays_gone {p : Primitives} {s t : State} {x : Signed} {n : Nat} (h
     have := hg.2 m' hm'
     split <;> exact this
   | post content => rw [hb] at ha; simp only [act] at ha; cases ha; exact hg
+
+/-! ## The roster under skipping -/
+
+/-- One accepted entry keeps the roster sound. -/
+theorem step_sound {p : Primitives} {s t : State} {x : Signed} (hs : Sound s)
+    (h : step p s x = .ok t) : Sound t := by
+  obtain ⟨_, _, _, _, _, author, u, hf, _, ha, rfl⟩ := step_ok h
+  have := act_sound hs (find_some hf).1 ha
+  exact ⟨this.distinct, this.fresh, this.governed, this.small⟩
+
+/-- **What a member runs stays sound.** From a sound state, a joining
+newcomer's included, skipping junk never leaves an unsound roster. -/
+theorem run_sound {p : Primitives} {s₀ : State} (hs : Sound s₀) :
+    ∀ l : List Signed, Sound (run p s₀ l).1
+  | [] => hs
+  | x :: older => by
+    simp only [run]
+    split
+    · rename_i t ht; exact step_sound (run_sound hs older) ht
+    · exact run_sound hs older
+
+/-- **Gone stays gone under skipping.** A number that is gone stays gone
+whatever a member runs, and no entry it accepts is credited to it. -/
+theorem run_gone {p : Primitives} {s₀ : State} {n : Nat} (hg : Gone s₀ n) :
+    ∀ l : List Signed, Gone (run p s₀ l).1 n ∧ ∀ x ∈ (run p s₀ l).2, x.entry.author ≠ n
+  | [] => ⟨hg, by simp [run]⟩
+  | x :: older => by
+    obtain ⟨g, a⟩ := run_gone hg older
+    simp only [run]
+    split
+    · rename_i t ht
+      obtain ⟨g', ax⟩ := gone_stays_gone g ht
+      refine ⟨g', ?_⟩
+      intro y hy
+      rcases List.mem_cons.1 hy with rfl | hy
+      · exact ax
+      · exact a y hy
+    · exact ⟨g, a⟩
 
 end Pondline.Room

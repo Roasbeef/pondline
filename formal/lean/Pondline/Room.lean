@@ -46,6 +46,15 @@ def maxContentBytes : Nat := 65536
 /-- `limits.max_ciphertext_bytes`, which also bounds the boxes inside. -/
 def maxBoxesBytes : Nat := 262144
 
+/-- `limits.max_ciphertext_bytes` again, as the bound on a whole sealed entry:
+what the mailbox stores must fit its largest bucket. -/
+def maxSealedBytes : Nat := 262144
+
+/-- What the seal adds around a signed entry (ADR-020, "What the mailbox
+stores"): the epoch (8), the sender data's nonce, plaintext and tag
+(12 + 8 + 16), the entry's own tag (16), and the padding's length (4). -/
+def sealOverhead : Nat := 64
+
 /-! ## Entries -/
 
 /-- Whether a member may change the membership. -/
@@ -202,6 +211,16 @@ def Entry.hashed (e : Entry) : Bytes := chainLabel ++ e.bytes
 /-- What the author signs. -/
 def Entry.signed (e : Entry) : Bytes := entryLabel ++ e.bytes
 
+/-- The plaintext the seal encrypts: the entry's bytes, then the signature. -/
+def Signed.wire (x : Signed) : Bytes := encodeRecords [(0, x.entry.bytes), (2, x.signature)]
+
+/-- Whether the sealed entry fits one stored message. Only the length matters,
+so this is decided on the opened entry, the same way by every member. -/
+def Signed.Fits (x : Signed) : Prop := x.wire.length + sealOverhead ≤ maxSealedBytes
+
+instance (x : Signed) : Decidable x.Fits :=
+  inferInstanceAs (Decidable (_ ≤ _))
+
 /-! ## State -/
 
 structure Member where
@@ -239,6 +258,9 @@ inductive Refusal where
   | roomFull
   | outOfNumbers
   | sameKey
+  /-- The entry and its signature, once sealed, would not fit one stored
+  message. `Entry.Ok` bounds the boxes alone; this bounds everything. -/
+  | tooLarge
   deriving DecidableEq, Repr
 
 /-- The hash and the signature check the room runs on. -/
@@ -279,6 +301,7 @@ def act (s : State) (author : Member) : Body → Except Refusal State
 /-- Accepts or refuses the next entry. -/
 def step (p : Primitives) (s : State) (x : Signed) : Except Refusal State :=
   if ¬ x.entry.Ok then .error .malformed
+  else if ¬ x.Fits then .error .tooLarge
   else if x.entry.room ≠ s.room then .error .wrongRoom
   else if x.entry.position ≠ s.position then .error .wrongPosition
   else if x.entry.previous ≠ s.head then .error .wrongPrevious
@@ -307,6 +330,31 @@ def replay (p : Primitives) (setup : Setup) : List Signed → Except Refusal Sta
     | .error why => .error why
     | .ok s => step p s x
 
+/-- The state after entries accepted one by one from a state, **newest
+first**. A newcomer starts here from the state its welcome carries
+(ADR-020, "Joining"); `replay` is the founder's case. -/
+def replayFrom (p : Primitives) (s₀ : State) : List Signed → Except Refusal State
+  | [] => .ok s₀
+  | x :: older =>
+    match replayFrom p s₀ older with
+    | .error why => .error why
+    | .ok s => step p s x
+
+/-- What a member actually runs over the log it fetched, newest first: an entry
+it refuses is skipped and the state stays as it was (ADR-020, "A refused entry
+is skipped"). Returns the state and the entries it accepted, newest first.
+
+Refusal is a function of the state and the entry alone, so members who see
+the same log skip the same entries. The proofs about a strict log carry over,
+because the accepted entries form one (`RoomProofs.run_accepted`). -/
+def run (p : Primitives) (s₀ : State) : List Signed → State × List Signed
+  | [] => (s₀, [])
+  | x :: older =>
+    let prior := run p s₀ older
+    match step p prior.1 x with
+    | .ok t => (t, x :: prior.2)
+    | .error _ => prior
+
 /-- The entries of an accepted log whose author held this signing key when it
 wrote them, newest first. A log that is refused has none. -/
 def writtenBy (p : Primitives) (key : Bytes) (setup : Setup) : List Signed → List Signed
@@ -329,5 +377,14 @@ def collide (a b : Setup) : List Entry → List Entry → Option (Bytes × Bytes
   | x :: _, [] => some (x.hashed, b.hashed)
   | x :: older, y :: older' =>
     if x.hashed = y.hashed then collide a b older older' else some (x.hashed, y.hashed)
+
+/-- `collide` for two members who started from one state and accepted the same
+number of entries since: the first place, newest first, where the inputs
+differ. There is no setup to fall back on, and equal lengths make none
+needed. -/
+def collideFrom : List Entry → List Entry → Option (Bytes × Bytes)
+  | x :: older, y :: older' =>
+    if x.hashed = y.hashed then collideFrom older older' else some (x.hashed, y.hashed)
+  | _, _ => none
 
 end Pondline.Room
