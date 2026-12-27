@@ -10,3 +10,7 @@ import Pondline.Nameplate
 import Pondline.PairingCode
 import Pondline.PakeCommon
 import Pondline.Elligator2
+import Pondline.Room
+import Pondline.RoomProofs
+import Pondline.RoomExamples
+import Pondline.RoomKeys

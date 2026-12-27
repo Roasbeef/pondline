@@ -1,6 +1,7 @@
 # Lean proofs for the pure core
 
-`formal/lean` holds Lean 4 proofs about pure parts of `packages/core`: the
+`formal/lean` holds Lean 4 proofs about pure parts of `packages/core`, and the specification of
+rooms, which `core` does not have yet: the
 TLV codec, the padding buckets, the retention deadlines a sender offers, the
 retransmit schedule, and the arithmetic of spoken pairing codes (ADR-016):
 Kemeleon, the nameplate's spelling, the word indices `generate` draws, the
@@ -28,6 +29,10 @@ Gleam changes need the Lean side updated.
 | `formal/lean/Pondline/PairingCode.lean` | `pairing_code.generate`'s `read_indices`: no modulo bias. |
 | `formal/lean/Pondline/PakeCommon.lean` | `pake_common.lv_encode`, `encode_public_context`, `rendezvous.public_context`: one parse. |
 | `formal/lean/Pondline/Elligator2.lean` | `elligator2.map_to_curve` and the u-coordinate conversions: reduced output, evenness. |
+| `formal/lean/Pondline/Room.lean` | The room specification: entries, their bytes, `step` and `replay`. Written ahead of any Gleam. |
+| `formal/lean/Pondline/RoomProofs.lean` | One spelling per entry, attribution, agreement on a head hash, roster invariants. |
+| `formal/lean/Pondline/RoomExamples.lean` | A small room replayed with `#guard`: every refusal, and a forced collision. |
+| `formal/lean/Pondline/RoomKeys.lean` | A symbolic model of the epoch key schedule: which leaks expose which epochs. |
 | `formal/lean/GenVectors.lean` | The vector generator; its header documents the line format. |
 | `formal/lean/Axioms.lean` | `#print axioms` for every main theorem. |
 | `formal/lean/check.sh` | The gate. |
@@ -308,6 +313,51 @@ transcription agreeing with the Gleam on those inputs.
 `Classical.choice` for every theorem, and no axioms for those decided on
 constants.
 
+### Rooms (a specification, not yet code)
+
+The files above transcribe Gleam that exists. `Room.lean` runs the other
+way: it specifies a room's log before `core` has one, so that the Gleam
+module can be written against it and checked by vectors later, the way the
+others are. A room is an append-only log of signed entries that the mailbox
+hosts and cannot read; this specification covers what a member does with
+entries after opening them. The hash and the signature check are parameters
+(`Primitives`), so every theorem holds for any choice of them, and
+`formal/lean-vcv` (`docs/formal/lean-vcv.md`) supplies the games that say
+when the choice matters.
+
+- **One spelling per entry.** `Entry.bytes_injective`: two well-formed
+  entries with the same TLV bytes are equal. `Entry.hashed_injective`,
+  `Entry.signed_injective` and `Setup.hashed_injective` carry that through
+  the domain-separation labels, and `Setup.hashed_ne_entry` keeps a room's
+  founding hash from ever equalling an entry's. The signature is outside
+  the hashed bytes, and the hash is over the opened entry, because
+  ChaCha20-Poly1305 does not commit to its key.
+- **Attribution.** `verified_of_writtenBy`: every entry `writtenBy` credits to
+  a key, in a log `replay` accepted, carries a signature that verifies under
+  that key over that entry's bytes. `mem_writtenBy` is the converse: nothing
+  that key wrote is missed. With the hybrid bound in `lean-vcv`, a forged
+  post needs both signature schemes broken.
+- **A head hash fixes the history.** `agree_or_collide`: if two members
+  replay logs, each from its own setup, and reach the same head hash, then
+  the setups, the entries and the resulting states (roster included) are
+  equal, or `collide` returns two different byte strings with the same
+  hash. Agreeing on 32 bytes is agreeing on the room, unless the hash is
+  broken, and the proof names the collision.
+- **The roster stays sound.** `replay_sound`: member numbers are distinct and
+  below `next`, there is at least one admin, and the roster holds at most
+  150. `removed_is_gone` and `gone_stays_gone`: a removed number is never in
+  the roster again, since newcomers get fresh numbers.
+
+`RoomKeys.lean` is a separate, symbolic check of the epoch key schedule
+`E(e+1) = KDF(E(e), s(e+1))`, where cryptography is perfect and the only
+question is which stolen keys expose which epochs. `forward_secrecy`, `heals`,
+`stays_healed` and `removed` are the design's claims; `one_stale_key_blocks_healing`
+and `leaked_newcomer_key` are its limits, stated so they cannot be forgotten.
+It is a check of the design, not a security proof.
+
+None of this is tied to Gleam yet, since there is no Gleam: no vectors are
+generated for rooms.
+
 ## The transcription gap, and how the vectors close it
 
 The proofs are about Lean definitions. A transcription error, or a later Gleam
@@ -525,6 +575,13 @@ list.
   not transcribed; the index vectors reach them only through `generate`'s
   password and `index_of`. `encode_public_context`'s four-byte bound is
   proved but not exercised, since no vector can be 2^32 bytes.
+- Rooms are specified, not implemented: when `core` gains a room module,
+  `Room.lean` needs vectors like the others, and every name and byte layout
+  in it is a draft until then. The hash and the signature are abstract here;
+  the games live in `formal/lean-vcv`.
+- The project builds on 4.34.1 only. Under 4.36, VCVio's toolchain,
+  `TlvDecode.lean` leaves goals about `mergeSort`'s length unsolved, so
+  `formal/lean-vcv` shares the five modules that do build.
 - Clock behaviour (a clock that jumps backwards between copies) is outside
   the model: `copy_first_offer_is_expiry` assumes `copy ≥ stored + window` on
   the sender's clock.
