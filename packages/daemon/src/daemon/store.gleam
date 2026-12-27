@@ -184,6 +184,11 @@ pub type Error {
   /// The file was written by a newer build than this one.
   FutureSchema(found: Int, supported: Int)
 
+  /// A stored relationship or offer was written by an older release, whose
+  /// identities this one cannot verify (ADR-021). The row is not damaged,
+  /// and no migration can carry it over: the contacts must pair again.
+  OlderState
+
   /// A stored value does not decode as what its column promises, or a
   /// commit was asked to write something its rows cannot hold.
   Corrupt(detail: String)
@@ -637,6 +642,30 @@ pub fn open_with(
       let _ = sqlight.close(connection)
       Error(error)
     }
+  }
+}
+
+/// Refuses a database whose contacts or pending offers an older release
+/// wrote. A daemon asks before it starts: running on such a database, it
+/// could pair anew but would answer every request about an old contact with
+/// a storage error. Any other bad row is left for the read that needs it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.refuse_older_state(store)
+/// // -> Error(OlderState)
+/// ```
+pub fn refuse_older_state(store: Store) -> Result(Nil, Error) {
+  // Every offer that could still be redeemed has a deadline before the
+  // largest integer SQLite holds.
+  let pending = expirable_offers(store, Instant(9_223_372_036_854_775_807))
+
+  // Either table is enough to refuse: a pending offer carries the same
+  // identities a contact does.
+  case contacts(store), pending {
+    Error(OlderState), _ | _, Error(OlderState) -> Error(OlderState)
+    _, _ -> Ok(Nil)
   }
 }
 
@@ -3526,7 +3555,7 @@ fn contact_record(
 
   use relationship <- result.try(
     snapshot.decode_relationship(store.suite, blob)
-    |> result.map_error(fn(_) { corrupt("relationships") }),
+    |> result.map_error(fn(_) { unreadable(blob, "relationships") }),
   )
 
   Ok(ContactRecord(version:, description:, relationship:))
@@ -3541,7 +3570,7 @@ fn offer_record(
 
   use offer <- result.try(
     snapshot.decode_offer(store.suite, blob)
-    |> result.map_error(fn(_) { corrupt("offers") }),
+    |> result.map_error(fn(_) { unreadable(blob, "offers") }),
   )
 
   Ok(OfferRecord(version:, description:, offer:))
@@ -3686,6 +3715,15 @@ fn parse_incident_kind(name: String) -> Result(IncidentKind, Error) {
 
 fn corrupt(table: String) -> Error {
   Corrupt("a row of " <> table <> " does not decode")
+}
+
+/// Why a snapshot blob of `table` did not decode: an older release wrote it,
+/// or it is damaged.
+fn unreadable(blob: BitArray, table: String) -> Error {
+  case snapshot.is_older(blob) {
+    True -> OlderState
+    False -> corrupt(table)
+  }
 }
 
 /// The `phase` column of a relationship.
