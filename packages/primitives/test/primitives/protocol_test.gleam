@@ -8,8 +8,8 @@
 //// uncommitted decrypt leaves the old state able to decrypt again.
 
 import core/crypto/error.{
-  AuthenticationFailed, BadSignature, MessageKeyUnavailable, SkipLimitExceeded,
-  UnknownBundle,
+  AuthenticationFailed, BadSignature, Malformed, MessageKeyUnavailable,
+  SkipLimitExceeded, UnknownBundle,
 }
 import core/crypto/identity
 import core/crypto/keys
@@ -379,6 +379,23 @@ pub fn a_bad_signed_prekey_signature_is_rejected_test() {
     == Error(BadSignature("signed prekey"))
 }
 
+/// Version 1 signed with Ed25519 (ADR-021). A peer that still speaks it is
+/// refused by its version, before any signature is checked, so an old
+/// release never looks like an attacker.
+pub fn the_ed25519_handshake_is_refused_by_its_version_test() {
+  let s = suite.suite()
+  let done = handshake()
+  let older = fn(encoded: BitArray) {
+    let assert <<2, rest:bits>> = encoded
+    <<1, rest:bits>>
+  }
+
+  let assert Error(Malformed(_)) =
+    pqxdh.decode_bundle(s, older(pqxdh.encode_bundle(done.prekeys.bundle)))
+  let assert Error(Malformed(_)) =
+    pqxdh.decode_initial(s, older(pqxdh.encode_initial(done.initial)))
+}
+
 pub fn a_bad_post_quantum_prekey_signature_is_rejected_test() {
   let s = suite.suite()
   let prekeys = handshake().prekeys
@@ -522,8 +539,8 @@ pub fn identity_encoding_and_fingerprint_test() {
 
 pub fn key_sizes_match_the_primitives_test() {
   assert keys.x25519_bytes == primitives.x25519_bytes
-  assert keys.ed25519_key_bytes == primitives.ed25519_key_bytes
-  assert keys.ed25519_signature_bytes == primitives.ed25519_signature_bytes
+  assert keys.schnorr_key_bytes == primitives.schnorr_key_bytes
+  assert keys.schnorr_signature_bytes == primitives.schnorr_signature_bytes
   assert keys.kem_public_size == primitives.mlkem1024_public_bytes
   assert keys.kem_secret_size == primitives.mlkem1024_secret_bytes
   assert keys.kem_ciphertext_size == primitives.mlkem1024_ciphertext_bytes
@@ -532,7 +549,7 @@ pub fn key_sizes_match_the_primitives_test() {
   assert keys.mldsa_secret_size == primitives.mldsa65_secret_bytes
   assert keys.mldsa_signature_size == primitives.mldsa65_signature_bytes
   assert keys.hybrid_signature_size
-    == primitives.ed25519_signature_bytes + primitives.mldsa65_signature_bytes
+    == primitives.schnorr_signature_bytes + primitives.mldsa65_signature_bytes
 }
 
 fn state_with_skipped_count(count: Int) -> BitArray {

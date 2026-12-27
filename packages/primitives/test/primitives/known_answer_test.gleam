@@ -91,29 +91,6 @@ pub fn x25519_refuses_wrong_sizes_test() {
   assert primitives.x25519(secret, <<1, 2, 3>>) == Error(Nil)
 }
 
-pub fn ed25519_rfc8032_test_1_test() {
-  let secret =
-    hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-  let public =
-    hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-  let signature =
-    hex(
-      "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
-    )
-
-  assert primitives.ed25519_public(secret) == Ok(public)
-  assert primitives.ed25519_sign(secret, <<>>) == Ok(signature)
-  assert primitives.ed25519_verify(public, <<>>, signature)
-}
-
-pub fn ed25519_rejects_a_changed_message_test() {
-  let #(secret, public) = primitives.ed25519_keypair()
-  let assert Ok(signature) = primitives.ed25519_sign(secret, <<"hello">>)
-
-  assert !primitives.ed25519_verify(public, <<"hellp">>, signature)
-  assert !primitives.ed25519_verify(public, <<"hello">>, <<1, 2, 3>>)
-}
-
 pub fn chacha20_poly1305_rfc8439_test() {
   let key =
     hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")

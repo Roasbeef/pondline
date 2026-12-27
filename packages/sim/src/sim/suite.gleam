@@ -5,13 +5,13 @@
 //// and the key generators), so two runs of one seed would mint different
 //// identities, ids and capabilities, and nothing after the first draw would
 //// replay. This suite keeps every real primitive that is already a pure
-//// function (SHA-256, SHA-512, HMAC, the AEAD, X25519 and Ed25519 from a
-//// given secret, Ed25519 signing, which is deterministic) and replaces only the
-//// entropy:
+//// function (SHA-256, SHA-512, HMAC, the AEAD, X25519 and Schnorr from a
+//// given secret, and Schnorr signing with its auxiliary randomness fixed at
+//// zero, which BIP 340 allows) and replaces only the entropy:
 ////
 //// - `random(n)` is SHA-256 of the seed, a label and the next value of a
 ////   shared counter, stretched to `n` bytes;
-//// - X25519 and Ed25519 key pairs derive the public key from a drawn secret
+//// - X25519 and Schnorr key pairs derive the public key from a drawn secret
 ////   with the real curve arithmetic;
 //// - the KEM is a fake (no seeded ML-KEM exists in OTP;
 ////   `crypto:generate_key(mlkem1024, [], Seed)` is refused), with the real
@@ -79,9 +79,11 @@ pub fn new(seed: BitArray, label: String) -> Suite {
     constant_time_equal: primitives.constant_time_equal,
     x25519_keypair: fn() { curve_pair(draw(32), primitives.x25519_public) },
     x25519: primitives.x25519,
-    ed25519_keypair: fn() { curve_pair(draw(32), primitives.ed25519_public) },
-    ed25519_sign: primitives.ed25519_sign,
-    ed25519_verify: primitives.ed25519_verify,
+    schnorr_keypair: fn() { curve_pair(draw(32), primitives.schnorr_public) },
+    schnorr_sign: fn(secret, message) {
+      primitives.schnorr_sign_with(secret, message, <<0:256>>)
+    },
+    schnorr_verify: primitives.schnorr_verify,
     kem_keypair: fn() {
       let kem_seed = draw(32)
       #(repeat(kem_seed, 99), encapsulation_key(kem_seed))

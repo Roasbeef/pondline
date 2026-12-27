@@ -4,10 +4,14 @@
 //// `core` is pure and holds no foreign code, so the signature checks it
 //// needs arrive as a record of functions, the way `core/crypto/suite.Suite`
 //// carries the protocol's keys. This module is where that record is made.
-//// Four of its five functions are direct calls: Ed25519 and SHA-256 are the
-//// package's existing primitives (`primitives.ed25519_verify` and
-//// `primitives.sha256`), and RSA and SHA-384 go through one shim each. The
-//// fifth, ECDSA, needs a translation, which is the only logic here.
+//// Four of its five functions are direct calls: SHA-256 is the package's
+//// existing primitive (`primitives.sha256`), and RSA, Ed25519 and SHA-384 go
+//// through one shim each. The fifth, ECDSA, needs a translation, which is
+//// the only logic here.
+////
+//// Ed25519 is here because the owner of a zone chooses its algorithm, not
+//// Pondline (RFC 8080). It is checked and never used to sign, and no
+//// Pondline identity has such a key (ADR-021).
 ////
 //// DNSSEC writes an ECDSA signature as the 64 octets `r || s` (RFC 6605
 //// section 4) and a public key as `x || y` (section 4). OpenSSL, and so
@@ -40,7 +44,7 @@ pub fn new() -> Verifier {
   Verifier(
     rsa_sha256_verify: ffi_dnssec.rsa_sha256_verify,
     ecdsa_p256_sha256_verify: ecdsa_p256_sha256_verify,
-    ed25519_verify: primitives.ed25519_verify,
+    ed25519_verify: ffi_dnssec.ed25519_verify,
     sha256: primitives.sha256,
     sha384: ffi_dnssec.sha384,
   )

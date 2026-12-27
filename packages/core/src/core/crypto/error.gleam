@@ -14,7 +14,7 @@ pub type Error {
   Malformed(what: String)
 
   /// A signature did not verify, in either of its halves: every signature
-  /// is hybrid, and Ed25519 and ML-DSA-65 must both verify. The label
+  /// is hybrid, and Schnorr and ML-DSA-65 must both verify. The label
   /// names which one: "identity binding", "signed prekey", "post-quantum
   /// prekey" or "initiator transcript".
   BadSignature(which: String)

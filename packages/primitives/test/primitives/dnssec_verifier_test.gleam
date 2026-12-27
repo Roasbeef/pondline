@@ -12,8 +12,7 @@
 //// shim in `core` but not with the real DNS cannot pass both suites.
 ////
 //// RFC 8080's Ed25519 vectors are Wycheproof's, already covered by
-//// `wycheproof_ed25519_test`; the verifier's Ed25519 function is
-//// `primitives.ed25519_verify` itself.
+//// `wycheproof_ed25519_test`, which calls the verifier's own function.
 
 import core/dnssec/anchors
 import core/dnssec/chain

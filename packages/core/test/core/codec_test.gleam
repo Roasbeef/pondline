@@ -275,6 +275,27 @@ pub fn snapshots_round_trip_canonically_c_test() {
   check_snapshot_round_trips(property_seed + 2)
 }
 
+/// A relationship that an older release stored is refused by its version, and
+/// told apart from one that is damaged. Everything else in the blob is valid
+/// here, so only the version can be what refuses it.
+pub fn a_snapshot_of_an_older_release_is_refused_test() {
+  let suite = fake_suite.suite()
+  let paired =
+    world.new(world.Correct, offer.AutoApprove, 2)
+    |> world.run([world.Setup(0), world.Provision(0, world.Commit)])
+  let assert Some(blob) = world.party(paired, 0).offer
+
+  // The version is the first record: type 0, one byte long.
+  let assert <<0, 1, version, rest:bits>> = blob
+  assert version == snapshot.format_version
+  assert !snapshot.is_older(blob)
+
+  let older = <<0, 1, { version - 1 }, rest:bits>>
+  assert snapshot.is_older(older)
+  assert snapshot.decode_offer(suite, blob) |> result.is_ok
+  assert snapshot.decode_offer(suite, older) |> result.is_error
+}
+
 pub fn corrupted_snapshots_never_crash_the_decoder_test() {
   let suite = fake_suite.suite()
   let paired =
@@ -369,7 +390,7 @@ pub fn secrets_never_appear_in_a_rendering_test() {
   let assert Ok(read) = capability.from_bytes(marked(marker_capability, 32))
   let assert Ok(append) = capability.from_bytes(marked(marker_capability, 32))
   let assert Ok(admin) = capability.from_bytes(marked(marker_capability, 32))
-  let assert Ok(signing) = keys.ed25519_secret(marked(marker_key, 32))
+  let assert Ok(signing) = keys.schnorr_secret(marked(marker_key, 32))
   let assert Ok(agreement) = keys.x25519_secret(marked(marker_key, 32))
   let marker_rel =
     relationship.Relationship(

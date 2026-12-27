@@ -1,5 +1,6 @@
-%% The one Erlang shim of the primitives package: thin wrappers over OTP's
-%% crypto module, which is linked against OpenSSL.
+%% The Erlang shim of the primitives package's protocol primitives: thin
+%% wrappers over OTP's crypto module, which is linked against OpenSSL, and
+%% over primitives_schnorr_nif, which is linked against libsecp256k1.
 %%
 %% Every fallible key or verification wrapper catches every exception and
 %% returns {error, nil} or false. That is a security property, not tidiness:
@@ -13,7 +14,7 @@
 -export([random_bytes/1,
          sha256/1, sha512/1, hmac_sha256/2, equal/2,
          x25519_keypair/0, x25519_public/1, x25519/2,
-         ed25519_keypair/0, ed25519_public/1, ed25519_sign/2, ed25519_verify/3,
+         schnorr_public/1, schnorr_sign/3, schnorr_verify/3,
          mlkem1024_keypair/0, mlkem1024_encapsulate/1, mlkem1024_decapsulate/2,
          mldsa65_keypair/0, mldsa65_sign/2, mldsa65_verify/3,
          aead_seal/4, aead_open/4,
@@ -59,24 +60,23 @@ x25519(Secret, Public) when byte_size(Secret) =:= 32, byte_size(Public) =:= 32 -
     ?GUARD(crypto:compute_key(ecdh, Public, Secret, x25519));
 x25519(_, _) -> {error, nil}.
 
-ed25519_keypair() ->
-    {Public, Secret} = crypto:generate_key(eddsa, ed25519),
-    {Secret, Public}.
+%% BIP 340 Schnorr over secp256k1. The NIF checks every size and value and
+%% answers {ok, Bytes}, {error, nil} or a boolean by itself. The catch is for
+%% a call that raises instead: an argument that is not a binary, or a NIF
+%% that did not load, where the undefined-function error would carry the
+%% secret key in its arguments.
+schnorr_public(Secret) ->
+    try primitives_schnorr_nif:public(Secret) catch _:_ -> {error, nil} end.
 
-ed25519_public(Secret) when byte_size(Secret) =:= 32 ->
-    ?GUARD(element(1, crypto:generate_key(eddsa, ed25519, Secret)));
-ed25519_public(_) -> {error, nil}.
+schnorr_sign(Secret, Message, Aux) ->
+    try primitives_schnorr_nif:sign(Secret, Message, Aux)
+    catch _:_ -> {error, nil}
+    end.
 
-ed25519_sign(Secret, Message) when byte_size(Secret) =:= 32 ->
-    ?GUARD(crypto:sign(eddsa, none, Message, [Secret, ed25519]));
-ed25519_sign(_, _) -> {error, nil}.
-
-ed25519_verify(Public, Message, Signature)
-  when byte_size(Public) =:= 32, byte_size(Signature) =:= 64 ->
-    try crypto:verify(eddsa, none, Message, Signature, [Public, ed25519])
+schnorr_verify(Public, Message, Signature) ->
+    try primitives_schnorr_nif:verify(Public, Message, Signature)
     catch _:_ -> false
-    end;
-ed25519_verify(_, _, _) -> false.
+    end.
 
 mlkem1024_keypair() ->
     {Public, Secret} = crypto:generate_key(mlkem1024, []),

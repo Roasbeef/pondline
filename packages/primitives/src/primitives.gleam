@@ -1,6 +1,8 @@
 //// The cryptographic primitives Pondline builds its protocols from, taken
-//// from OTP's `crypto` application rather than written here or pulled in
-//// through a native library (`docs/adr/002-pq-crypto-over-otp.md`).
+//// from OTP's `crypto` application rather than written here
+//// (`docs/adr/002-pq-crypto-over-otp.md`). The one exception is the Schnorr
+//// signature, which OTP does not have and which comes from libsecp256k1
+//// (`docs/adr/021-schnorr-identities.md`).
 ////
 //// This module is deliberately byte-level: keys, nonces and outputs are
 //// `BitArray`s with the sizes each function documents. The typed layer
@@ -18,11 +20,15 @@ import primitives/internal/ffi_crypto
 /// The size of an X25519 public or secret key, and of its shared secret.
 pub const x25519_bytes = 32
 
-/// The size of an Ed25519 public or secret key.
-pub const ed25519_key_bytes = 32
+/// The size of a Schnorr public key (BIP 340's x-only form) and of a secret
+/// key.
+pub const schnorr_key_bytes = 32
 
-/// The size of an Ed25519 signature.
-pub const ed25519_signature_bytes = 64
+/// The size of a Schnorr signature.
+pub const schnorr_signature_bytes = 64
+
+/// The size of the auxiliary randomness a Schnorr signature takes.
+pub const schnorr_aux_bytes = 32
 
 /// The size of an ML-KEM-1024 encapsulation (public) key.
 pub const mlkem1024_public_bytes = 1568
@@ -157,62 +163,94 @@ pub fn x25519(secret: BitArray, public: BitArray) -> Result(BitArray, Nil) {
   ffi_crypto.x25519(secret, public)
 }
 
-/// A fresh Ed25519 key pair, as `#(secret, public)`.
+/// A fresh secp256k1 key pair for Schnorr signatures, as `#(secret, public)`.
+/// The secret is 32 bytes from the CSPRNG.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// let #(secret, public) = ed25519_keypair()
-/// ed25519_public(secret)
+/// let #(secret, public) = schnorr_keypair()
+/// schnorr_public(secret)
 /// // -> Ok(public)
 /// ```
-pub fn ed25519_keypair() -> #(BitArray, BitArray) {
-  ffi_crypto.ed25519_keypair()
+pub fn schnorr_keypair() -> #(BitArray, BitArray) {
+  let secret = random_bytes(schnorr_key_bytes)
+
+  // A draw outside 1..n-1 has no public key. That happens with probability
+  // near 2^-128, so a failure here means that the NIF is not loaded. The
+  // empty key fails the caller's size check, where drawing again would never
+  // end.
+  case schnorr_public(secret) {
+    Ok(public) -> #(secret, public)
+    Error(Nil) -> #(secret, <<>>)
+  }
 }
 
-/// The public key of an Ed25519 secret key (RFC 8032 §5.1.5).
+/// The x-only public key of a Schnorr secret key (BIP 340, `PubKey`).
+/// `Error(Nil)` for a secret that is not 32 bytes, is zero, or is not below
+/// the order of the group.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// ed25519_public(<<>>)
+/// schnorr_public(<<>>)
 /// // -> Error(Nil)
 /// ```
-pub fn ed25519_public(secret: BitArray) -> Result(BitArray, Nil) {
-  ffi_crypto.ed25519_public(secret)
+pub fn schnorr_public(secret: BitArray) -> Result(BitArray, Nil) {
+  ffi_crypto.schnorr_public(secret)
 }
 
-/// An Ed25519 signature over `message` (RFC 8032, pure Ed25519).
+/// A Schnorr signature over `message`, of any length (BIP 340, `Sign`), with
+/// fresh auxiliary randomness, so two signatures of one message differ.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// let assert Ok(signature) = ed25519_sign(secret, <<"m">>)
-/// ed25519_verify(public, <<"m">>, signature)
+/// let assert Ok(signature) = schnorr_sign(secret, <<"m">>)
+/// schnorr_verify(public, <<"m">>, signature)
 /// // -> True
 /// ```
-pub fn ed25519_sign(
+pub fn schnorr_sign(
   secret: BitArray,
   message: BitArray,
 ) -> Result(BitArray, Nil) {
-  ffi_crypto.ed25519_sign(secret, message)
+  schnorr_sign_with(secret, message, random_bytes(schnorr_aux_bytes))
 }
 
-/// Whether `signature` is a valid Ed25519 signature over `message` by
-/// `public`. Malformed inputs verify as false.
+/// `schnorr_sign` with the 32 bytes of auxiliary randomness given, for the
+/// published vectors and for a simulation that must replay. The signature is
+/// a function of the three inputs.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// ed25519_verify(public, <<"m">>, <<0:512>>)
+/// schnorr_sign_with(secret, <<"m">>, <<0:256>>)
+/// == schnorr_sign_with(secret, <<"m">>, <<0:256>>)
+/// ```
+pub fn schnorr_sign_with(
+  secret: BitArray,
+  message: BitArray,
+  aux: BitArray,
+) -> Result(BitArray, Nil) {
+  ffi_crypto.schnorr_sign(secret, message, aux)
+}
+
+/// Whether `signature` is a valid Schnorr signature over `message` by
+/// `public` (BIP 340, `Verify`). A malformed key or signature is `False`,
+/// never an error.
+///
+/// ## Examples
+///
+/// ```gleam
+/// schnorr_verify(public, <<"m">>, <<0:512>>)
 /// // -> False
 /// ```
-pub fn ed25519_verify(
+pub fn schnorr_verify(
   public: BitArray,
   message: BitArray,
   signature: BitArray,
 ) -> Bool {
-  ffi_crypto.ed25519_verify(public, message, signature)
+  ffi_crypto.schnorr_verify(public, message, signature)
 }
 
 /// A fresh ML-KEM-1024 key pair (FIPS 203), as `#(secret, public)`.

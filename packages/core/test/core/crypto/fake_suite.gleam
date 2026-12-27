@@ -98,12 +98,12 @@ fn build(draw: fn(Int) -> BitArray) -> Suite {
       #(secret, secret)
     },
     x25519: agree,
-    ed25519_keypair: fn() {
+    schnorr_keypair: fn() {
       let secret = draw(32)
       #(secret, secret)
     },
-    ed25519_sign: fn(secret, message) { Ok(sign(secret, message)) },
-    ed25519_verify: fn(public, message, signature) {
+    schnorr_sign: fn(secret, message) { Ok(sign(secret, message)) },
+    schnorr_verify: fn(public, message, signature) {
       sign(public, message) == signature
     },
     kem_keypair: fn() {

@@ -33,7 +33,7 @@
 ////
 //// ## What authenticates what
 ////
-//// Every signature here is hybrid, Ed25519 and ML-DSA-65 over the same
+//// Every signature here is hybrid, Schnorr and ML-DSA-65 over the same
 //// bytes, and every check requires both halves
 //// (`docs/adr/005-hybrid-authentication.md`). Both identities carry a
 //// verified binding, and the bundle's signed prekeys verify under the
@@ -79,9 +79,12 @@ import core/crypto/wire
 import core/secret
 import gleam/result
 
-/// The version byte of a bundle and of an initial message. It reserves room
-/// for a handshake that adds post-quantum ratchet material.
-pub const wire_version = 1
+/// The version byte of a bundle and of an initial message. It names the whole
+/// handshake, the classical signature scheme included: 1 signed with Ed25519
+/// and is refused, 2 signs with secp256k1 Schnorr (ADR-021). Another scheme
+/// or a handshake that adds post-quantum ratchet material takes the next
+/// number, so an old peer is refused by its version and never as a forgery.
+pub const wire_version = 2
 
 /// The HKDF `info` of the shared-secret derivation.
 pub const kdf_info = <<"Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1":utf8>>
@@ -241,7 +244,7 @@ pub fn encode_bundle(bundle: Bundle) -> BitArray {
 }
 
 /// Decodes a bundle and verifies everything in it: the identity binding and
-/// both prekey signatures, each of which needs its Ed25519 and its
+/// both prekey signatures, each of which needs its Schnorr and its
 /// ML-DSA-65 half to verify under the identity's two signing keys. A bundle
 /// whose prekey was replaced by anyone but the identity's owner fails here,
 /// which is what makes mailbox substitution detectable.
@@ -552,7 +555,7 @@ fn check_identity(responder: Identity, bundle: Bundle) -> Result(Nil, Error) {
   }
 }
 
-/// The initiator's transcript signature must verify, Ed25519 and ML-DSA-65
+/// The initiator's transcript signature must verify, Schnorr and ML-DSA-65
 /// both, under the identity the message names.
 fn check_transcript(
   suite: Suite,
