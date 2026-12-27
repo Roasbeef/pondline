@@ -69,9 +69,9 @@ ML-KEM-1024, so rooms use no Curve25519. `docs/formal/lean.md` ("Rooms") and
 
 ADR-020 proposes the protocol around that spec: the mailbox log with CAS
 appends, shared per-epoch credentials, the key schedule, the seal, and joining
-by welcome. It is not accepted. Its section "What the Lean side must change"
-lists four changes to `Room.lean` that come first: skip refused entries, bound
-the whole sealed entry, join from a state, and bind epoch keys to the head.
+by welcome. It is not accepted. The four changes to `Room.lean` it asked for are made
+and proved: skipping refused entries, bounding the whole sealed entry,
+joining from a state, and binding epoch keys to the head.
 Rooms also wait on a native P-521 in the crypto module. Don't start the room
 code before the owner accepts the ADR.
 
