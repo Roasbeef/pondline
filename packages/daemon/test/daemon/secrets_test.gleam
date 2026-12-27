@@ -598,11 +598,11 @@ pub fn crashes_around_a_request_carry_no_secret_test() {
   let name = names.only_name(daemon)
   let _ = node.stop(daemon)
 
-  let #(x25519, kem) = case names.private_bytes(name.current) {
-    [x25519, kem] -> #(x25519, kem)
+  let #(p521, kem) = case names.private_bytes(name.current) {
+    [p521, kem] -> #(p521, kem)
     _ -> panic as "a key pair has two private halves"
   }
-  support.arm_crash("daemon:name_keeper>name_settled", x25519)
+  support.arm_crash("daemon:name_keeper>name_settled", p521)
   let assert Ok(daemon) = node.start(settings)
   let record =
     support.eventually(30_000, fn() {

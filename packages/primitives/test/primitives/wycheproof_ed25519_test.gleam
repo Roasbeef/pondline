@@ -1,19 +1,17 @@
-//// Wycheproof Ed25519 vectors through `primitives.ed25519_verify`.
+//// Wycheproof Ed25519 vectors through the DNSSEC verifier's
+//// `ed25519_verify`, the only place Pondline still checks Ed25519: a zone's
+//// owner may sign with it (RFC 8080), and no Pondline key does (ADR-021).
 ////
-//// The invalid cases are the ones that matter to the protocol. A verifier
-//// that accepted a malleated signature (`SignatureMalleability`, the S
-//// component not reduced) would let a mailbox rewrite the bytes of an
-//// identity binding without the owner's keys, and the fingerprint hashes
-//// those bytes. Truncated signatures, signatures with trailing garbage and
-//// invalid encodings must all verify as false rather than raise, since the
-//// shim turns a raise into false and the protocol relies on that.
+//// The invalid cases are the ones that matter. Truncated signatures,
+//// signatures with trailing garbage and invalid encodings come from the
+//// network, so they must all verify as false rather than raise.
 
 import gleam/list
-import primitives
+import primitives/dnssec_verifier
 import primitives/vectors
 
 fn verifies(v: vectors.Vector) -> Bool {
-  primitives.ed25519_verify(
+  dnssec_verifier.new().ed25519_verify(
     vectors.hex(v, "pk"),
     vectors.hex(v, "msg"),
     vectors.hex(v, "sig"),
@@ -40,8 +38,7 @@ pub fn ed25519_every_invalid_signature_is_refused_test() {
   assert vectors.failing(invalid, fn(v) { !verifies(v) }) == []
 }
 
-/// Malleated signatures are listed on their own because they are the case
-/// the identity encoding depends on.
+/// Malleated signatures: the S component is not reduced.
 pub fn ed25519_malleated_signatures_are_refused_test() {
   let malleated =
     vectors.load("wycheproof_ed25519")
@@ -54,12 +51,9 @@ pub fn ed25519_malleated_signatures_are_refused_test() {
 /// Small-order and mixed-order public keys are `acceptable` upstream: a
 /// verifier may accept or refuse them. OpenSSL checks the RFC 8032 equation
 /// without a cofactor or an order check on the key, so every one of these
-/// cases verifies, and the test pins that. No honest identity has such a
-/// key, and the protocol derives no trust from a public key alone (every
-/// identity is also bound to an ML-DSA-65 key and reached through an
-/// authenticated bundle or a signed transcript), so accepting them is safe
-/// here; a future use that compared Ed25519 keys on their own would have to
-/// revisit it.
+/// cases verifies, and the test pins that. It is safe here because a zone's
+/// key is trusted only through the digest its parent signed, so an attacker
+/// cannot put a key of its choice in a chain.
 pub fn ed25519_acceptable_cases_are_pinned_test() {
   let acceptable =
     vectors.where(vectors.load("wycheproof_ed25519"), "result", "acceptable")

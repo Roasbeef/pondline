@@ -15,6 +15,24 @@ handshake and ticket rows, the 28 rendezvous rows and the 16 named-intro
 rows. All of them were run together at 103f5c1 on 2026-11-30, which took
 14 minutes at `-j 4`.
 
+ADR-021 then changed the classical signature, and its signatures became
+hedged in `pairing.pv.in`. The 24 rows of that file were run again on
+2026-12-27 at 4e32dec, on Linux with ProVerif 2.05, and all of them match.
+The other three models did not change and were not run again.
+
+ADR-022 then moved the key agreement from X25519 to P-521. The models treat
+an agreement as a symbol, so only the names of the curve, a label and one
+variable changed in `pairing.pv.in` and `intro.pv.in`. With comments removed
+and that variable named back, every row of the two files generates the same
+model as before. The 16 rows of `intro.pv.in` were run again on 2026-12-27
+as well, and all 16 match. One property of P-521 has no symbol here: the shared
+secret is x alone, so a key and its negation agree alike. A model with one
+term per key cannot express that, which is why the profile requires every
+protocol to authenticate the keys themselves, and why the code has a test
+for a header whose key has its parity flipped. The times in
+the tables below are from the earlier run. The new ones are not comparable,
+because the provers were paused and shared the machine with other work.
+
 Every property the profile claims for the handshake holds in every scenario
 where it should, and fails where it should not (a leaked invitation lets its
 holder redeem it, and prekey secrets that are not retired forfeit forward
@@ -88,8 +106,8 @@ changes:
 
 | Macro | The attacker can |
 | --- | --- |
-| `BREAK_DH` | compute the X25519 agreement of any two public keys |
-| `BREAK_ED` | forge an Ed25519 signature under any public key |
+| `BREAK_DH` | compute the P-521 agreement of any two public keys |
+| `BREAK_EC` | forge a secp256k1 Schnorr signature under any public key |
 | `BREAK_ML` | forge an ML-DSA-65 signature under any public key |
 | `BREAK_KEM` | decapsulate any ML-KEM-1024 ciphertext |
 | `WEAK_KEM` | re-encapsulate: turn a ciphertext into a different one with the same shared secret under the same key (the KEM is not ciphertext-binding) |
@@ -99,8 +117,8 @@ changes:
 | `REVEAL_LT_BEFORE` | learn both parties' identity secrets before the session |
 
 The four hybrid scenarios are `base` (nothing broken), `quantum`
-(`BREAK_DH BREAK_ED`: a quantum adversary breaks both Curve25519
-schemes), `pq_broken` (`BREAK_KEM BREAK_ML`: both lattice schemes fail)
+(`BREAK_DH BREAK_EC`: a quantum adversary breaks both
+elliptic-curve schemes), `pq_broken` (`BREAK_KEM BREAK_ML`: both lattice schemes fail)
 and `break_dh` alone. The first three also run with the leaked invitation;
 `break_dh` has no leaked row of its own, and `no_sig_leak_dh` is the row that
 combines the two.
@@ -122,9 +140,9 @@ the decryption of the `Accept` that makes the relationship `Active`
   `identity.gleam:117`), verified by both halves on every decode
   (`read_public`, `identity.gleam:256`). An identity is a data
   constructor, so the attacker assembles its own, including ones that
-  reuse an honest party's X25519 key under its own signing keys, which is
+  reuse an honest party's P-521 key under its own signing keys, which is
   the shape the identity-misbinding attack needs.
-- The bundle: version, identity, the signed X25519 prekey and the signed
+- The bundle: version, identity, the signed P-521 prekey and the signed
   ML-KEM prekey, each signature hybrid under its own label, verified by
   the joiner before use. The commitment is the hash of the whole bundle.
 - The agreement: DH1, DH2, DH3 and the KEM shared secret into one HKDF
@@ -155,7 +173,7 @@ the decryption of the `Accept` that makes the relationship `Active`
 
 ### What is abstracted, and what each abstraction could hide
 
-- **X25519 is oriented, not commutative.** The agreement of a joiner-side
+- **The key agreement is oriented, not commutative.** The agreement of a joiner-side
   key J and an inviter-side key R is the term `dhpk(J, R)`, computable
   from either secret (`dhl` by the holder of J's secret, `dhr` by the
   holder of R's) and by nobody else. The textbook encoding, one function
@@ -166,7 +184,7 @@ the decryption of the `Accept` that makes the relationship `Active`
   an hour on this machine. What the orientation gives up is the identity
   of `dhpk(X, Y)` with `dhpk(Y, X)`: an attack that needs an honest party
   to agree against a key in the opposite orientation from the one it was
-  generated for cannot be represented. In this profile every X25519 key
+  generated for cannot be represented. In this profile every P-521 key
   has one role for the life of a relationship (the joiner's identity, EK
   and ratchet keys are always the left operand; the SPK, the inviter's
   identity and the inviter's ratchet keys always the right one), and the
@@ -184,10 +202,11 @@ the decryption of the `Accept` that makes the relationship `Active`
   the AEAD key and nonce derived from a message key are one symbol. A
   weakness in SHA-256 or in the HKDF structure is out of scope; the
   vectors below are the check on those implementations.
-- **ML-DSA-65 signatures are hedged** (they take fresh randomness), as in
-  OpenSSL; Ed25519 signatures are deterministic. Neither scheme is
-  malleable in the model; the Wycheproof malleability cases are the check
-  on that for Ed25519.
+- **Both signatures are hedged** (they take fresh randomness), as in
+  OpenSSL's ML-DSA-65 and in BIP 340 with fresh auxiliary bytes. Neither
+  scheme is malleable in the model: nobody turns a signature into another
+  one without the key or a break of the scheme. BIP 340 claims that property
+  for Schnorr.
 - **Two messages.** The model stops when the joiner has authenticated the
   Accept. Later ratchet steps, skipped keys, the counters and the
   post-compromise behaviour of the ratchet are not modelled.
@@ -239,11 +258,11 @@ rows are the attacks the mutations exist to produce.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `base` | | T | T | T | T | T | T | T | T | T | 58 |
 | `break_dh` | `BREAK_DH` | T | T | T | T | T | T | T | T | T | 268 |
-| `quantum` | `BREAK_DH BREAK_ED` | T | T | T | T | T | T | T | T | T | 261 |
+| `quantum` | `BREAK_DH BREAK_EC` | T | T | T | T | T | T | T | T | T | 261 |
 | `pq_broken` | `BREAK_KEM BREAK_ML` | T | T | T | T | T | T | T | T | T | 53 |
 | `weak_kem` | `WEAK_KEM` | T | T | T | T | T | T | T | T | T | 46 |
 | `leak` | `LEAK_INVITATION` | T | T | T | T | F | T | T | T | T | 39 |
-| `leak_quantum` | `LEAK_INVITATION BREAK_DH BREAK_ED` | T | T | T | T | F | T | T | T | T | 169 |
+| `leak_quantum` | `LEAK_INVITATION BREAK_DH BREAK_EC` | T | T | T | T | F | T | T | T | T | 169 |
 | `leak_pq_broken` | `LEAK_INVITATION BREAK_KEM BREAK_ML` | T | T | T | T | F | T | T | T | T | 56 |
 | `leak_weak_kem` | `LEAK_INVITATION WEAK_KEM` | T | T | T | T | F | T | T | T | T | 40 |
 | `fs_longterm` | `REVEAL_LT` | T | T | T | T | T | T | T | T | T | 105 |
@@ -285,12 +304,12 @@ lt_before_leak:  RESULT not (event(InviterAccepts(r,j,t,sk,mk)) && event(HonestJ
 What the rows say, in protocol terms:
 
 - **Secrecy and authentication hold in every hybrid scenario.** With
-  X25519 and Ed25519 both broken, SK stays secret through the KEM shared
+  P-521 and Schnorr both broken, SK stays secret through the KEM shared
   secret, the joiner is authenticated by the ML-DSA-65 half of its
   transcript signature, and the inviter by the ML-KEM prekey secret only
   it holds. With ML-KEM and ML-DSA-65 both broken, SK stays secret through
   DH2 and DH3 (the joiner's ephemeral against the inviter's identity and
-  signed prekey), the joiner is authenticated by DH1 and the Ed25519 half,
+  signed prekey), the joiner is authenticated by DH1 and the Schnorr half,
   and the inviter by the SPK secret.
 - **A leaked invitation lets its holder redeem it, and nothing else.**
   Q5 fails because the attacker, holding the bundle, runs `initiate` with
@@ -329,7 +348,7 @@ What the rows say, in protocol terms:
   prekeys and the joiner's ephemeral. With the invitation also leaked
   (`lt_before_leak`), Q4, Q5 and Q6 fail, and this is inherent: a compromised
   joiner holding the bundle can pair as itself. The attacker holds the
-  joiner's signing and X25519 secrets, so it runs `initiate` as that joiner
+  joiner's signing and P-521 secrets, so it runs `initiate` as that joiner
   with an ephemeral of its own; the inviter accepts a session attributed to
   the joiner under a key the attacker knows. No check can tell that session
   from the real joiner's, because the attacker holds everything the real
@@ -360,15 +379,15 @@ informative, with the next weaker scenario in which it does not.
 
 | Row | Mutation | Scenario | Attack found | Q1 | Q2 | Q3 | Q4 | Q5 | Q6 | Q7 | Q8 | Q9 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `no_sig_leak_dh` | the inviter skips the transcript signature | leaked invitation, X25519 broken | yes: the attacker copies an honest joiner's identity from a recorded Initial message, computes its DH1 with the break, encapsulates to the leaked PQSPK, and the inviter accepts a session attributed to the honest joiner whose key the attacker knows (Q4, Q6) | T | T | T | F | F | F | T | T | T |
+| `no_sig_leak_dh` | the inviter skips the transcript signature | leaked invitation, P-521 broken | yes: the attacker copies an honest joiner's identity from a recorded Initial message, computes its DH1 with the break, encapsulates to the leaked PQSPK, and the inviter accepts a session attributed to the honest joiner whose key the attacker knows (Q4, Q6) | T | T | T | F | F | F | T | T | T |
 | `no_sig_leak` | same | leaked invitation, nothing broken | no: without the signature the joiner is still authenticated by DH1, which the attacker cannot compute | T | T | T | T | F | T | T | T | T |
 | `no_ct_weak_kem` | the transcript signature does not cover CT | KEM not ciphertext-binding | yes: the attacker re-encapsulates the honest CT in flight; the inviter derives the same SK under a different CT (Q9), so Q5 and Q6 fail while identities and keys agree | T | T | T | T | F | F | T | T | F |
 | `no_ct_weak_kem_kdf` | same, with CT and PQSPK added to the HKDF input | KEM not ciphertext-binding | no: the KDF binding repairs what the signature no longer covers, which is the fix the PQXDH analysis proposed for a generic KEM | T | T | T | T | T | T | T | T | T |
-| `ed_only_leak_quantum` | every hybrid check verifies only the Ed25519 half | leaked invitation, X25519 and Ed25519 broken | yes: the attacker forges the honest joiner's binding and transcript signature and computes its DH1 | T | T | T | F | F | F | T | T | T |
-| `ed_only_leak_ed` | same | leaked invitation, Ed25519 broken | no: a forged signature is not enough without DH1 | T | T | T | T | F | T | T | T | T |
-| `ml_only_leak_ml_dh` | every hybrid check verifies only the ML-DSA-65 half | leaked invitation, ML-DSA-65 and X25519 broken | yes | T | T | T | F | F | F | T | T | T |
+| `ec_only_leak_quantum` | every hybrid check verifies only the Schnorr half | leaked invitation, P-521 and Schnorr broken | yes: the attacker forges the honest joiner's binding and transcript signature and computes its DH1 | T | T | T | F | F | F | T | T | T |
+| `ec_only_leak_ec` | same | leaked invitation, Schnorr broken | no: a forged signature is not enough without DH1 | T | T | T | T | F | T | T | T | T |
+| `ml_only_leak_ml_dh` | every hybrid check verifies only the ML-DSA-65 half | leaked invitation, ML-DSA-65 and P-521 broken | yes | T | T | T | F | F | F | T | T | T |
 | `ml_only_leak_pq` | same | leaked invitation, ML-DSA-65 and ML-KEM broken | no: a forged ML-DSA-65 signature is not enough without DH1 (finding 2) | T | T | T | T | F | T | T | T | T |
-| `no_ad_leak` | the session AD is empty | leaked invitation | yes: identity misbinding. The attacker builds an identity carrying the honest joiner's X25519 key under its own signing keys, replays the honest EK, CT and ratchet message with its own transcript signature, and the inviter derives the honest joiner's SK, decrypts the honest Hello, and attributes the session to the attacker; its Accept then reaches the honest joiner, who becomes Active believing it is paired with the inviter (Q7, Q8, Q9) | T | T | T | T | F | T | F | F | F |
+| `no_ad_leak` | the session AD is empty | leaked invitation | yes: identity misbinding. The attacker builds an identity carrying the honest joiner's P-521 key under its own signing keys, replays the honest EK, CT and ratchet message with its own transcript signature, and the inviter derives the honest joiner's SK, decrypts the honest Hello, and attributes the session to the attacker; its Accept then reaches the honest joiner, who becomes Active believing it is paired with the inviter (Q7, Q8, Q9) | T | T | T | T | F | T | F | F | F |
 | `no_ad` | same | nothing leaked | no: the transcript the attacker must sign names the inviter's identity, which only the invitation carries | T | T | T | T | T | T | T | T | T |
 
 The raw lines behind the attacks:
@@ -376,7 +395,7 @@ The raw lines behind the attacks:
 ```text
 no_sig_leak_dh:   RESULT inj-event(InviterAccepts(r,j,t,sk,mk)) && event(HonestJoiner(j)) ==> inj-event(JoinerStarts(j,r,t,sk,mk)) is false.
 no_ct_weak_kem:   RESULT event(InviterAccepts(r,j,t,sk,mk)) && event(JoinerStarts(j2,r2_1,t2,sk,mk2_2)) ==> t = t2 is false.
-ed_only_leak_quantum: RESULT inj-event(InviterAccepts(r,j,t,sk,mk)) && event(HonestJoiner(j)) ==> inj-event(JoinerStarts(j,r,t,sk,mk)) is false.
+ec_only_leak_quantum: RESULT inj-event(InviterAccepts(r,j,t,sk,mk)) && event(HonestJoiner(j)) ==> inj-event(JoinerStarts(j,r,t,sk,mk)) is false.
 ml_only_leak_ml_dh:   RESULT inj-event(InviterAccepts(r,j,t,sk,mk)) && event(HonestJoiner(j)) ==> inj-event(JoinerStarts(j,r,t,sk,mk)) is false.
 no_ad_leak:       RESULT inj-event(JoinerActive(j,r,sk)) ==> inj-event(InviterSendsAccept(r,j,sk)) is false.
                   RESULT event(InviterAccepts(r,j,t,sk,mk)) && event(JoinerStarts(j2,r2_1,t2,sk,mk2_2)) ==> j = j2 && r = r2_1 is false.
@@ -389,7 +408,7 @@ Pondline is the transcript signature, so the variant that answers the
 question is `no_ct_weak_kem`, and `no_ct_weak_kem_kdf` shows the KDF would
 bind it just as well.
 
-Row times in seconds: `no_sig_leak_dh` 149, `no_sig_leak` 34, `no_ct_weak_kem` 27, `no_ct_weak_kem_kdf` 45, `ed_only_leak_quantum` 148, `ed_only_leak_ed` 34, `ml_only_leak_ml_dh` 249, `ml_only_leak_pq` 43, `no_ad_leak` 20, `no_ad` 18.
+Row times in seconds: `no_sig_leak_dh` 149, `no_sig_leak` 34, `no_ct_weak_kem` 27, `no_ct_weak_kem_kdf` 45, `ec_only_leak_quantum` 148, `ec_only_leak_ec` 34, `ml_only_leak_ml_dh` 249, `ml_only_leak_pq` 43, `no_ad_leak` 20, `no_ad` 18.
 Each of the six ticket rows below takes under one second.
 
 ## The sealed invitation (tickets, ADR-009)
@@ -732,7 +751,7 @@ property each binding carries.
 
 `formal/crypto/intro.pv.in` models the request flow of ADR-017 with the seal
 of `docs/crypto-profile-v1.md` section 13, written from the profile's bytes
-before any code exists. A named daemon N holds an X25519 pair and an
+before any code exists. A named daemon N holds a P-521 pair and an
 ML-KEM-1024 pair and publishes only the hash of its `IntroKey` in a name
 record. A requester Q reads the record, asks the intro mailbox for the
 document, checks its hash, mints a ticket of its own (the secret K and a
@@ -783,7 +802,7 @@ daemon's state machine (keyed by the locator), not a property of this model.
 
 | Macro | The attacker can |
 | --- | --- |
-| `BREAK_DH` | compute the X25519 agreement of any two public keys (a quantum adversary against the classical half) |
+| `BREAK_DH` | compute the P-521 agreement of any two public keys (a quantum adversary against the classical half) |
 | `BREAK_KEM` | decapsulate any ML-KEM-1024 ciphertext made to a real key |
 | `WEAK_KEM` | turn a ciphertext into a different one with the same shared secret under the same key (the KEM is not ciphertext-binding) |
 | `LEAK_INTRO` | read N's intro private keys |
@@ -800,7 +819,7 @@ daemon's state machine (keyed by the locator), not a property of this model.
 Read in protocol terms:
 
 - **The hybrid claim holds for the seal.** The ticket and the description
-  stay secret with the X25519 half broken (`intro_break_dh`, the quantum
+  stay secret with the P-521 half broken (`intro_break_dh`, the quantum
   adversary) and with the ML-KEM half broken (`intro_break_kem`), and fall
   only when both are broken (`intro_break_both`). The trace is a passive
   recording: the attacker takes `E` and `ct_m` from the appended request,
@@ -909,10 +928,11 @@ in `intro_unbound_no_aad_weak`.
   nonce are one symbol.
 - **The `Hello`** is a MAC under the invitation (above). `pairing.pv.in`
   carries the handshake; the two models join at the invitation, by hand.
-- **The X25519 points are oriented**, as in `pairing.pv.in`: Q's ephemeral
+- **The P-521 points are oriented**, as in `pairing.pv.in`: Q's ephemeral
   key is always the left operand and the intro key the right one. The
-  all-zero check on the agreement, FIPS 203's key check and the lengths are
-  not modelled; a low-order `E` only gives the attacker its own request.
+  agreement's refusal of a point off the curve, FIPS 203's key check and the
+  lengths are not modelled; a bad `E` only gives the attacker its own
+  request.
 - **Linkability at the mailbox** (what the intro mailbox sees) is a metadata
   claim and out of scope for a secrecy and agreement model.
 
@@ -924,22 +944,30 @@ rows were not changed.
 Every file under `packages/primitives/test/vectors/` records its upstream
 repository, commit, path and the SHA-256 of the upstream file;
 `trim.py` beside them re-derives all of them. Every case runs through the
-`primitives` module (`primitives.gleam`), never through `crypto:`
+`primitives` module (`primitives.gleam`), or for Ed25519 through
+`primitives/dnssec_verifier`, never through `crypto:`
 directly, so a vector that passes is a statement about the function the
 protocol calls, including the Erlang shim's size guards and exception
-catching (`primitives_ffi.erl:58`, `primitives_ffi.erl:74`,
-`primitives_ffi.erl:93`, `primitives_ffi.erl:114`, `primitives_ffi.erl:132`).
+catching (`primitives_ffi.erl:60`, `primitives_ffi.erl:112`,
+`primitives_ffi.erl:129`, `primitives_ffi.erl:150`, `primitives_ffi.erl:168`).
 
 Wycheproof, `C2SP/wycheproof` at `d17cc89fa5c8f4f4d378b5385ebf75da5d0926c9`
 (`testvectors_v1/`):
 
 | File | SHA-256 of upstream | Cases | What is asserted |
 | --- | --- | --- | --- |
-| `x25519_test.json` | `35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d` | 518 | 31 zero-shared-secret cases (`LowOrderPublic`, `SmallPublicKey`, `ZeroSharedSecret`) refused; 264 valid and 223 non-zero acceptable cases (`Twist`, `NonCanonicalPublic`, `SpecialPublicKey`, `EdgeCase*`) return the RFC 7748 output |
+| `ecdh_secp521r1_ecpoint_test.json` | `87aba8739c96de2bde8c75b60ffea09d0493192c4d9543d1d969e5e998931f35` | 661, 191 held | 162 valid and the 1 acceptable compressed case agree; the 11 compressed points off the curve (`WrongCurve`, `InvalidCompressedPublic`) refused. The 530 `EdgeCaseDoubling` cases are cut to 60. The 16 `InvalidCurveAttack` cases give a wrong y, which the packed form cannot carry, and are not asserted |
+| `x25519_test.json` (CPace only) | `35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d` | 518 | 31 zero-shared-secret cases (`LowOrderPublic`, `SmallPublicKey`, `ZeroSharedSecret`) refused; 264 valid and 223 non-zero acceptable cases (`Twist`, `NonCanonicalPublic`, `SpecialPublicKey`, `EdgeCase*`) return the RFC 7748 output |
 | `ed25519_test.json` | `ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3` | 210 | 117 valid verify; 64 invalid refused (`InvalidSignature`, `TruncatedSignature`, `SignatureWithGarbage`, `CompressedSignature`, `InvalidEncoding`, `SignatureMalleability`, `InvalidKtv`, one `MixedOrderPublicKey`); 29 acceptable (`SmallOrderPublicKey`, `MixedOrderPublicKey`) pinned as accepted |
 | `chacha20_poly1305_test.json` | `fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d` | 325 | 256 valid seal to the listed bytes and open; 60 `ModifiedTag` refused; 9 `InvalidNonceSize` refused by seal and open |
 | `hmac_sha256_test.json` | `2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f` | 174 | 66 valid tags match (full and 128-bit truncated, keys of 16, 32 and 65 bytes); 108 `ModifiedTag` differ |
 | `hkdf_sha256_test.json` | `bb2b462a38b251cb52a2aede706d6d4b62b26864f4e80c95497507ddb07c5f1e` | 86 | 83 valid derive the OKM through `core/crypto/hkdf` (`EmptySalt`, `MaximalOutputSize`, `OutputCollision`); 3 `SizeTooLarge` refused |
+
+BIP 340, `bitcoin/bips` at `79c931ea252c154f3afee2e2ca2c174f329e97cc`
+(`bip-0340/test-vectors.csv`, SHA-256 in `test/vectors/bip340.json`): all 19
+rows. The 8 with a secret key are signed to the listed bytes, the 9 valid
+signatures verify, and the 10 invalid ones are refused, among them a public
+key off the curve and `r` and `s` at the field size and the group order.
 
 NIST ACVP, `usnistgov/ACVP-Server` at
 `975de31eb83d87039ec88934fdc47d8c312b892d` (`gen-val/json-files/`,
@@ -971,7 +999,7 @@ negative vectors here.
 
 Deviations: none that accept something the protocol needs refused. Two
 observations are pinned by the tests so a change is noticed: Ed25519
-verification accepts all 29 Wycheproof small-order and mixed-order public
+verification, now used only for DNSSEC, accepts all 29 Wycheproof small-order and mixed-order public
 key cases (finding 6), and X25519 accepts non-canonical public keys (the
 top bit set, or the value at or above the field prime) and reduces them as
 RFC 7748 says, so two encodings of one public key give one shared secret
@@ -1040,23 +1068,23 @@ would want to know them.
    `no_ct_weak_kem_kdf` models; it costs nothing on the wire.
    Evidence: rows `weak_kem`, `leak_weak_kem` and `no_ct_weak_kem`; `derive_shared`,
    `pqxdh.gleam:605`.
-2. **The Ed25519 half of the transcript signature is redundant with DH1
+2. **The Schnorr half of the transcript signature is redundant with DH1
    in the symbolic model** (informational). A verifier that checked only
-   the ML-DSA-65 half has no attack unless X25519 is broken as well as
+   the ML-DSA-65 half has no attack unless P-521 is broken as well as
    ML-DSA-65 (`ml_only_leak_pq` fails only Q5, as the plain leak does;
    `ml_only_leak_ml_dh` also fails Q4 and Q6), because with ML-DSA-65 broken the
    joiner is still authenticated by DH1, exactly as in classical PQXDH.
    The ML-DSA-65 half is the one that does new work: it is what
-   authenticates the joiner when X25519 and Ed25519 are both broken
-   (`ed_only_leak_quantum` attacked, `quantum` proved). ADR-005's
+   authenticates the joiner when P-521 and Schnorr are both broken
+   (`ec_only_leak_quantum` attacked, `quantum` proved). ADR-005's
    rationale that "a flaw in ML-DSA should not cost authentication
-   outright" is served by DH1, not by the Ed25519 half. This changes no
+   outright" is served by DH1, not by the classical half. This changes no
    decision (the pair is cheap and uniform across the three signatures,
-   and for the identity binding and prekey signatures the Ed25519 half is
+   and for the identity binding and prekey signatures the Schnorr half is
    not redundant), but the ADR's reasoning for the transcript signature
    could say so.
    Evidence: rows `ml_only_leak_pq`, `ml_only_leak_ml_dh`,
-   `ed_only_leak_quantum` and `quantum`.
+   `ec_only_leak_quantum` and `quantum`.
 3. **Forward secrecy of SK rests on prekey retirement, which the profile
    does not state** (low, documentation). `fs_prekeys` is the attack; the
    defence is `offer.consume` dropping `Stock` (`offer.gleam:82`) and the
@@ -1084,20 +1112,20 @@ would want to know them.
 6. **Ed25519 verification accepts small-order and mixed-order public
    keys** (informational, pinned). OpenSSL checks the RFC 8032 equation
    without a cofactor or an order check on the key, so all 29 Wycheproof
-   `acceptable` cases verify. No honest identity has such a key, every
-   identity is also bound to an ML-DSA-65 key, and no trust derives from
-   an Ed25519 key alone, so nothing here is affected; a future feature
-   that compared Ed25519 keys on their own (a directory, a pin) would
-   have to revisit this.
+   `acceptable` cases verify. Since ADR-021 no identity has an Ed25519 key.
+   secp256k1 has a prime order, so its keys have no small-order case. The
+   finding is left for DNSSEC, where a zone's key is named by its parent's
+   signed digest and a zone that publishes such a key harms only itself.
    Evidence: 29 `acceptable` cases of `ed25519_test.json`, pinned through
-   `ed25519_verify`, `primitives_ffi.erl:74`.
+   `ed25519_verify`, `primitives_dnssec_ffi.erl:47`.
 7. **X25519 accepts non-canonical public key encodings** (informational,
-   pinned). RFC 7748 masks the top bit and reduces, and OpenSSL does; the
+   pinned; since ADR-022 X25519 is used by CPace alone, whose draft fixes
+   the encoding). RFC 7748 masks the top bit and reduces, and OpenSSL does; the
    fingerprint hashes the encoding, so two encodings of one key are two
    identities with one agreement key, which an attacker cannot use
    without the secret.
    Evidence: the `acceptable` `NonCanonicalPublic` cases of
-   `x25519_test.json`, pinned through `x25519`, `primitives_ffi.erl:58`.
+   `x25519_test.json`, pinned through `x25519`, `primitives_ffi.erl:60`.
 8. **The spec's `join_secret` is unimplemented** (documentation; see
    difference 1). Nothing to change in the code.
    Evidence: the module doc of `invitation.gleam:5`, and row `base`, where
@@ -1111,7 +1139,7 @@ addendum to ADR-005, and finding 8 in ADR-013. Findings 4 and 5 need no change.
 
 - **Post-compromise security of the ratchet** is not modelled: the model
   stops at the Accept. The profile's own statement that PCS is classical
-  only (every DH step is X25519) is not checked here.
+  only (every DH step is P-521) is not checked here.
 - **No computational proof.** The symbolic model treats SHA-256, HKDF,
   HMAC and the AEAD as ideal and the KEM as perfectly binding unless told
   otherwise; the CryptoVerif half of the PQXDH analysis has no

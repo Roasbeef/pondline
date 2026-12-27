@@ -1,10 +1,10 @@
-//// Typed keys: the layer that stops an X25519 key being passed as an Ed25519
+//// Typed keys: the layer that stops a P-521 agreement key being passed as a Schnorr
 //// key and a secret key being printed.
 ////
 //// `suite` is byte-level on purpose, so that a test can substitute a
 //// deterministic one. This module wraps its bytes in distinct opaque types,
 //// each constructed only through a function that checks the size, so a value
-//// of type `X25519Public` is always 32 bytes and never an ML-KEM key. Every
+//// of type `P521Public` is always 66 bytes and never an ML-KEM key. Every
 //// secret key is held as a `core/secret.Secret`, which keeps it out of logs
 //// and crash reports; the bytes come out only through the `expose_*`
 //// functions, and each call site of those is a place a reviewer should read.
@@ -13,14 +13,29 @@
 //// call the suite and translate its `Error(Nil)` into the shared `Error`,
 //// which carries no key material.
 ////
+//// ## P-521 public keys
+////
+//// A public key is packed as libp521 and the encrypted rooms pack theirs
+//// (ADR-020): 66 bytes, big-endian, with the parity of y in the top bit,
+//// six zero bits, and the 521 bits of x. Not every such string is a point.
+//// `core` has no curve arithmetic, so `p521_public` checks the size alone,
+//// and `dh` is where a key that names no point is refused. That is early
+//// enough: a public key has no other use than an agreement.
+////
+//// The shared secret is the x coordinate of the shared point. A key and its
+//// negation, which differ only in the parity bit, therefore agree on the same
+//// secret, so a protocol must authenticate the keys it used as well as the
+//// secret. All of them here do: the handshake signs them, the ratchet has
+//// them in its associated data, and the intro seal hashes them into its keys.
+////
 //// ## Hybrid signatures
 ////
 //// Every authentication step in `CryptoProfileV1` is hybrid
-//// (`docs/adr/005-hybrid-authentication.md`): an Ed25519 signature and an
+//// (`docs/adr/005-hybrid-authentication.md`): a Schnorr signature and an
 //// ML-DSA-65 signature over the same message, by the two signing keys of
 //// one identity. `HybridSignature` holds the pair, and `hybrid_verify`
 //// accepts it only when both halves verify, so forging one needs both
-//// Ed25519 and ML-DSA-65 broken. There is deliberately no function that
+//// Schnorr and ML-DSA-65 broken. There is deliberately no function that
 //// verifies one half alone: a caller cannot fall back to the classical
 //// signature by choosing the wrong verifier.
 
@@ -32,14 +47,15 @@ import core/secret.{type Secret}
 import gleam/bit_array
 import gleam/result
 
-/// The size of an X25519 key and of its shared secret.
-pub const x25519_bytes = 32
+/// The size of a P-521 public key (packed), of a secret key, and of the
+/// shared secret.
+pub const p521_bytes = 66
 
-/// The size of an Ed25519 key.
-pub const ed25519_key_bytes = 32
+/// The size of a Schnorr key.
+pub const schnorr_key_bytes = 32
 
-/// The size of an Ed25519 signature.
-pub const ed25519_signature_bytes = 64
+/// The size of a Schnorr signature.
+pub const schnorr_signature_bytes = 64
 
 /// The size of an ML-KEM-1024 encapsulation key.
 pub const kem_public_size = 1568
@@ -62,31 +78,31 @@ pub const mldsa_secret_size = 4032
 /// The size of an ML-DSA-65 signature.
 pub const mldsa_signature_size = 3309
 
-/// The size of a hybrid signature: the Ed25519 signature (64) followed by
+/// The size of a hybrid signature: the Schnorr signature (64) followed by
 /// the ML-DSA-65 signature (3309).
 pub const hybrid_signature_size = 3373
 
-/// An X25519 public key: exactly 32 bytes.
-pub opaque type X25519Public {
-  X25519Public(bytes: BitArray)
+/// A P-521 public key for key agreement: exactly 66 bytes, packed.
+pub opaque type P521Public {
+  P521Public(bytes: BitArray)
 }
 
-/// An X25519 secret key: exactly 32 bytes, held as a `Secret`.
-pub opaque type X25519Secret {
-  X25519Secret(secret: Secret)
+/// A P-521 secret key for key agreement: exactly 66 bytes, held as a `Secret`.
+pub opaque type P521Secret {
+  P521Secret(secret: Secret)
 }
 
-/// An Ed25519 public key: exactly 32 bytes.
-pub opaque type Ed25519Public {
-  Ed25519Public(bytes: BitArray)
+/// A Schnorr public key: exactly 32 bytes.
+pub opaque type SchnorrPublic {
+  SchnorrPublic(bytes: BitArray)
 }
 
-/// An Ed25519 secret key: exactly 32 bytes, held as a `Secret`.
-pub opaque type Ed25519Secret {
-  Ed25519Secret(secret: Secret)
+/// A Schnorr secret key: exactly 32 bytes, held as a `Secret`.
+pub opaque type SchnorrSecret {
+  SchnorrSecret(secret: Secret)
 }
 
-/// An Ed25519 signature: exactly 64 bytes.
+/// A Schnorr signature: exactly 64 bytes.
 pub opaque type Signature {
   Signature(bytes: BitArray)
 }
@@ -116,7 +132,7 @@ pub opaque type MldsaSecret {
   MldsaSecret(secret: Secret)
 }
 
-/// A hybrid signature: an Ed25519 signature and an ML-DSA-65 signature over
+/// A hybrid signature: a Schnorr signature and an ML-DSA-65 signature over
 /// one message. Built only by `hybrid_sign` or by `hybrid_signature`, which
 /// checks both sizes; neither half is reachable alone, so no caller can
 /// verify one and skip the other.
@@ -131,105 +147,106 @@ fn sized(bytes: BitArray, size: Int, what: String) -> Result(BitArray, Error) {
   }
 }
 
-/// An X25519 public key from 32 bytes.
+/// A P-521 public key from 66 bytes. Only the size is checked; a key that
+/// is no point of the curve fails in `dh`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_public(<<1, 2>>)
-/// // -> Error(Malformed("x25519 public key"))
+/// keys.p521_public(<<1, 2>>)
+/// // -> Error(Malformed("p-521 public key"))
 /// ```
-pub fn x25519_public(bytes: BitArray) -> Result(X25519Public, Error) {
-  sized(bytes, x25519_bytes, "x25519 public key")
-  |> result.map(X25519Public)
+pub fn p521_public(bytes: BitArray) -> Result(P521Public, Error) {
+  sized(bytes, p521_bytes, "p-521 public key")
+  |> result.map(P521Public)
 }
 
-/// The bytes of an X25519 public key.
+/// The bytes of a P-521 public key.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_public_bytes(public)
-/// // -> <<_:256>>
+/// keys.p521_public_bytes(public)
+/// // -> <<_:528>>
 /// ```
-pub fn x25519_public_bytes(key: X25519Public) -> BitArray {
+pub fn p521_public_bytes(key: P521Public) -> BitArray {
   key.bytes
 }
 
-/// An X25519 secret key from 32 bytes.
+/// A P-521 secret key from 66 bytes.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_secret(<<1, 2>>)
-/// // -> Error(Malformed("x25519 secret key"))
+/// keys.p521_secret(<<1, 2>>)
+/// // -> Error(Malformed("p-521 secret key"))
 /// ```
-pub fn x25519_secret(bytes: BitArray) -> Result(X25519Secret, Error) {
-  sized(bytes, x25519_bytes, "x25519 secret key")
-  |> result.map(fn(valid) { X25519Secret(secret.new(valid)) })
+pub fn p521_secret(bytes: BitArray) -> Result(P521Secret, Error) {
+  sized(bytes, p521_bytes, "p-521 secret key")
+  |> result.map(fn(valid) { P521Secret(secret.new(valid)) })
 }
 
-/// The bytes of an X25519 secret key. The caller is handling key material
+/// The bytes of a P-521 secret key. The caller is handling key material
 /// and should say why.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.expose_x25519_secret(key)
-/// // -> <<_:256>>
+/// keys.expose_p521_secret(key)
+/// // -> <<_:528>>
 /// ```
-pub fn expose_x25519_secret(key: X25519Secret) -> BitArray {
+pub fn expose_p521_secret(key: P521Secret) -> BitArray {
   secret.expose(key.secret)
 }
 
-/// An Ed25519 public key from 32 bytes.
+/// A Schnorr public key from 32 bytes.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.ed25519_public(<<1, 2>>)
-/// // -> Error(Malformed("ed25519 public key"))
+/// keys.schnorr_public(<<1, 2>>)
+/// // -> Error(Malformed("schnorr public key"))
 /// ```
-pub fn ed25519_public(bytes: BitArray) -> Result(Ed25519Public, Error) {
-  sized(bytes, ed25519_key_bytes, "ed25519 public key")
-  |> result.map(Ed25519Public)
+pub fn schnorr_public(bytes: BitArray) -> Result(SchnorrPublic, Error) {
+  sized(bytes, schnorr_key_bytes, "schnorr public key")
+  |> result.map(SchnorrPublic)
 }
 
-/// The bytes of an Ed25519 public key.
+/// The bytes of a Schnorr public key.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.ed25519_public_bytes(public)
+/// keys.schnorr_public_bytes(public)
 /// // -> <<_:256>>
 /// ```
-pub fn ed25519_public_bytes(key: Ed25519Public) -> BitArray {
+pub fn schnorr_public_bytes(key: SchnorrPublic) -> BitArray {
   key.bytes
 }
 
-/// An Ed25519 secret key from 32 bytes.
+/// A Schnorr secret key from 32 bytes.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.ed25519_secret(<<1, 2>>)
-/// // -> Error(Malformed("ed25519 secret key"))
+/// keys.schnorr_secret(<<1, 2>>)
+/// // -> Error(Malformed("schnorr secret key"))
 /// ```
-pub fn ed25519_secret(bytes: BitArray) -> Result(Ed25519Secret, Error) {
-  sized(bytes, ed25519_key_bytes, "ed25519 secret key")
-  |> result.map(fn(valid) { Ed25519Secret(secret.new(valid)) })
+pub fn schnorr_secret(bytes: BitArray) -> Result(SchnorrSecret, Error) {
+  sized(bytes, schnorr_key_bytes, "schnorr secret key")
+  |> result.map(fn(valid) { SchnorrSecret(secret.new(valid)) })
 }
 
-/// The bytes of an Ed25519 secret key. The caller is handling key material
+/// The bytes of a Schnorr secret key. The caller is handling key material
 /// and should say why.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.expose_ed25519_secret(key)
+/// keys.expose_schnorr_secret(key)
 /// // -> <<_:256>>
 /// ```
-pub fn expose_ed25519_secret(key: Ed25519Secret) -> BitArray {
+pub fn expose_schnorr_secret(key: SchnorrSecret) -> BitArray {
   secret.expose(key.secret)
 }
 
@@ -242,7 +259,7 @@ pub fn expose_ed25519_secret(key: Ed25519Secret) -> BitArray {
 /// // -> Error(Malformed("signature"))
 /// ```
 pub fn signature(bytes: BitArray) -> Result(Signature, Error) {
-  sized(bytes, ed25519_signature_bytes, "signature")
+  sized(bytes, schnorr_signature_bytes, "signature")
   |> result.map(Signature)
 }
 
@@ -385,7 +402,7 @@ pub fn expose_mldsa_secret(key: MldsaSecret) -> BitArray {
   secret.expose(key.secret)
 }
 
-/// A hybrid signature from its 3373-byte encoding: the Ed25519 signature,
+/// A hybrid signature from its 3373-byte encoding: the Schnorr signature,
 /// then the ML-DSA-65 signature.
 ///
 /// ## Examples
@@ -397,7 +414,7 @@ pub fn expose_mldsa_secret(key: MldsaSecret) -> BitArray {
 pub fn hybrid_signature(bytes: BitArray) -> Result(HybridSignature, Error) {
   case bytes {
     <<
-      classical:bytes-size(ed25519_signature_bytes),
+      classical:bytes-size(schnorr_signature_bytes),
       post_quantum:bytes-size(mldsa_signature_size),
     >> -> Ok(HybridSignature(Signature(classical), post_quantum))
 
@@ -405,7 +422,7 @@ pub fn hybrid_signature(bytes: BitArray) -> Result(HybridSignature, Error) {
   }
 }
 
-/// The encoding of a hybrid signature: the Ed25519 signature (64 bytes)
+/// The encoding of a hybrid signature: the Schnorr signature (64 bytes)
 /// followed by the ML-DSA-65 signature (3309 bytes).
 ///
 /// ## Examples
@@ -418,35 +435,33 @@ pub fn hybrid_signature_bytes(signature: HybridSignature) -> BitArray {
   <<signature.classical.bytes:bits, signature.post_quantum:bits>>
 }
 
-/// A fresh X25519 key pair from the suite, as `#(secret, public)`.
+/// A fresh P-521 key pair from the suite, as `#(secret, public)`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// let assert Ok(#(secret, public)) = keys.generate_x25519(suite)
+/// let assert Ok(#(secret, public)) = keys.generate_p521(suite)
 /// ```
-pub fn generate_x25519(
-  suite: Suite,
-) -> Result(#(X25519Secret, X25519Public), Error) {
-  let #(secret_bytes, public_bytes) = suite.x25519_keypair()
-  use secret <- result.try(x25519_secret(secret_bytes))
-  use public <- result.try(x25519_public(public_bytes))
+pub fn generate_p521(suite: Suite) -> Result(#(P521Secret, P521Public), Error) {
+  let #(secret_bytes, public_bytes) = suite.p521_keypair()
+  use secret <- result.try(p521_secret(secret_bytes))
+  use public <- result.try(p521_public(public_bytes))
   Ok(#(secret, public))
 }
 
-/// A fresh Ed25519 key pair from the suite, as `#(secret, public)`.
+/// A fresh Schnorr key pair from the suite, as `#(secret, public)`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// let assert Ok(#(secret, public)) = keys.generate_ed25519(suite)
+/// let assert Ok(#(secret, public)) = keys.generate_schnorr(suite)
 /// ```
-pub fn generate_ed25519(
+pub fn generate_schnorr(
   suite: Suite,
-) -> Result(#(Ed25519Secret, Ed25519Public), Error) {
-  let #(secret_bytes, public_bytes) = suite.ed25519_keypair()
-  use secret <- result.try(ed25519_secret(secret_bytes))
-  use public <- result.try(ed25519_public(public_bytes))
+) -> Result(#(SchnorrSecret, SchnorrPublic), Error) {
+  let #(secret_bytes, public_bytes) = suite.schnorr_keypair()
+  use secret <- result.try(schnorr_secret(secret_bytes))
+  use public <- result.try(schnorr_public(public_bytes))
   Ok(#(secret, public))
 }
 
@@ -481,8 +496,9 @@ pub fn generate_mldsa(
   Ok(#(secret, public))
 }
 
-/// The X25519 shared secret of `secret` and `public`. A low-order public key
-/// is `KeyAgreementFailed`.
+/// The P-521 shared secret of `secret` and `public`: the x coordinate of the
+/// shared point, 66 bytes. A public key that is no point of the curve, or not
+/// in its one packed form, is `KeyAgreementFailed`.
 ///
 /// ## Examples
 ///
@@ -492,15 +508,15 @@ pub fn generate_mldsa(
 /// ```
 pub fn dh(
   suite: Suite,
-  secret: X25519Secret,
-  public: X25519Public,
+  secret: P521Secret,
+  public: P521Public,
 ) -> Result(BitArray, Error) {
   // The secret key is the input of the agreement and goes no further.
-  suite.x25519(expose_x25519_secret(secret), public.bytes)
+  suite.p521_agree(expose_p521_secret(secret), public.bytes)
   |> result.replace_error(KeyAgreementFailed)
 }
 
-/// An Ed25519 signature over `message`.
+/// A Schnorr signature over `message`.
 ///
 /// ## Examples
 ///
@@ -509,19 +525,19 @@ pub fn dh(
 /// ```
 fn sign(
   suite: Suite,
-  secret: Ed25519Secret,
+  secret: SchnorrSecret,
   message: BitArray,
 ) -> Result(Signature, Error) {
   // The secret key is the input of the signature and goes no further.
   use bytes <- result.try(
-    suite.ed25519_sign(expose_ed25519_secret(secret), message)
+    suite.schnorr_sign(expose_schnorr_secret(secret), message)
     |> result.replace_error(PrimitiveFailed),
   )
 
   signature(bytes)
 }
 
-/// Whether `signature` is a valid Ed25519 signature over `message` by
+/// Whether `signature` is a valid Schnorr signature over `message` by
 /// `public`. Private on purpose: the only verifier a caller can reach is
 /// `hybrid_verify`, so no code path can accept the classical half alone.
 ///
@@ -533,14 +549,14 @@ fn sign(
 /// ```
 fn verify(
   suite: Suite,
-  public: Ed25519Public,
+  public: SchnorrPublic,
   message: BitArray,
   signature: Signature,
 ) -> Bool {
-  suite.ed25519_verify(public.bytes, message, signature.bytes)
+  suite.schnorr_verify(public.bytes, message, signature.bytes)
 }
 
-/// A hybrid signature over `message`: Ed25519 under `classical` and
+/// A hybrid signature over `message`: Schnorr under `classical` and
 /// ML-DSA-65 under `post_quantum`, both over the same bytes. The message
 /// is expected to begin with a domain-separation label, which is what
 /// keeps a signature made for one purpose from verifying for another.
@@ -549,11 +565,11 @@ fn verify(
 ///
 /// ```gleam
 /// let assert Ok(signature) =
-///   keys.hybrid_sign(suite, ed25519_secret, mldsa_secret, <<"m">>)
+///   keys.hybrid_sign(suite, schnorr_secret, mldsa_secret, <<"m">>)
 /// ```
 pub fn hybrid_sign(
   suite: Suite,
-  classical: Ed25519Secret,
+  classical: SchnorrSecret,
   post_quantum: MldsaSecret,
   message: BitArray,
 ) -> Result(HybridSignature, Error) {
@@ -574,7 +590,7 @@ pub fn hybrid_sign(
 }
 
 /// Whether `signature` is a valid hybrid signature over `message` by the
-/// two public keys: true only when the Ed25519 half verifies under
+/// two public keys: true only when the Schnorr half verifies under
 /// `classical` and the ML-DSA-65 half under `post_quantum`. A signature
 /// whose classical half alone is valid is refused, which is the whole
 /// point of the pair.
@@ -582,12 +598,12 @@ pub fn hybrid_sign(
 /// ## Examples
 ///
 /// ```gleam
-/// keys.hybrid_verify(suite, ed25519_public, mldsa_public, <<"m">>, sig)
+/// keys.hybrid_verify(suite, schnorr_public, mldsa_public, <<"m">>, sig)
 /// // -> True
 /// ```
 pub fn hybrid_verify(
   suite: Suite,
-  classical: Ed25519Public,
+  classical: SchnorrPublic,
   post_quantum: MldsaPublic,
   message: BitArray,
   signature: HybridSignature,

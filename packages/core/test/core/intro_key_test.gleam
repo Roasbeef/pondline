@@ -21,7 +21,7 @@ fn pair() {
 fn marked_suite() -> Suite {
   Suite(
     ..fake_suite.seeded(2),
-    x25519_keypair: fn() { #(run(171, 32), run(205, 32)) },
+    p521_keypair: fn() { #(run(171, 66), run(205, 66)) },
     kem_keypair: fn() { #(run(238, 3168), run(221, 1568)) },
   )
 }
@@ -31,12 +31,12 @@ fn run(value: Int, count: Int) -> BitArray {
   bit_array.concat(list.repeat(<<value>>, count))
 }
 
-/// A generated document is exactly 1601 bytes, begins with the version, and
-/// holds the X25519 half and then the encapsulation key.
+/// A generated document is exactly 1635 bytes, begins with the version, and
+/// holds the P-521 half and then the encapsulation key.
 pub fn a_generated_document_has_the_profile_shape_test() {
   let document = intro_key.encode(intro_key.public(pair()))
 
-  assert bit_array.byte_size(document) == 1601
+  assert bit_array.byte_size(document) == 1635
   assert bit_array.slice(document, 0, 1) == Ok(<<1>>)
 }
 
@@ -52,7 +52,7 @@ pub fn a_document_round_trips_test() {
 /// byte is.
 pub fn a_document_of_another_length_is_refused_test() {
   let document = intro_key.encode(intro_key.public(pair()))
-  let assert Ok(short) = bit_array.slice(document, 0, 1600)
+  let assert Ok(short) = bit_array.slice(document, 0, 1634)
 
   assert intro_key.decode(<<>>) == Error(intro_key.WrongLength)
   assert intro_key.decode(short) == Error(intro_key.WrongLength)
@@ -94,7 +94,7 @@ pub fn a_pair_round_trips_through_the_store_test() {
   let pair = pair()
   let stored = intro_key.to_secret(pair)
 
-  assert secret.byte_size(stored) == 4801
+  assert secret.byte_size(stored) == 4869
   assert intro_key.from_secret(stored) == Ok(pair)
 }
 

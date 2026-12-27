@@ -28,8 +28,8 @@ namespace Pondline.Room
 def digestBytes : Nat := 32
 
 /-- A member's room signing key: a packed P-521 point for libp521's Schnorr
-(66) then an ML-DSA-65 key (1952). Rooms do not use Ed25519; the pairwise
-identity keys of ADR-005 still do, and a room key is a separate key. -/
+(66) then an ML-DSA-65 key (1952). The pairwise identity keys are secp256k1
+Schnorr (ADR-021), and a room key is a separate key. -/
 def signingBytes : Nat := 2018
 
 /-- A room sealing key: a packed P-521 point for libp521's ECDH (66) then an

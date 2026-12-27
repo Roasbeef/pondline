@@ -135,21 +135,21 @@ cryptographer has reviewed this code.
   loopback), `keys` (locator, retrieve capability, AEAD key and nonce,
   commitment key, each under its own HKDF label), `seal` and `open` (the
   AEAD, then the HMAC commitment to the plaintext).
-- `core/intro_key` (ADR-017): `IntroKey` (the public 1601-byte document:
-  version 1, X25519 public key, ML-KEM-1024 encapsulation key; opaque),
+- `core/intro_key` (ADR-017): `IntroKey` (the public 1635-byte document:
+  version 1, P-521 public key (packed, 66 bytes), ML-KEM-1024 encapsulation key; opaque),
   `IntroKeyPair` (the document plus both private halves as typed secret
   keys; opaque, prints without them), `KeyHash` (SHA-256 of the document,
   32 bytes, opaque) with `prefix` (its first 8 bytes). `generate`,
   `encode`/`decode` (`DecodeError`: `WrongLength`, `UnknownVersion`),
-  `to_secret`/`from_secret` (the store form, 4801 bytes). `decode` does
+  `to_secret`/`from_secret` (the store form, 4869 bytes). `decode` does
   not run FIPS 203 §7.2's key check; the suite's encapsulation (OpenSSL)
   does, and `intro_seal.seal` reports it as `EncapsulationFailed`.
 - `core/intro_seal` (ADR-017, profile §13): `seal(suite, intro_key,
   Fields)` and `open(suite, Held, request)`. `Fields` is the ticket (a
   `Secret`), the deadline and the description; `Held` is the current key
   and an optional previous one. `open` returns `Error(Nil)` for every
-  refusal, in the profile's order: length, version, prefix, nonzero
-  X25519, decapsulation, AEAD, commitment, lengths, zero padding. The key
+  refusal, in the profile's order: length, version, prefix, the
+  P-521 agreement (an ephemeral key on the curve), decapsulation, AEAD, commitment, lengths, zero padding. The key
   schedule is one private function shared by both directions.
   `encode_plaintext`/`decode_plaintext` are the strict 512-byte plaintext
   codec; `seal_plaintext` seals a ready plaintext so tests can build
@@ -198,8 +198,8 @@ cryptographer has reviewed this code.
 - `core/grant` (ADR-015): `GrantToken` (an `Endpoint` and a 32-byte `Capability(Provision)`, opaque), `encode`/`decode` of the `plg1` codex32 text (131 characters onion, 75 loopback), domain-separated from `pl1` tickets.
 - `core/http1`: pure, total HTTP/1.1 framing for the mailbox binding; an
   incremental response parser bounded as bytes arrive.
-- `core/crypto/keys`, `identity`, `hkdf`: typed X25519, Ed25519, ML-DSA-65
-  and ML-KEM keys, and `HybridSignature` (Ed25519 and ML-DSA-65 over one
+- `core/crypto/keys`, `identity`, `hkdf`: typed P-521 agreement keys (66 bytes,
+  packed; ADR-022), Schnorr, ML-DSA-65 and ML-KEM keys, and `HybridSignature` (Schnorr and ML-DSA-65 over one
   message); the per-relationship `Identity` (two signing keys and an
   agreement key) whose `PublicIdentity` exists only with a verified hybrid
   binding; RFC 5869 HKDF.
@@ -336,10 +336,15 @@ None. `core` sends no messages and owns no processes.
   committed.
 - Authentication is hybrid (`docs/adr/005-hybrid-authentication.md`):
   every signature check (identity binding, both prekey signatures, the
-  joiner's transcript) requires the Ed25519 and the ML-DSA-65 half, and
+  joiner's transcript) requires the Schnorr and the ML-DSA-65 half, and
   `keys` has no function that verifies one half alone. `respond` verifies
   the transcript before any agreement. Each check is mutation-tested in
   `packages/primitives/test/primitives/hybrid_auth_test.gleam`.
+- `pqxdh.wire_version` names the handshake and its classical signature scheme
+  (2 is secp256k1 Schnorr; 1 was Ed25519 and is refused, ADR-021), and
+  `snapshot.format_version` moves with it. A new scheme takes a new number.
+  `snapshot.is_older` lets the daemon tell an older release's state from a
+  damaged one.
 - Skip bounds are checked before any key is derived; the skipped-key store
   evicts its oldest keys rather than refusing, and `decode_state` refuses
   a stored count over the bound.
@@ -369,7 +374,7 @@ None. `core` sends no messages and owns no processes.
   the commitment, accepting nonzero padding or a ticket or description
   length past its limit, ignoring the prefix, dropping `key_hash` from or
   reordering the extract's inputs, a mistyped label, an unbound header and
-  skipping the all-zero X25519 check each fail a test in
+  leaving the ephemeral key out of the schedule each fail a test in
   `test/core/intro_seal_test.gleam` or in
   `packages/primitives/test/primitives/intro_seal_test.gleam`, which
   reproduces the independent vectors in `intro_seal_vectors.txt` byte for

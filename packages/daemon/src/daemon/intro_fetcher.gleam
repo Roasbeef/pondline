@@ -25,7 +25,7 @@
 //// ## What a batch costs
 ////
 //// A batch is at most `limits.fetch_batch_envelopes` requests. Opening one
-//// costs at most one X25519 agreement and one ML-KEM decapsulation, and a
+//// costs at most one P-521 agreement and one ML-KEM decapsulation, and a
 //// wrong key prefix or length costs neither. Each is opened here, in a
 //// process of its own, so the single writer never waits for it. It is
 //// opened just before it is committed, so a batch the daemon has no room

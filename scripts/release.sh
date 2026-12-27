@@ -27,6 +27,9 @@
 #     bundled crypto NIF rewritten to load it by a path relative to itself;
 #   - the pondline-tor sidecar, with any non-system library it links
 #     bundled the same way;
+#   - the Schnorr NIF (ADR-021), inside the primitives package's priv
+#     directory. It compiles libsecp256k1 in, so it links only the system
+#     libraries;
 #   - BUILD, the version, commit and platform the launchers report, and
 #     install.sh, so an unpacked tarball can install itself.
 #
@@ -236,9 +239,15 @@ app_vsn() {
   sed -n 's/.*{vsn, *"\([^"]*\)"}.*/\1/p' "$1"/ebin/*.app | head -n 1
 }
 
+# The Schnorr NIF goes into packages/primitives/priv, which the shipments
+# below copy. Always this checkout's own build: it signs, so a stale one
+# must not ship.
+echo "==> schnorr NIF"
+make -C "$ROOT" schnorr >/dev/null
+
 # The Gleam packages of every program. Putting them under lib/ puts their
 # ebin directories on the code path with no -pa flags, and makes
-# code:priv_dir/1 work for esqlite's NIF. A package both programs use is
+# code:priv_dir/1 work for the two NIFs, esqlite's and the Schnorr one. A package both programs use is
 # copied once; if the two shipments disagree on its version the build
 # stops, because one lib/ can hold only one.
 for program in "${PROGRAMS[@]}"; do
@@ -262,6 +271,15 @@ for program in "${PROGRAMS[@]}"; do
     if [ -d "$pkg/priv" ]; then cp -R "$pkg/priv" "$REL/lib/$name/priv"; fi
   done
 done
+
+# The daemon cannot pair without the NIF, so a shipment that lost it stops
+# the build. That it links nothing outside the system is the leak check's
+# business, at the end.
+SCHNORR_SO="$REL/lib/primitives/priv/pondline_schnorr.so"
+[ -f "$SCHNORR_SO" ] || {
+  echo "release.sh: the shipment has no Schnorr NIF at $SCHNORR_SO" >&2
+  exit 1
+}
 
 # ----------------------------------------------------------------- openssl
 
@@ -300,13 +318,13 @@ linked_libs "$TOR" | while read -r dep; do
 done
 rmdir "$REL/bin/lib" 2>/dev/null || true
 
-# The sqlite NIF records its build-tree path as its install name. The VM
-# loads it by file path so this is harmless, but the leak check below
-# would rightly flag it, so make it relative. On Linux, strip debug
+# The sqlite and Schnorr NIFs record their build-tree paths as their install
+# names. The VM loads them by file path, so this is harmless, but the leak
+# check below would rightly flag them, so make them relative. On Linux, strip debug
 # sections from the copied ELF binaries and shared objects so the unpacked
 # bundle matches the ~50 MB footprint of macOS.
 if [ "$OS" = darwin ]; then
-  for nif in "$REL"/lib/esqlite/priv/*.so; do
+  for nif in "$REL"/lib/esqlite/priv/*.so "$SCHNORR_SO"; do
     install_name_tool -id "@loader_path/$(basename "$nif")" "$nif" 2>/dev/null
     codesign --force --sign - "$nif" 2>/dev/null
   done

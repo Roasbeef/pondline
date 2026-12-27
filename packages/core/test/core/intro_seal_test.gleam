@@ -5,8 +5,6 @@
 //// are `packages/primitives/test/primitives/intro_seal_test.gleam`.
 
 import core/crypto/fake_suite
-import core/crypto/hkdf
-import core/crypto/keys
 import core/crypto/suite.{type Suite, Suite}
 import core/intro_key.{type IntroKeyPair}
 import core/intro_seal.{type Fields, Fields, Held}
@@ -253,12 +251,21 @@ pub fn seal_plaintext_refuses_another_length_test() {
     == Error(intro_seal.PlaintextLength)
 }
 
-/// A suite whose X25519 returns all zeros, which the profile aborts on
-/// even though the suite did not refuse it.
-pub fn seal_aborts_on_an_all_zero_agreement_test() {
-  let zero = Suite(..suite(), x25519: fn(_, _) { Ok(<<0:256>>) })
+/// A key whose P-521 half the suite refuses, as the real one refuses a key
+/// that is no point of the curve, is reported and nothing is sealed.
+pub fn seal_reports_a_refused_agreement_test() {
+  let refusing =
+    Suite(
+      ..suite(),
+      p521_agree: fn(_, _) { Error(Nil) },
+      kem_encapsulate: fn(_) { panic as "encapsulation reached" },
+    )
 
-  assert intro_seal.seal(zero, intro_key.public(pair(1)), fields(<<>>, <<>>))
+  assert intro_seal.seal(
+      refusing,
+      intro_key.public(pair(1)),
+      fields(<<>>, <<>>),
+    )
     == Error(intro_seal.KeyAgreementFailed)
 }
 
@@ -282,7 +289,7 @@ pub fn seal_reports_a_refused_encapsulation_test() {
 pub fn a_changed_byte_is_refused_everywhere_test() {
   let pair = pair(1)
   let request = sealed(pair, fields(<<"pl1-ticket":utf8>>, <<"hello":utf8>>))
-  let positions = [0, 1, 8, 9, 40, 41, 1000, 1608, 1609, 1640, 1641, 2000, 2168]
+  let positions = [0, 1, 8, 9, 74, 75, 1000, 1642, 1643, 1674, 1675, 2000, 2202]
 
   assert positions
     |> list_all(fn(at) {
@@ -301,7 +308,7 @@ fn list_all(items: List(a), check: fn(a) -> Bool) -> Bool {
 pub fn a_request_of_another_length_is_refused_test() {
   let pair = pair(1)
   let request = sealed(pair, fields(<<"t":utf8>>, <<>>))
-  let assert Ok(short) = bit_array.slice(request, 0, 2168)
+  let assert Ok(short) = bit_array.slice(request, 0, 2202)
 
   assert intro_seal.open(suite(), held(pair), short) == Error(Nil)
   assert intro_seal.open(suite(), held(pair), <<request:bits, 0>>) == Error(Nil)
@@ -322,7 +329,7 @@ pub fn a_changed_commitment_alone_is_refused_test() {
   let pair = pair(1)
   let request = sealed(pair, fields(<<"t":utf8>>, <<>>))
 
-  assert intro_seal.open(suite(), held(pair), flip(request, 1609)) == Error(Nil)
+  assert intro_seal.open(suite(), held(pair), flip(request, 1643)) == Error(Nil)
 }
 
 /// Padding that is not all zero is refused though the request is validly
@@ -369,7 +376,7 @@ pub fn a_length_byte_of_255_is_refused_test() {
 fn tripwire() -> Suite {
   Suite(
     ..suite(),
-    x25519: fn(_, _) { panic as "x25519 reached" },
+    p521_agree: fn(_, _) { panic as "agreement reached" },
     kem_decapsulate: fn(_, _) { panic as "decapsulation reached" },
     aead_open: fn(_, _, _, _) { panic as "aead reached" },
   )
@@ -395,59 +402,17 @@ pub fn an_unknown_prefix_is_refused_before_any_agreement_test() {
   assert intro_seal.open(tripwire(), held(pair), flip(request, 1)) == Error(Nil)
 }
 
-/// An all-zero X25519 result is refused before the decapsulation, even
-/// when the request is otherwise valid under that result. The request is
-/// built by hand with a suite whose agreement is zero, which `seal` itself
-/// refuses to do.
-pub fn an_all_zero_agreement_is_refused_before_decapsulation_test() {
+/// An ephemeral key the suite refuses ends the open before the
+/// decapsulation, even when the request is otherwise valid.
+pub fn a_refused_agreement_ends_before_decapsulation_test() {
   let pair = pair(1)
-  let zero = Suite(..suite(), x25519: fn(_, _) { Ok(<<0:256>>) })
-  let request = forge(zero, intro_key.public(pair))
-  let guarded =
-    Suite(..zero, kem_decapsulate: fn(_, _) { panic as "decapsulation reached" })
-
-  // Under the same suite and the zero agreement the forgery would open.
-  assert intro_seal.open(zero, held(pair), request) == Error(Nil)
-  assert intro_seal.open(guarded, held(pair), request) == Error(Nil)
-}
-
-/// Builds a request the way `seal` does, with every step explicit and a
-/// zero X25519 agreement, so a test can ask whether `open` refuses it. It
-/// repeats the profile's schedule on purpose: the point is to be a second
-/// reading of §13.
-fn forge(suite: Suite, key: intro_key.IntroKey) -> BitArray {
-  let ephemeral = <<9:256>>
-  let assert Ok(#(shared_m, ciphertext)) =
-    keys.kem_encapsulate(suite, intro_key.kem_public(key))
-  let ciphertext = keys.kem_ciphertext_bytes(ciphertext)
-  let hash = intro_key.key_hash(suite, key)
-  let header = <<
-    1,
-    intro_key.prefix(hash):bits,
-    ephemeral:bits,
-    ciphertext:bits,
-  >>
-  let prk =
-    hkdf.extract(suite, <<"Pondline_IntroSeal_v1":utf8>>, <<
-      shared_m:bits,
-      0:256,
-      ephemeral:bits,
-      ciphertext:bits,
-      intro_key.hash_to_bytes(hash):bits,
-    >>)
-  let assert Ok(<<aead_key:bytes-size(32), nonce:bytes-size(12)>>) =
-    hkdf.expand(suite, prk, <<"Pondline_IntroSealKey_v1":utf8>>, 44)
-  let assert Ok(commit_key) =
-    hkdf.expand(suite, prk, <<"Pondline_IntroSealCommitment_v1":utf8>>, 32)
-  let assert Ok(plaintext) =
-    intro_seal.encode_plaintext(fields(<<"t":utf8>>, <<>>))
-  let assert Ok(sealed) =
-    suite.aead_seal(
-      aead_key,
-      nonce,
-      <<"Pondline_IntroRequest_v1":utf8, header:bits>>,
-      plaintext,
+  let request = sealed(pair, fields(<<"t":utf8>>, <<>>))
+  let refusing =
+    Suite(
+      ..suite(),
+      p521_agree: fn(_, _) { Error(Nil) },
+      kem_decapsulate: fn(_, _) { panic as "decapsulation reached" },
     )
 
-  <<header:bits, suite.hmac_sha256(commit_key, plaintext):bits, sealed:bits>>
+  assert intro_seal.open(refusing, held(pair), request) == Error(Nil)
 }

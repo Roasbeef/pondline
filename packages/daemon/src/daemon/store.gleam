@@ -184,6 +184,11 @@ pub type Error {
   /// The file was written by a newer build than this one.
   FutureSchema(found: Int, supported: Int)
 
+  /// A stored relationship or offer was written by an older release, whose
+  /// identities this one cannot verify (ADR-021). The row is not damaged,
+  /// and no migration can carry it over: the contacts must pair again.
+  OlderState
+
   /// A stored value does not decode as what its column promises, or a
   /// commit was asked to write something its rows cannot hold.
   Corrupt(detail: String)
@@ -637,6 +642,105 @@ pub fn open_with(
       let _ = sqlight.close(connection)
       Error(error)
     }
+  }
+}
+
+/// Refuses a database whose contacts or pending offers an older release
+/// wrote. A daemon asks before it starts: running on such a database, it
+/// could pair anew but would answer every request about an old contact with
+/// a storage error. Any other bad row is left for the read that needs it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.refuse_older_state(store)
+/// // -> Error(OlderState)
+/// ```
+pub fn refuse_older_state(store: Store) -> Result(Nil, Error) {
+  // Every offer that could still be redeemed has a deadline before the
+  // largest integer SQLite holds.
+  let pending = expirable_offers(store, Instant(9_223_372_036_854_775_807))
+
+  // Either table is enough to refuse: a pending offer carries the same
+  // identities a contact does.
+  case contacts(store), pending {
+    Error(OlderState), _ | _, Error(OlderState) -> Error(OlderState)
+    _, _ -> Ok(Nil)
+  }
+}
+
+/// What `file_age` found in a database file it has not opened as a store.
+pub type FileAge {
+  /// Some contact or pending offer was written by an older release, whose
+  /// snapshots this one cannot read. The daemon must not start on it.
+  OlderRelease
+
+  /// No row is from an older release: the file is this release's, is empty,
+  /// or does not exist yet. A newer schema is `open`'s to refuse.
+  NotOlder
+}
+
+/// Finds whether a database file holds contacts or pending offers that an
+/// older release wrote, before anything changes it. `refuse_older_state` asks the
+/// same of an open store, but `open` migrates first, and a file migrated
+/// past the schema of the release that wrote it can no longer be opened by
+/// that release. An operator who is refused should still be able to go back
+/// to it and keep their contacts, so a daemon asks this before it opens.
+///
+/// The connection is a plain one, with no pragmas and no migration, and it
+/// changes nothing in a file that exists (SQLite creates an empty one that
+/// does not). Both tables have held their snapshots in a `blob` column
+/// since the first schema, so one query serves every release. A file that
+/// does not exist yet, or has no schema, has nothing to refuse.
+///
+/// ## Examples
+///
+/// ```gleam
+/// store.file_age("/var/lib/pondline/daemon.db")
+/// // -> Ok(OlderRelease)
+/// ```
+pub fn file_age(path: String) -> Result(FileAge, Error) {
+  use connection <- result.try(sqlight.open(path) |> result.map_error(Sql))
+  let checked = older_rows(connection)
+  let closed = sqlight.close(connection) |> result.map_error(Sql)
+
+  // The connection is closed whatever the rows say.
+  use heads <- result.try(checked)
+  use Nil <- result.try(closed)
+
+  // One old row is enough: the release that wrote it wrote them all.
+  case list.any(heads, snapshot.is_older) {
+    True -> Ok(OlderRelease)
+    False -> Ok(NotOlder)
+  }
+}
+
+/// The first bytes of every stored snapshot, enough for `snapshot.is_older`,
+/// or none for a file with no schema yet.
+fn older_rows(connection: sqlight.Connection) -> Result(List(BitArray), Error) {
+  use versions <- result.try(
+    sqlight.query(
+      "PRAGMA user_version",
+      on: connection,
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+    |> result.map_error(Sql),
+  )
+
+  // Version 0 is a new or empty file, which has neither table.
+  case versions {
+    [0] | [] -> Ok([])
+
+    _ ->
+      sqlight.query(
+        "SELECT substr(blob, 1, 8) FROM relationships
+         UNION ALL SELECT substr(blob, 1, 8) FROM offers",
+        on: connection,
+        with: [],
+        expecting: decode.at([0], decode.bit_array),
+      )
+      |> result.map_error(Sql)
   }
 }
 
@@ -3526,7 +3630,7 @@ fn contact_record(
 
   use relationship <- result.try(
     snapshot.decode_relationship(store.suite, blob)
-    |> result.map_error(fn(_) { corrupt("relationships") }),
+    |> result.map_error(fn(_) { unreadable(blob, "relationships") }),
   )
 
   Ok(ContactRecord(version:, description:, relationship:))
@@ -3541,7 +3645,7 @@ fn offer_record(
 
   use offer <- result.try(
     snapshot.decode_offer(store.suite, blob)
-    |> result.map_error(fn(_) { corrupt("offers") }),
+    |> result.map_error(fn(_) { unreadable(blob, "offers") }),
   )
 
   Ok(OfferRecord(version:, description:, offer:))
@@ -3686,6 +3790,15 @@ fn parse_incident_kind(name: String) -> Result(IncidentKind, Error) {
 
 fn corrupt(table: String) -> Error {
   Corrupt("a row of " <> table <> " does not decode")
+}
+
+/// Why a snapshot blob of `table` did not decode: an older release wrote it,
+/// or it is damaged.
+fn unreadable(blob: BitArray, table: String) -> Error {
+  case snapshot.is_older(blob) {
+    True -> OlderState
+    False -> corrupt(table)
+  }
 }
 
 /// The `phase` column of a relationship.

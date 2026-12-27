@@ -1,6 +1,6 @@
-%% The Erlang shim behind `primitives/dnssec_verifier`: the three OTP crypto
+%% The Erlang shim behind `primitives/dnssec_verifier`: the four OTP crypto
 %% calls the DNSSEC chain verifier needs that `primitives_ffi` does not
-%% already wrap. Ed25519 and SHA-256 reuse `primitives_ffi`.
+%% already wrap. SHA-256 reuses `primitives_ffi`.
 %%
 %% Every verification catches every exception and answers false. The inputs
 %% are bytes from a DNSSEC chain, which anyone on the path may have
@@ -11,7 +11,8 @@
 %% bytes back.
 -module(primitives_dnssec_ffi).
 
--export([rsa_sha256_verify/4, ecdsa_p256_sha256_verify/3, sha384/1]).
+-export([rsa_sha256_verify/4, ecdsa_p256_sha256_verify/3, ed25519_verify/3,
+         sha384/1]).
 
 %% RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 section 8.2, RFC 5702).
 %% crypto takes a binary key component as an mpint (a four-byte length
@@ -36,6 +37,18 @@ ecdsa_p256_sha256_verify(Point, Data, Signature) ->
         _ -> false
     catch _:_ -> false
     end.
+
+%% Ed25519 (RFC 8080), for zones whose operators sign with it. Pondline makes
+%% no Ed25519 key or signature of its own (ADR-021), so only verification is
+%% bound.
+ed25519_verify(Public, Data, Signature)
+  when byte_size(Public) =:= 32, byte_size(Signature) =:= 64 ->
+    try crypto:verify(eddsa, none, Data, Signature, [Public, ed25519]) of
+        true -> true;
+        _ -> false
+    catch _:_ -> false
+    end;
+ed25519_verify(_, _, _) -> false.
 
 %% SHA-384, the second DS digest type (RFC 6605 section 2). Total for any
 %% binary, so it is not wrapped.

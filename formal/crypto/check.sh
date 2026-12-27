@@ -79,11 +79,11 @@ command -v cpp >/dev/null || { echo "cpp not on PATH" >&2; exit 2; }
 table=$(cat <<'EOF'
 pairing | base                 |                                             | TTTTTTTTT
 pairing | break_dh             | BREAK_DH                                    | TTTTTTTTT
-pairing | quantum              | BREAK_DH BREAK_ED                           | TTTTTTTTT
+pairing | quantum              | BREAK_DH BREAK_EC                           | TTTTTTTTT
 pairing | pq_broken            | BREAK_KEM BREAK_ML                          | TTTTTTTTT
 pairing | weak_kem             | WEAK_KEM                                    | TTTTTTTTT
 pairing | leak                 | LEAK_INVITATION                             | TTTTFTTTT
-pairing | leak_quantum         | LEAK_INVITATION BREAK_DH BREAK_ED           | TTTTFTTTT
+pairing | leak_quantum         | LEAK_INVITATION BREAK_DH BREAK_EC           | TTTTFTTTT
 pairing | leak_pq_broken       | LEAK_INVITATION BREAK_KEM BREAK_ML          | TTTTFTTTT
 pairing | leak_weak_kem        | LEAK_INVITATION WEAK_KEM                    | TTTTFTTTT
 pairing | fs_longterm          | REVEAL_LT                                   | TTTTTTTTT
@@ -95,8 +95,8 @@ pairing | no_sig_leak          | NO_TRANSCRIPT_SIG LEAK_INVITATION           | T
 pairing | no_sig_leak_dh       | NO_TRANSCRIPT_SIG LEAK_INVITATION BREAK_DH  | TTTFFFTTT
 pairing | no_ct_weak_kem       | NO_CT_IN_SIG WEAK_KEM                       | TTTTFFTTF
 pairing | no_ct_weak_kem_kdf   | NO_CT_IN_SIG WEAK_KEM CT_IN_KDF             | TTTTTTTTT
-pairing | ed_only_leak_ed      | ONE_HALF_ED LEAK_INVITATION BREAK_ED        | TTTTFTTTT
-pairing | ed_only_leak_quantum | ONE_HALF_ED LEAK_INVITATION BREAK_ED BREAK_DH | TTTFFFTTT
+pairing | ec_only_leak_ec      | ONE_HALF_EC LEAK_INVITATION BREAK_EC        | TTTTFTTTT
+pairing | ec_only_leak_quantum | ONE_HALF_EC LEAK_INVITATION BREAK_EC BREAK_DH | TTTFFFTTT
 pairing | ml_only_leak_pq      | ONE_HALF_ML LEAK_INVITATION BREAK_ML BREAK_KEM | TTTTFTTTT
 pairing | ml_only_leak_ml_dh   | ONE_HALF_ML LEAK_INVITATION BREAK_ML BREAK_DH | TTTFFFTTT
 pairing | no_ad                | NO_AD                                       | TTTTTTTTT

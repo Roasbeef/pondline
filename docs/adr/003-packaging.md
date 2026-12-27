@@ -382,3 +382,12 @@ Measured on Linux 6.12 x86_64 (`Ubuntu 24.04.5 LTS`, `glibc 2.39`):
 ### `pondline-update` and CI/Release pipelines
 
 `scripts/fetch-release.sh` ships inside every release as `bin/pondline-update` (linked into `$PREFIX/bin/pondline-update` by `scripts/install.sh`) and is published as `install.sh` on GitHub Releases. Because `gleam_httpc` and `inets` remain forbidden inside the BEAM bundle, clearnet release fetching lives in this standalone shell script: it verifies the 64-hex SHA-256 digest before `tar` reads the archive, serializes concurrent runs on `$PREFIX/.pondline-update.lock`, and delegates atomic `current` symlink switching and live-tree retention to the unpacked archive's `install.sh`. `scripts/test-update.sh` verifies fresh installation, single-byte tamper refusal before unpack, live-process retention across an atomic version switch, and post-exit tree pruning on both macOS arm64 and bare Ubuntu 24.04. `.github/workflows/ci.yml` and `.github/workflows/release.yml` automate both platforms.
+
+## Addendum (2026-12-27): the Schnorr NIF
+
+A release also holds `lib/primitives/priv/pondline_schnorr.so`
+([ADR-021](021-schnorr-identities.md)). `scripts/release.sh` builds it with
+`make schnorr` before the shipments, stops if a shipment has lost it, and
+gives it the same install-name and signing treatment on macOS as esqlite's
+NIF. It links only system libraries, which the existing leak check covers.
+`make release-smoke` signs and verifies with it in the bundled VM.

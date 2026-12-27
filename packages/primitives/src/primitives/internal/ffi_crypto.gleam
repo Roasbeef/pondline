@@ -1,12 +1,13 @@
 //// The foreign bindings behind `primitives`, confined here by the FFI rule
 //// (`docs/gleam-style.md` Part IV §4).
 ////
-//// No pure alternative exists for any of these: X25519, Ed25519, ML-KEM,
-//// ML-DSA, ChaCha20-Poly1305 and HMAC must come from a reviewed constant-time
-//// implementation, and on the BEAM that is OTP's `crypto` application over
-//// OpenSSL. Each binding goes through `primitives_ffi`, which catches every
-//// exception so that no OpenSSL error, and with it no key material, reaches
-//// a crash report.
+//// No pure alternative exists for any of these: X25519, P-521, ML-KEM,
+//// ML-DSA, ChaCha20-Poly1305 and HMAC must come from a reviewed
+//// constant-time implementation, and on the BEAM that is OTP's `crypto`
+//// application over OpenSSL. `crypto` has no Schnorr signature, so that one
+//// comes from libsecp256k1 through the package's own NIF (ADR-021). Each
+//// binding goes through `primitives_ffi`, which catches every exception so
+//// that no error, and with it no key material, reaches a crash report.
 
 /// `crypto:strong_rand_bytes/1`, the OS CSPRNG.
 @external(erlang, "primitives_ffi", "random_bytes")
@@ -40,24 +41,34 @@ pub fn x25519_public(secret: BitArray) -> Result(BitArray, Nil)
 @external(erlang, "primitives_ffi", "x25519")
 pub fn x25519(secret: BitArray, public: BitArray) -> Result(BitArray, Nil)
 
-/// `crypto:generate_key(eddsa, ed25519)`, returned secret first.
-@external(erlang, "primitives_ffi", "ed25519_keypair")
-pub fn ed25519_keypair() -> #(BitArray, BitArray)
+/// `crypto:generate_key(ecdh, secp521r1)`, returned secret first, the
+/// public key packed into 66 bytes.
+@external(erlang, "primitives_ffi", "p521_keypair")
+pub fn p521_keypair() -> #(BitArray, BitArray)
 
-/// `crypto:generate_key(eddsa, ed25519, Secret)`.
-@external(erlang, "primitives_ffi", "ed25519_public")
-pub fn ed25519_public(secret: BitArray) -> Result(BitArray, Nil)
+/// `crypto:generate_key(ecdh, secp521r1, Secret)`, packed the same way.
+@external(erlang, "primitives_ffi", "p521_public")
+pub fn p521_public(secret: BitArray) -> Result(BitArray, Nil)
 
-/// `crypto:sign(eddsa, none, Message, [Secret, ed25519])`.
-@external(erlang, "primitives_ffi", "ed25519_sign")
-pub fn ed25519_sign(
+/// `crypto:compute_key(ecdh, Public, Secret, secp521r1)` on a packed key.
+@external(erlang, "primitives_ffi", "p521_agree")
+pub fn p521_agree(secret: BitArray, public: BitArray) -> Result(BitArray, Nil)
+
+/// BIP 340 `PubKey`: the 32-byte x-only public key of a secret.
+@external(erlang, "primitives_ffi", "schnorr_public")
+pub fn schnorr_public(secret: BitArray) -> Result(BitArray, Nil)
+
+/// BIP 340 `Sign`, with the 32 bytes of auxiliary randomness given.
+@external(erlang, "primitives_ffi", "schnorr_sign")
+pub fn schnorr_sign(
   secret: BitArray,
   message: BitArray,
+  aux: BitArray,
 ) -> Result(BitArray, Nil)
 
-/// `crypto:verify(eddsa, none, Message, Signature, [Public, ed25519])`.
-@external(erlang, "primitives_ffi", "ed25519_verify")
-pub fn ed25519_verify(
+/// BIP 340 `Verify`.
+@external(erlang, "primitives_ffi", "schnorr_verify")
+pub fn schnorr_verify(
   public: BitArray,
   message: BitArray,
   signature: BitArray,

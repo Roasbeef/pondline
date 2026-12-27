@@ -95,3 +95,22 @@ ML-KEM it is checked by sizes, round trips and rejections.
 ## Addendum: 2026-11-02
 
 The project was renamed from Reedwire, and this record was updated to match. [ADR-014](014-the-name-is-pondline.md) has the decision.
+
+## Addendum (2026-12-27): one primitive comes from a native module
+
+[ADR-021](021-schnorr-identities.md) amends this record. Ed25519 is no longer
+one of Pondline's primitives. The classical signature is BIP 340 Schnorr over
+secp256k1, which OTP's `crypto` doesn't have, so it comes from libsecp256k1
+through a small NIF in `native/pondline-schnorr`. "The primitives in OTP's
+`crypto` application" above is true of every other primitive. The rest of the
+decision stands: the protocols and the ratchet state are Gleam values, and
+the module gives three pure functions and holds no protocol state. The OTP
+binding for Ed25519 now only verifies, for DNSSEC (ADR-017).
+
+## Addendum (2026-12-27): key agreement is P-521
+
+[ADR-022](022-p521-key-agreement.md) amends this record. Pairing, the
+ratchet and the intro seal agree on P-521 instead of X25519. P-521 ECDH is in
+OTP's `crypto`, so it adds no native code, and the decision above holds for it
+as written. X25519 stays one of the primitives, for the spoken-code PAKE
+alone (ADR-016).

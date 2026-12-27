@@ -147,7 +147,7 @@ pub const max_message_bytes = 67_584
 /// The largest encoded `Hello`: a route, a description and framing (1 KiB).
 pub const max_hello_bytes = 1024
 
-/// The largest invitation file: the bundle (13 736 bytes, most of it the
+/// The largest invitation file: the bundle (13 804 bytes, most of it the
 /// inviter's hybrid identity and the two hybrid prekey signatures), a
 /// route and a description, with framing (16 KiB). The largest file the
 /// codecs can produce is about 14.6 KB.
@@ -234,16 +234,16 @@ pub const max_intro_request_bytes = 4096
 /// The exact length of a sealed intro request (crypto profile §13):
 /// version, key prefix, ephemeral key, ML-KEM ciphertext, commitment, and
 /// the sealed plaintext with its tag.
-pub const intro_request_bytes = 2169
+pub const intro_request_bytes = 2203
 
 /// The fixed length an intro request's plaintext is padded to. The
 /// largest plaintext, a ticket and a description at their limits with
 /// their lengths and the deadline, is 459 bytes.
 pub const intro_plaintext_bytes = 512
 
-/// The length of an intro key document: a version byte, an X25519 public
+/// The length of an intro key document: a version byte, a P-521 public
 /// key and an ML-KEM-1024 encapsulation key (crypto profile §13).
-pub const intro_key_bytes = 1601
+pub const intro_key_bytes = 1635
 
 /// How many intro key documents an intro queue holds: the current key
 /// and, during a rotation, its predecessor (ADR-017).

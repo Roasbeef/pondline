@@ -1,7 +1,7 @@
 (* Pondline named intro requests (ADR-017, docs/crypto-profile-v1.md section
  * 13), modelled from the profile's bytes before any code exists.
  *
- * A named daemon N holds an intro key, an X25519 pair and an ML-KEM-1024
+ * A named daemon N holds an intro key, a P-521 pair and an ML-KEM-1024
  * pair, and publishes only its hash in a name record. A requester Q
  * resolves the name to (mailbox, queue, key_hash), fetches the IntroKey
  * document from the intro mailbox, checks its hash, mints a ticket of its
@@ -21,9 +21,9 @@
  * The seal is profile section 13 byte for byte, with one symbol per KDF
  * call that the profile spells as an Extract and an Expand:
  *
- *   ss_x   = X25519(e, x_pub)
+ *   ss_p   = ECDH-P521(e, x_pub)
  *   ct, ss_m = Encaps(mlkem_ek)
- *   PRK    = Extract("Pondline_IntroSeal_v1", ss_m || ss_x || E || ct || key_hash)
+ *   PRK    = Extract("Pondline_IntroSeal_v1", ss_m || ss_p || E || ct || key_hash)
  *   key    = Expand(PRK, "...IntroSealKey_v1")    (the key and nonce, one symbol)
  *   ck     = Expand(PRK, "...IntroSealCommitment_v1")
  *   header = version || kprefix(key_hash) || E || ct
@@ -46,7 +46,7 @@
  * where that one starts, as ticket.pv.in does.
  *
  * Scenario macros (adversary capabilities):
- *   BREAK_DH      the attacker computes any X25519 agreement from two public
+ *   BREAK_DH      the attacker computes any P-521 agreement from two public
  *                 keys: a quantum adversary against the classical half.
  *   BREAK_KEM     the attacker decapsulates any ML-KEM ciphertext made to a
  *                 real key: the lattice half broken.
@@ -57,7 +57,7 @@
  *
  * Mutation macros (protocol defects, each checked for an attack):
  *   UNBOUND_COMBINER  the extract omits ct and key_hash (PQXDH's HKDF
- *                     input: ss_m || ss_x || E).
+ *                     input: ss_m || ss_p || E).
  *   UNBOUND_AAD       the AEAD's associated data is the label alone: the
  *                     header is not authenticated by the AEAD.
  *   NO_HASH_CHECK     Q seals to whatever IntroKey the mailbox serves,
@@ -68,8 +68,8 @@
 set attacker = active.
 set ignoreTypes = false.
 
-type xsk.      (* X25519 secret *)
-type xpk_t.    (* X25519 public *)
+type xsk.      (* P-521 ECDH secret *)
+type xpk_t.    (* P-521 ECDH public, packed *)
 type kemsk.    (* ML-KEM-1024 decapsulation key *)
 type kempk_t.  (* ML-KEM-1024 encapsulation key *)
 type rand.     (* encapsulation randomness *)
@@ -96,7 +96,7 @@ const label_commitment: bitstring.  (* Pondline_TicketCommitment_v1 *)
 const label_blob: bitstring.        (* Pondline_TicketBlob_v1 *)
 const label_hello: bitstring.       (* the Hello, from the invitation *)
 
-(* --------------------------------------------------------------- X25519 *)
+(* ------------------------------------------------- P-521 key agreement *)
 
 (* The oriented encoding of pairing.pv.in: an agreement is dhpk(L, R), L the
  * public key on the requester's side and R the one on the named daemon's,
@@ -156,16 +156,16 @@ fun aead(bitstring, bitstring, bitstring): bitstring.  (* key, aad, plaintext *)
 fun adec(bitstring, bitstring, bitstring): bitstring
 reduc forall k: bitstring, ad: bitstring, m: bitstring; adec(k, ad, aead(k, ad, m)) = m.
 
-(* IntroKey = version || x25519_public || mlkem1024_ek, a data constructor:
+(* IntroKey = version || p521_public || mlkem1024_ek, a data constructor:
  * anyone can assemble a document, including one that mixes an honest half
  * with a half of its own. *)
 fun introkey(xpk_t, kempk_t): bitstring [data].
 
 (* The combiner's input, as profile section 13 fixes it. *)
 #ifdef UNBOUND_COMBINER
-#define COMBINE(ss_m, ss_x, E, ct, kh) hextract(label_seal, (ss_m, ss_x, E))
+#define COMBINE(ss_m, ss_p, E, ct, kh) hextract(label_seal, (ss_m, ss_p, E))
 #else
-#define COMBINE(ss_m, ss_x, E, ct, kh) hextract(label_seal, (ss_m, ss_x, E, ct, kh))
+#define COMBINE(ss_m, ss_p, E, ct, kh) hextract(label_seal, (ss_m, ss_p, E, ct, kh))
 #endif
 
 #ifdef UNBOUND_AAD
@@ -260,11 +260,11 @@ let requester() =
   new deadline: bitstring;
   new e: xsk;
   new r: rand;
-  let ss_x = dhl(e, X) in
+  let ss_p = dhl(e, X) in
   let ct = encap(EK, r) in
   let ss_m = kemss(EK, r) in
   let ee = xpk(e) in
-  let prk = COMBINE(ss_m, ss_x, ee, ct, rk) in
+  let prk = COMBINE(ss_m, ss_p, ee, ct, rk) in
   let seal_key = hexpand(prk, label_sealkey) in
   let seal_commit = hexpand(prk, label_sealcommit) in
   let header = (version, kprefix(rk), ee, ct) in
@@ -286,9 +286,9 @@ let open_requests(xs: xsk, ks: kemsk, rk: bitstring) =
   in(c, request: bitstring);
   let (header: bitstring, commitment: bitstring, sealed: bitstring) = request in
   let (=version, =kprefix(rk), ee: xpk_t, ct: bitstring) = header in
-  let ss_x = dhr(xs, ee) in
+  let ss_p = dhr(xs, ee) in
   let ss_m = decap(ks, ct) in
-  let prk = COMBINE(ss_m, ss_x, ee, ct, rk) in
+  let prk = COMBINE(ss_m, ss_p, ee, ct, rk) in
   let seal_key = hexpand(prk, label_sealkey) in
   let seal_commit = hexpand(prk, label_sealcommit) in
   let plaintext = adec(seal_key, REQ_AAD(header), sealed) in

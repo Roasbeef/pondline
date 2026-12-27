@@ -351,6 +351,14 @@ its own: it runs inside the local API connection that asked for it.
 
 Invariants:
 
+- A daemon never runs on contacts or pending offers that an older release
+  wrote in a format it can't read: `node`'s probe calls
+  `store.file_age` before `store.open`, then
+  `store.refuse_older_state`, and `start` answers `StateFromOlderRelease`, so
+  the operator is told to pair again (ADR-021). The first check comes before
+  the migrations, so a refused file keeps the schema of the release that wrote
+  it and that release can still open it. Any other unreadable row is still an
+  error of the read that needs it.
 - No send before commit: the scheduler's bytes come only from `store.due`.
   No acknowledgement before commit: a fetcher acknowledges only
   `store.unacked`. Both are checked by tests that make the commit fail by

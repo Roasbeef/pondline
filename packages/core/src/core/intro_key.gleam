@@ -3,7 +3,7 @@
 ////
 //// A name resolves to a place to ask for pairing, and the asking must not
 //// reintroduce a prekey directory (spec §4.1). So the named daemon holds
-//// one static hybrid key per name, an X25519 pair and an ML-KEM-1024 pair,
+//// one static hybrid key per name, a P-521 pair and an ML-KEM-1024 pair,
 //// and a requester seals to it with `core/intro_seal`. The key is used only
 //// to open requests: it enters no session key and signs nothing, so its
 //// compromise exposes the requests an attacker also obtains and nothing
@@ -14,10 +14,10 @@
 //// The **document**, `IntroKey`, is public. It is what the mailbox serves
 //// to anyone who calls `GetIntroKey`, and it is checked against the hash in
 //// the verified name record, which is why the record can carry a 32-byte
-//// hash instead of 1601 bytes of key:
+//// hash instead of 1635 bytes of key:
 ////
 //// ```text
-//// IntroKey = 0x01 || x25519_public (32) || mlkem1024_ek (1568)     1601 bytes
+//// IntroKey = 0x01 || p521_public (66) || mlkem1024_ek (1568)     1635 bytes
 //// key_hash = SHA-256(IntroKey)                       the record's `ik`
 //// prefix   = key_hash[0:8]
 //// ```
@@ -30,6 +30,9 @@
 ////
 //// ## What decode does not check
 ////
+//// A P-521 half that is no point of the curve is accepted here and refused
+//// by the agreement (`core/crypto/keys`), at the first seal.
+////
 //// FIPS 203 §7.2 requires the encapsulation key's coefficients to be
 //// reduced before use. `decode` checks the length and the version and
 //// nothing inside the ML-KEM half, because `core` has no ML-KEM and the
@@ -39,7 +42,7 @@
 //// therefore refused at the first seal, never used.
 
 import core/crypto/keys.{
-  type KemPublic, type KemSecret, type X25519Public, type X25519Secret,
+  type KemPublic, type KemSecret, type P521Public, type P521Secret,
 }
 import core/crypto/suite.{type Suite}
 import core/limits
@@ -59,17 +62,17 @@ pub const hash_bytes = 32
 /// names nothing beyond what the record already publishes.
 pub const prefix_bytes = 8
 
-/// The public intro key document: an X25519 public key and an ML-KEM-1024
+/// The public intro key document: a P-521 public key and an ML-KEM-1024
 /// encapsulation key. Built by `decode` or `generate`; both halves have
 /// their exact sizes.
 pub opaque type IntroKey {
-  IntroKey(x25519: X25519Public, kem: KemPublic)
+  IntroKey(p521: P521Public, kem: KemPublic)
 }
 
 /// A named daemon's intro key with its private halves. Opaque, and the
 /// private halves are secrets, so the pair prints without them.
 pub opaque type IntroKeyPair {
-  IntroKeyPair(public: IntroKey, x25519: X25519Secret, kem: KemSecret)
+  IntroKeyPair(public: IntroKey, p521: P521Secret, kem: KemSecret)
 }
 
 /// The SHA-256 of an intro key document: what the name record's `ik`
@@ -103,16 +106,16 @@ pub type DecodeError {
 /// // -> Ok(pair)
 /// ```
 pub fn generate(suite: Suite) -> Result(IntroKeyPair, Nil) {
-  use #(x25519_secret, x25519_public) <- result.try(
-    keys.generate_x25519(suite) |> result.replace_error(Nil),
+  use #(p521_secret, p521_public) <- result.try(
+    keys.generate_p521(suite) |> result.replace_error(Nil),
   )
   use #(kem_secret, kem_public) <- result.try(
     keys.generate_kem(suite) |> result.replace_error(Nil),
   )
 
   Ok(IntroKeyPair(
-    public: IntroKey(x25519: x25519_public, kem: kem_public),
-    x25519: x25519_secret,
+    public: IntroKey(p521: p521_public, kem: kem_public),
+    p521: p521_secret,
     kem: kem_secret,
   ))
 }
@@ -129,19 +132,19 @@ pub fn public(pair: IntroKeyPair) -> IntroKey {
   pair.public
 }
 
-/// The document's `limits.intro_key_bytes` bytes: the version, the X25519
+/// The document's `limits.intro_key_bytes` bytes: the version, the P-521
 /// public key and the encapsulation key.
 ///
 /// ## Examples
 ///
 /// ```gleam
 /// bit_array.byte_size(intro_key.encode(key))
-/// // -> 1601
+/// // -> 1635
 /// ```
 pub fn encode(key: IntroKey) -> BitArray {
   <<
     version,
-    keys.x25519_public_bytes(key.x25519):bits,
+    keys.p521_public_bytes(key.p521):bits,
     keys.kem_public_bytes(key.kem):bits,
   >>
 }
@@ -241,28 +244,28 @@ pub fn prefix(hash: KeyHash) -> BitArray {
 /// ## Examples
 ///
 /// ```gleam
-/// let #(x25519_secret, kem_secret) = intro_key.private_halves(pair)
+/// let #(p521_secret, kem_secret) = intro_key.private_halves(pair)
 /// ```
-pub fn private_halves(pair: IntroKeyPair) -> #(X25519Secret, KemSecret) {
-  #(pair.x25519, pair.kem)
+pub fn private_halves(pair: IntroKeyPair) -> #(P521Secret, KemSecret) {
+  #(pair.p521, pair.kem)
 }
 
 /// The pair as one secret, for the daemon's store: the document, then the
-/// X25519 secret key (32 bytes), then the ML-KEM-1024 decapsulation key
+/// P-521 secret key (66 bytes), then the ML-KEM-1024 decapsulation key
 /// (3168 bytes).
 ///
 /// ## Examples
 ///
 /// ```gleam
 /// secret.byte_size(intro_key.to_secret(pair))
-/// // -> 4801
+/// // -> 4869
 /// ```
 pub fn to_secret(pair: IntroKeyPair) -> Secret {
   // Both private halves are exposed only to be concatenated into the one
   // secret this function returns.
   secret.new(<<
     encode(pair.public):bits,
-    keys.expose_x25519_secret(pair.x25519):bits,
+    keys.expose_p521_secret(pair.p521):bits,
     keys.expose_kem_secret(pair.kem):bits,
   >>)
 }
@@ -278,41 +281,41 @@ pub fn to_secret(pair: IntroKeyPair) -> Secret {
 /// ```
 pub fn from_secret(stored: Secret) -> Result(IntroKeyPair, Nil) {
   let document_size = limits.intro_key_bytes
-  let x25519_size = keys.x25519_bytes
+  let p521_size = keys.p521_bytes
   let kem_size = keys.kem_secret_size
 
   // The stored bytes are exposed only to be split into their three parts.
   case secret.expose(stored) {
     <<
       document:bytes-size(document_size),
-      x25519_secret:bytes-size(x25519_size),
+      p521_secret:bytes-size(p521_size),
       kem_secret:bytes-size(kem_size),
     >> -> {
       use public <- result.try(decode(document) |> result.replace_error(Nil))
-      use x25519 <- result.try(
-        keys.x25519_secret(x25519_secret) |> result.replace_error(Nil),
+      use p521 <- result.try(
+        keys.p521_secret(p521_secret) |> result.replace_error(Nil),
       )
       use kem <- result.try(
         keys.kem_secret(kem_secret) |> result.replace_error(Nil),
       )
 
-      Ok(IntroKeyPair(public:, x25519:, kem:))
+      Ok(IntroKeyPair(public:, p521:, kem:))
     }
 
     _ -> Error(Nil)
   }
 }
 
-/// The document's X25519 public key, for `core/intro_seal`.
+/// The document's P-521 public key, for `core/intro_seal`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_public_bytes(intro_key.x25519_public(key))
-/// // -> <<_:256>>
+/// keys.p521_public_bytes(intro_key.p521_public(key))
+/// // -> <<_:528>>
 /// ```
-pub fn x25519_public(key: IntroKey) -> X25519Public {
-  key.x25519
+pub fn p521_public(key: IntroKey) -> P521Public {
+  key.p521
 }
 
 /// The document's ML-KEM-1024 encapsulation key, for `core/intro_seal`.
@@ -329,27 +332,23 @@ pub fn kem_public(key: IntroKey) -> KemPublic {
 
 /// Splits a document of the right length into its two halves.
 fn decode_fields(bytes: BitArray) -> Result(IntroKey, DecodeError) {
-  let x25519_size = keys.x25519_bytes
+  let p521_size = keys.p521_bytes
   let kem_size = keys.kem_public_size
 
   // The length is already right, so the version byte decides: this
   // build's version is read, any other fails closed.
   case bytes {
-    <<
-      document_version,
-      x25519:bytes-size(x25519_size),
-      kem:bytes-size(kem_size),
-    >>
+    <<document_version, p521:bytes-size(p521_size), kem:bytes-size(kem_size)>>
       if document_version == version
     -> {
-      use x25519 <- result.try(
-        keys.x25519_public(x25519) |> result.replace_error(BadHalf),
+      use p521 <- result.try(
+        keys.p521_public(p521) |> result.replace_error(BadHalf),
       )
       use kem <- result.try(
         keys.kem_public(kem) |> result.replace_error(BadHalf),
       )
 
-      Ok(IntroKey(x25519:, kem:))
+      Ok(IntroKey(p521:, kem:))
     }
 
     // Another version byte on a document of the right length.

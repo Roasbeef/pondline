@@ -52,8 +52,11 @@ import core/tlv
 import gleam/list
 import gleam/result
 
-/// The format version this module writes and the only one it reads.
-pub const format_version = 1
+/// The format version this module writes and the only one it reads. Version
+/// 1 held identities that signed with Ed25519 and agreed on X25519, which
+/// nothing here can use any more (ADR-021, ADR-022), so it is refused by its number and `is_older` can
+/// tell it from damage.
+pub const format_version = 2
 
 /// The largest snapshot: a ratchet state holding a full skipped-key store,
 /// with room for the rest. New limit, flagged for §11.3.
@@ -170,6 +173,24 @@ pub fn decode_offer(
   })
 }
 
+/// Whether a stored blob begins with the version record of an earlier format.
+/// The store asks this about a blob that did not decode, so that an operator
+/// is told to pair again and not that the database is damaged.
+///
+/// ## Examples
+///
+/// ```gleam
+/// snapshot.is_older(<<0, 1, 1>>)
+/// // -> True
+/// ```
+pub fn is_older(bytes: BitArray) -> Bool {
+  case bytes {
+    // Type 0, one byte long: the version, always the first record.
+    <<0, 1, version, _:bits>> -> version < format_version
+    _ -> False
+  }
+}
+
 /// Accepts only `format_version`.
 fn version_field() -> tlv.Field(Int) {
   tlv.try_map(tlv.u8, fn(version) {
@@ -183,22 +204,22 @@ fn version_field() -> tlv.Field(Int) {
 // ------------------------------------------------------------- identity
 
 /// The three secret keys and the public identity, each in its own record:
-/// 0 the Ed25519 secret, 2 the ML-DSA-65 secret, 4 the X25519 secret, 6
+/// 0 the Schnorr secret, 2 the ML-DSA-65 secret, 4 the P-521 secret, 6
 /// the public identity.
 fn encode_identity(owner: Identity) -> BitArray {
   tlv.new()
-  |> tlv.put(0, keys.expose_ed25519_secret(owner.signing))
+  |> tlv.put(0, keys.expose_schnorr_secret(owner.signing))
   |> tlv.put(2, keys.expose_mldsa_secret(owner.pq_signing))
-  |> tlv.put(4, keys.expose_x25519_secret(owner.agreement))
+  |> tlv.put(4, keys.expose_p521_secret(owner.agreement))
   |> tlv.put(6, identity.encode_public(owner.public))
   |> tlv.encode
 }
 
 /// The three secret keys and the verified public identity.
 fn identity_decoder(suite: Suite) -> tlv.Decoder(Identity) {
-  use signing <- tlv.required(0, key_field(keys.ed25519_secret))
+  use signing <- tlv.required(0, key_field(keys.schnorr_secret))
   use pq_signing <- tlv.required(2, key_field(keys.mldsa_secret))
-  use agreement <- tlv.required(4, key_field(keys.x25519_secret))
+  use agreement <- tlv.required(4, key_field(keys.p521_secret))
   use public <- tlv.required(6, public_identity_field(suite))
 
   tlv.success(Identity(signing:, pq_signing:, agreement:, public:))
@@ -437,7 +458,7 @@ fn encode_stock(kind: BitArray, stock: Stock) -> BitArray {
   tlv.new()
   |> tlv.put(0, kind)
   |> tlv.put(2, encode_identity(stock.identity))
-  |> tlv.put(4, keys.expose_x25519_secret(stock.spk_secret))
+  |> tlv.put(4, keys.expose_p521_secret(stock.spk_secret))
   |> tlv.put(6, keys.expose_kem_secret(stock.pqspk_secret))
   |> tlv.put(8, secret.expose(invitation.encode(stock.invitation)))
   |> tlv.put(10, route.encode_inbox(stock.inbox))
@@ -499,7 +520,7 @@ fn stock_records(
   next: fn(Stock) -> tlv.Decoder(a),
 ) -> tlv.Decoder(a) {
   use owner <- tlv.required(2, tlv.nested(identity_decoder(suite)))
-  use spk_secret <- tlv.required(4, key_field(keys.x25519_secret))
+  use spk_secret <- tlv.required(4, key_field(keys.p521_secret))
   use pqspk_secret <- tlv.required(6, key_field(keys.kem_secret))
   use file <- tlv.required(8, invitation_field(suite))
   use inbox <- tlv.required(10, tlv.nested(route.inbox_decoder()))

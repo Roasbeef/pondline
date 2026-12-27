@@ -199,3 +199,28 @@ Ed25519 keys on their own, such as a directory or a pin.
 ## Addendum: 2026-11-02
 
 The project was renamed from Reedwire, and this record was updated to match. [ADR-014](014-the-name-is-pondline.md) has the decision.
+
+## Addendum (2026-12-27): the classical half is Schnorr over secp256k1
+
+[ADR-021](021-schnorr-identities.md) amends this record. Wherever it says
+Ed25519, the algorithm is now BIP 340 Schnorr over secp256k1. The sizes are
+the same, 32-byte keys and 64-byte signatures, so every size above stands. The
+construction is unchanged: the same fields are signed under the same labels,
+and both halves are still required. The handshake's version byte is now 2.
+
+Two statements above change with it. "Ed25519 verification stays as it is" is
+now about DNSSEC only: secp256k1 has a prime order, so small-order and
+mixed-order keys don't exist for an identity. And "nothing has been released"
+under Stored state was true then. Releases v0.1.0 and v0.1.1 came after it,
+and ADR-021 says what happens to their contacts. The model's row
+`ed_only_leak_quantum` is now called `ec_only_leak_quantum`.
+
+## Addendum (2026-12-27): the key agreement is P-521
+
+[ADR-022](022-p521-key-agreement.md) amends this record. Wherever it says
+X25519, the key agreement is now ECDH over P-521, with 66-byte keys, so the
+identity is 5423 bytes, the bundle 13 804 and the initial message's fixed
+part 10 463. The construction is unchanged: three agreements and an ML-KEM
+secret into one HKDF, and the same fields under the same labels, except the
+HKDF `info`, which names the new curve. The reasoning about DH1 in the
+addendum on the symbolic model holds for P-521 as it did for X25519.

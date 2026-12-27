@@ -17,6 +17,11 @@
 /// post-quantum half of every hybrid signature. `sha512` is CPace's hash
 /// (`core/crypto/cpace`), whose generator and session key are SHA-512
 /// digests; everything else in the profile hashes with SHA-256.
+///
+/// The `p521_*` fields are the ECDH of pairing, the ratchet and the intro
+/// seal, with public keys packed into 66 bytes. The `x25519*` fields are for
+/// CPace alone, whose draft fixes that curve (ADR-022): every other key
+/// agreement goes through `keys.dh`, which has no way to reach them.
 pub type Suite {
   Suite(
     random: fn(Int) -> BitArray,
@@ -26,9 +31,11 @@ pub type Suite {
     constant_time_equal: fn(BitArray, BitArray) -> Bool,
     x25519_keypair: fn() -> #(BitArray, BitArray),
     x25519: fn(BitArray, BitArray) -> Result(BitArray, Nil),
-    ed25519_keypair: fn() -> #(BitArray, BitArray),
-    ed25519_sign: fn(BitArray, BitArray) -> Result(BitArray, Nil),
-    ed25519_verify: fn(BitArray, BitArray, BitArray) -> Bool,
+    p521_keypair: fn() -> #(BitArray, BitArray),
+    p521_agree: fn(BitArray, BitArray) -> Result(BitArray, Nil),
+    schnorr_keypair: fn() -> #(BitArray, BitArray),
+    schnorr_sign: fn(BitArray, BitArray) -> Result(BitArray, Nil),
+    schnorr_verify: fn(BitArray, BitArray, BitArray) -> Bool,
     kem_keypair: fn() -> #(BitArray, BitArray),
     kem_encapsulate: fn(BitArray) -> Result(#(BitArray, BitArray), Nil),
     kem_decapsulate: fn(BitArray, BitArray) -> Result(BitArray, Nil),

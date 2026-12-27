@@ -2,13 +2,15 @@
 
 ## Purpose
 
-The cryptographic primitives Pondline's protocols are built from: X25519,
-Ed25519, ML-KEM-1024, ML-DSA-65, ChaCha20-Poly1305, SHA-256, SHA-512,
-HMAC-SHA-256 and the OS CSPRNG, all taken from OTP's `crypto` application over OpenSSL
-(3.5 or newer, for ML-KEM and ML-DSA). No Rust and no NIF of our own.
+The cryptographic primitives Pondline's protocols are built from: P-521 ECDH,
+X25519 (for CPace alone), secp256k1 Schnorr (BIP 340), ML-KEM-1024, ML-DSA-65, ChaCha20-Poly1305,
+SHA-256, SHA-512, HMAC-SHA-256 and the OS CSPRNG. All but one come from OTP's
+`crypto` application over OpenSSL (3.5 or newer, for ML-KEM and ML-DSA). OTP
+has no Schnorr signature, so that one is libsecp256k1 in a Rust NIF of our
+own, `native/pondline-schnorr` (ADR-021).
 
-The API is byte-level on purpose. The typed layer, where an X25519 key
-cannot be passed as an Ed25519 key and a secret cannot be printed, lives in
+The API is byte-level on purpose. The typed layer, where an agreement key
+cannot be passed as a Schnorr key and a secret cannot be printed, lives in
 `core/crypto`, which receives these functions as a suite record so that
 the protocol logic stays pure.
 
@@ -24,10 +26,15 @@ the protocol logic stays pure.
   `random_bytes`, keypair generation and `openssl_version`) stay direct
   calls. `sha512` exists for CPace (ADR-016) and is the suite's only
   SHA-512 field.
+- `src/primitives_schnorr_nif.erl`: loads `priv/pondline_schnorr.so` when
+  the module loads. `make schnorr` builds that file, and it is not in git, so
+  `gleam test` run by hand in a fresh checkout needs that target first. Only
+  `primitives_ffi` calls it. The NIF checks every size and value and has no
+  `unsafe` code of its own.
 - `primitives/dnssec_verifier` (ADR-017): `new()`, the production
-  `core/dnssec/chain.Verifier` for the DNSSEC chain verifier. Ed25519 and
-  SHA-256 are the package's existing primitives; RSA/SHA-256 verification,
-  ECDSA P-256/SHA-256 verification and SHA-384 go through
+  `core/dnssec/chain.Verifier` for the DNSSEC chain verifier.
+  SHA-256 is the package's existing primitive; RSA/SHA-256, ECDSA
+  P-256/SHA-256 and Ed25519 verification and SHA-384 go through
   `primitives/internal/ffi_dnssec` and its own shim
   `src/primitives_dnssec_ffi.erl`, which catches every exception and
   answers `False`. DNSSEC's raw ECDSA forms (key `x || y`, signature
@@ -104,7 +111,7 @@ None. Pure function calls into OpenSSL; no processes, no messages.
   their arguments, which are keys, so an uncaught error on a bad key or input
   would print key material into a crash report.
 - Every primitive matches its standard's published vectors
-  (`test/primitives/known_answer_test.gleam`: RFC 7748, 8032, 8439, 4231,
+  (`test/primitives/known_answer_test.gleam`: RFC 7748, 8439, 4231,
   FIPS 180-4). ML-KEM, which has no deterministic key generation through
   OTP, is checked through the binding by round trip, size and implicit
   rejection, and byte for byte through the test-only reference below. ML-DSA-65
@@ -119,10 +126,14 @@ None. Pure function calls into OpenSSL; no processes, no messages.
   not an error. Authentication comes from what that secret later keys.
 - The standard vector suites run through the `primitives` API, never
   through `crypto:` directly (`test/primitives/wycheproof_*_test.gleam`,
-  `test/primitives/acvp_*_test.gleam`): Wycheproof X25519 (every zero
+  `test/primitives/acvp_*_test.gleam`): Wycheproof P-521 ECDH (every
+  valid case agrees, every compressed point off the curve is refused; the
+  packed form is checked against RFC 5903 and pyca/cryptography for its
+  parity bit, and a spare bit or an x at the prime is refused), X25519 (every zero
   shared secret refused, every other case computed as RFC 7748 says),
-  Ed25519 (every invalid and malleated signature refused; the small-order
-  and mixed-order `acceptable` cases are pinned as accepted), ChaCha20-
+  Ed25519 (through the DNSSEC verifier, its only user; every invalid and
+  malleated signature refused; the small-order and mixed-order `acceptable`
+  cases are pinned as accepted), ChaCha20-
   Poly1305 (every modified tag and every nonce size but 12 bytes refused),
   HMAC-SHA-256 and HKDF-SHA-256 (sizes past 8160 refused); NIST ACVP
   ML-KEM-1024 (NIST key pairs and ciphertexts, the implicit-rejection
@@ -131,6 +142,12 @@ None. Pure function calls into OpenSSL; no processes, no messages.
   and verify through the binding, NIST signatures with an empty context
   verify and ones under another context do not). `docs/formal/crypto.md`
   records the sources, counts and what each suite cannot reach.
+- `test/primitives/schnorr_test.gleam` runs all 19 of BIP 340's published
+  vectors (`bip340.json`): the 8 with a secret key are signed byte for byte,
+  the 9 valid signatures verify and the 10 invalid ones are refused. It also
+  checks that signing is hedged and that no bad input raises.
+- Pondline makes no Ed25519 key or signature. The one Ed25519 function is
+  `dnssec_verifier`'s, and it only verifies (ADR-021).
 - The DNSSEC verifier's primitives (`test/primitives/dnssec_verifier_test`)
   run Wycheproof's RSASSA-PKCS1-v1_5 2048/SHA-256 file (259 cases: 9 valid,
   249 invalid, 1 `acceptable` that is not asserted) and its ECDSA
@@ -196,6 +213,8 @@ None. Pure function calls into OpenSSL; no processes, no messages.
 ## Deep Docs
 
 - `docs/adr/002-pq-crypto-over-otp.md` (the decision and its evidence).
+- `docs/adr/021-schnorr-identities.md` (why Schnorr, why secp256k1, why a
+  NIF, and what P-521 would take).
 - `docs/crypto-profile-v1.md` (the algorithms, layouts and guarantees).
 - `docs/spec.md` §5 (the crypto contract).
 - `docs/formal/crypto.md` (the symbolic proof of the handshake and the

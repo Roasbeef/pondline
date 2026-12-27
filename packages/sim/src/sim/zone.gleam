@@ -2,7 +2,7 @@
 ////
 //// A requester's evidence is a DNSSEC chain that its operator supplies
 //// (`api.SuppliedChain`, the command line's `--chain-file`). This module
-//// signs that chain with real Ed25519 keys. The daemon verifies it with
+//// signs that chain with real P-256 keys. The daemon verifies it with
 //// everything production has: the same parser, the same verifier and the
 //// same signature check. Only the root anchor differs. `trusting` puts the
 //// simulation's anchor in place of the release's, through
@@ -28,10 +28,15 @@ import daemon/resolver
 import gleam/bit_array
 import gleam/list
 import primitives
+import sim/internal/ffi_zone
 import sim/seed.{type Desk, type Party}
 
 /// The zone every simulated name is in.
 const zone = "example.com."
+
+/// The algorithm every key here signs with: ECDSA P-256 with SHA-256 (RFC
+/// 6605), the most common one in signed zones.
+const algorithm = 13
 
 /// How long each side of the instant it is made for a signature is valid,
 /// in seconds: longer than any skew a seed can set, and shorter than a run
@@ -107,7 +112,7 @@ fn signed_chain(
   let owner = name_record.owner_name(name)
   let text = wire.Txt([bit_array.from_string(line)])
   let #(key_tag, digest) = key_digest(zone)
-  let ds = wire.Ds(key_tag:, algorithm: 15, digest_type: 2, digest:)
+  let ds = wire.Ds(key_tag:, algorithm:, digest_type: 2, digest:)
 
   [
     signed(zone, owner, text, at, signing_key),
@@ -122,21 +127,19 @@ fn signed_chain(
 /// The anchor that names the simulation's root key.
 fn anchor() -> Anchor {
   let #(key_tag, digest) = key_digest(".")
-  Anchor(key_tag:, algorithm: 15, digest_type: 2, digest:)
+  Anchor(key_tag:, algorithm:, digest_type: 2, digest:)
 }
 
 /// The fixed signing key of this label, as `#(secret, public)`.
 fn key(label: String) -> #(BitArray, BitArray) {
   let secret = primitives.sha256(<<"sim-zone-key ":utf8, label:utf8>>)
-  let assert Ok(public) = primitives.ed25519_public(secret)
-    as "a 32-byte secret has a public key"
 
-  #(secret, public)
+  #(secret, ffi_zone.p256_public(secret))
 }
 
-/// A zone's one DNSKEY, a key-signing key under algorithm 15 (Ed25519).
+/// A zone's one DNSKEY, a key-signing key.
 fn dnskey(zone: String) -> wire.Rdata {
-  wire.Dnskey(flags: 257, protocol: 3, algorithm: 15, public_key: key(zone).1)
+  wire.Dnskey(flags: 257, protocol: 3, algorithm:, public_key: key(zone).1)
 }
 
 /// The tag and the SHA-256 digest of a zone's key, as a DS record holds
@@ -160,7 +163,7 @@ fn signed(
   let fields =
     wire.RrsigFields(
       covered: wire.rdata_type(data),
-      algorithm: 15,
+      algorithm:,
       labels: canonical.label_count(at_owner),
       original_ttl: 3600,
       expiration: at + validity_seconds,
@@ -172,9 +175,7 @@ fn signed(
 
   let covered =
     canonical.signed_data(fields, at_owner, [wire.rdata_bytes(data)])
-  let assert Ok(signature) =
-    primitives.ed25519_sign(key(signing_key).0, covered)
-    as "a 32-byte secret signs"
+  let signature = ffi_zone.p256_sign(key(signing_key).0, covered)
 
   [
     Record(at_owner, 3600, data),

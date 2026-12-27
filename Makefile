@@ -15,7 +15,7 @@ PACKAGES := $(patsubst packages/%/gleam.toml,%,$(wildcard packages/*/gleam.toml)
 check: fmt-check build test lint doc-check ## Full gate: format, warning-free build, tests, lint, docs
 
 .PHONY: check-%
-check-%: ## Full gate for one package, e.g. make check-core
+check-%: schnorr ## Full gate for one package, e.g. make check-core
 	@cd packages/$* && gleam format --check src $$( [ ! -d test ] || echo test )
 	@cd packages/$* && gleam build --warnings-as-errors
 	@cd packages/$* && gleam test
@@ -24,27 +24,47 @@ check-%: ## Full gate for one package, e.g. make check-core
 # ---------------------------------------------------------------- building
 
 .PHONY: build
-build: ## Warning-free build of every Gleam package
+build: schnorr ## Warning-free build of every Gleam package
 	@set -e; for p in $(PACKAGES); do \
 		echo "==> build $$p"; \
 		(cd packages/$$p && gleam build --warnings-as-errors); \
 	done
 
 .PHONY: test
-test: sidecar ## Run every package's tests (builds the Tor sidecar the tor tests drive)
+test: sidecar schnorr ## Run every package's tests (builds the native code they drive)
 	@set -e; for p in $(PACKAGES); do \
 		echo "==> test $$p"; \
 		$(MAKE) --no-print-directory test-$$p; \
 	done
 
 .PHONY: test-%
-test-%: ## Run one package's tests, e.g. make test-core
+test-%: schnorr ## Run one package's tests, e.g. make test-core
 	@cd packages/$* && gleam test
 
 # The simulation scans the VM's whole process table twice a step, and OTP
 # 29's default table has a million slots. Only its tests get a small one, so
 # every other package still runs on the VM's defaults.
 check-sim test-sim: export ERL_FLAGS += +P 8192
+
+# ----------------------------------------------------------------- native
+
+# The NIF behind the primitives package's Schnorr signatures (ADR-021). It
+# goes into the package's priv directory, which Gleam links into every build
+# and copies into every shipment. Cargo names the library for the platform
+# and Erlang looks for .so on both. Only this platform's name is copied: a
+# Linux build in a tree that a macOS build also used would otherwise find the
+# old .dylib too. The copy is a rename, so a VM that has the old file mapped
+# keeps it.
+SCHNORR_PRIV := packages/primitives/priv
+
+.PHONY: schnorr
+schnorr: ## Build the Schnorr NIF (libsecp256k1); every package that signs or verifies needs it
+	@cargo build --release --locked --quiet --manifest-path native/pondline-schnorr/Cargo.toml
+	@mkdir -p $(SCHNORR_PRIV)
+	@case "$$(uname -s)" in Darwin) ext=dylib ;; *) ext=so ;; esac; \
+	cp native/pondline-schnorr/target/release/libpondline_schnorr.$$ext \
+		$(SCHNORR_PRIV)/.pondline_schnorr.new \
+	&& mv $(SCHNORR_PRIV)/.pondline_schnorr.new $(SCHNORR_PRIV)/pondline_schnorr.so
 
 # ---------------------------------------------------------------- sidecar
 
@@ -78,7 +98,7 @@ dist: release release-smoke ## Package the release as dist/pondline-<version>-<p
 .PHONY: release-linux
 release-linux: ## Build and bare-Ubuntu-24.04 smoke-test the linux-x86_64 release via Docker
 	DOCKER_BUILDKIT=1 docker build --platform=linux/amd64 -f docker/release-builder.Dockerfile -t pondline-release-builder:local .
-	docker run --rm --platform=linux/amd64 --ulimit nofile=65536:65536 -e HOST_UID=$$(id -u) -e HOST_GID=$$(id -g) -v "$(CURDIR):/work" -w /work pondline-release-builder:local bash -lc 'scripts/release.sh && scripts/dist.sh && chown -R "$$HOST_UID:$$HOST_GID" build dist native/pondline-tor/target'
+	docker run --rm --platform=linux/amd64 --ulimit nofile=65536:65536 -e HOST_UID=$$(id -u) -e HOST_GID=$$(id -g) -v "$(CURDIR):/work" -w /work pondline-release-builder:local bash -lc 'scripts/release.sh && scripts/dist.sh && chown -R "$$HOST_UID:$$HOST_GID" build dist native/pondline-tor/target native/pondline-schnorr/target packages/primitives/priv'
 	docker run --rm --platform=linux/amd64 --ulimit nofile=65536:65536 -v "$(CURDIR):/work" -w /work ubuntu:24.04 bash -lc 'apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates procps >/dev/null && scripts/release-smoke.sh && scripts/test-update.sh'
 
 # Installs the release under $(PREFIX): the tree in $(PREFIX)/lib/pondline and

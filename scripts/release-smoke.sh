@@ -267,7 +267,9 @@ step "ok   --version of both launchers is the BUILD identity; the sidecar starts
 
 # The bundled VM with the launchers' environment. An ML-KEM-1024 key pair,
 # an encapsulation and a decapsulation must agree, which no OpenSSL older
-# than 3.5 can do.
+# than 3.5 can do. Then the Schnorr NIF, which every pairing signs with: a
+# fresh key signs, the signature verifies, and it does not verify for
+# another message (ADR-021).
 ERTS_BIN=$(echo "$REL"/erts-*/bin)
 kem=$(scrubbed OPENSSL_CONF=/dev/null OPENSSL_MODULES="$REL/lib/ossl-modules" \
   ROOTDIR="$REL" BINDIR="$ERTS_BIN" EMU=beam PROGNAME=erl ERL_CRASH_DUMP_SECONDS=0 \
@@ -280,9 +282,14 @@ kem=$(scrubbed OPENSSL_CONF=/dev/null OPENSSL_MODULES="$REL/lib/ossl-modules" \
     {Public, Secret} = crypto:generate_key(mlkem1024, []),
     {Shared, Ciphertext} = crypto:encapsulate_key(mlkem1024, Public),
     Shared = crypto:decapsulate_key(mlkem1024, Secret, Ciphertext),
+    Key = crypto:strong_rand_bytes(32),
+    {ok, SchnorrPublic} = primitives_ffi:schnorr_public(Key),
+    {ok, Signature} = primitives_ffi:schnorr_sign(Key, <<"smoke">>, crypto:strong_rand_bytes(32)),
+    true = primitives_ffi:schnorr_verify(SchnorrPublic, <<"smoke">>, Signature),
+    false = primitives_ffi:schnorr_verify(SchnorrPublic, <<"smoky">>, Signature),
     io:format("~s", [Version]),
-    halt().' 2>&1) || die "ML-KEM round trip failed in the bundled VM: $kem"
-step "ok   bundled crypto: $kem, ML-KEM-1024 round trip, DNSSEC algorithms present"
+    halt().' 2>&1) || die "the crypto check failed in the bundled VM: $kem"
+step "ok   bundled crypto: $kem, ML-KEM-1024 round trip, Schnorr signature, DNSSEC algorithms present"
 
 # ------------------------------------------------------------- 4. mailbox
 

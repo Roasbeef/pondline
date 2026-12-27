@@ -57,7 +57,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             native/pondline-tor/target
-          key: cargo-darwin-arm64-${{ hashFiles('native/pondline-tor/Cargo.lock') }}
+            native/pondline-schnorr/target
+          key: cargo-darwin-arm64-${{ hashFiles('native/pondline-tor/Cargo.lock', 'native/pondline-schnorr/Cargo.lock') }}
 
       - name: Full gate, self-contained release smoke, and atomic update test
         run: |

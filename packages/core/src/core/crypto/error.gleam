@@ -10,17 +10,17 @@
 pub type Error {
   /// Input bytes did not have the shape the named field requires: a wrong
   /// length, a truncated or oversized encoding, or an unknown version. The
-  /// label is a fixed string such as "x25519 public key".
+  /// label is a fixed string such as "p-521 public key".
   Malformed(what: String)
 
   /// A signature did not verify, in either of its halves: every signature
-  /// is hybrid, and Ed25519 and ML-DSA-65 must both verify. The label
+  /// is hybrid, and Schnorr and ML-DSA-65 must both verify. The label
   /// names which one: "identity binding", "signed prekey", "post-quantum
   /// prekey" or "initiator transcript".
   BadSignature(which: String)
 
-  /// An X25519 agreement failed, which for the real primitive means the peer
-  /// supplied a low-order public key.
+  /// A P-521 agreement failed, which for the real primitive means the peer
+  /// supplied a public key that is no point of the curve.
   KeyAgreementFailed
 
   /// The suite's primitive reported failure on well-formed input, which a

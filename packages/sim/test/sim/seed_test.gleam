@@ -56,7 +56,7 @@ pub fn two_suites_with_one_seed_draw_alike_test() {
   let other = suite.new(<<7>>, "b")
 
   assert first.random(16) == second.random(16)
-  assert first.x25519_keypair() == second.x25519_keypair()
+  assert first.p521_keypair() == second.p521_keypair()
   assert first.random(16) != other.random(16)
 }
 

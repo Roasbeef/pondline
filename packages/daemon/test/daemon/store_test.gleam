@@ -73,6 +73,109 @@ pub fn a_newer_schema_is_refused_test() {
   assert supported == store.schema_version
 }
 
+/// Contacts of a release that signed with Ed25519 cannot be verified any
+/// more (ADR-021). The daemon says so and does not start, and it does not
+/// call the database damaged.
+pub fn contacts_of_an_older_release_are_refused_test() {
+  let mailbox = support.start_mailbox()
+  let directory = support.fresh("older")
+  let settings = support.daemon_config(mailbox, directory)
+  let path = directory <> "/daemon.db"
+  let assert Ok(Nil) = simplifile.create_directory_all(directory)
+
+  let assert Ok(opened) = store.open(path, suite.suite())
+  let #(contact, _) = joined(opened)
+  assert store.refuse_older_state(opened) == Ok(Nil)
+  let assert Ok(Nil) = store.close(opened)
+
+  // Only the version record differs: type 0, one byte long.
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "UPDATE relationships
+       SET blob = CAST(x'000101' || substr(blob, 4) AS BLOB);",
+      connection,
+    )
+  let assert Ok(Nil) = sqlight.close(connection)
+
+  let assert Ok(opened) = store.open(path, suite.suite())
+  assert store.relationship_by_contact(opened, contact)
+    == Error(store.OlderState)
+  assert store.refuse_older_state(opened) == Error(store.OlderState)
+  let assert Ok(Nil) = store.close(opened)
+
+  assert node.start(settings) == Error(node.StateFromOlderRelease)
+}
+
+/// The refusal comes before the migrations. A file from a release with an
+/// older schema is left at that schema, so the operator can go back to the
+/// release that wrote it. The file here claims schema 5, v0.1.1's; it holds
+/// today's tables, so a migration that ran would fail instead of refusing.
+pub fn an_older_release_file_is_refused_before_it_is_migrated_test() {
+  let mailbox = support.start_mailbox()
+  let directory = support.fresh("older-schema")
+  let settings = support.daemon_config(mailbox, directory)
+  let path = directory <> "/daemon.db"
+  let assert Ok(Nil) = simplifile.create_directory_all(directory)
+
+  let assert Ok(opened) = store.open(path, suite.suite())
+  let _ = joined(opened)
+  let assert Ok(Nil) = store.close(opened)
+
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "UPDATE relationships
+       SET blob = CAST(x'000101' || substr(blob, 4) AS BLOB);
+       PRAGMA user_version=5;",
+      connection,
+    )
+  let assert Ok(Nil) = sqlight.close(connection)
+
+  assert store.file_age(path) == Ok(store.OlderRelease)
+  assert node.start(settings) == Error(node.StateFromOlderRelease)
+
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok([5]) =
+    sqlight.query(
+      "PRAGMA user_version",
+      on: connection,
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+  let assert Ok(Nil) = sqlight.close(connection)
+}
+
+/// A file of today's release, and one that does not exist yet, are not
+/// refused.
+pub fn a_current_or_missing_file_is_not_refused_test() {
+  let #(opened, path) = open()
+  let _ = started(opened)
+  let assert Ok(Nil) = store.close(opened)
+
+  assert store.file_age(path) == Ok(store.NotOlder)
+  assert store.file_age(support.fresh("none") <> "-missing.db")
+    == Ok(store.NotOlder)
+}
+
+/// A pending offer holds an identity too.
+pub fn offers_of_an_older_release_are_refused_test() {
+  let #(opened, path) = open()
+  let _ = started(opened)
+  let assert Ok(Nil) = store.close(opened)
+
+  let assert Ok(connection) = sqlight.open(path)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "UPDATE offers SET blob = CAST(x'000101' || substr(blob, 4) AS BLOB);",
+      connection,
+    )
+  let assert Ok(Nil) = sqlight.close(connection)
+
+  let assert Ok(opened) = store.open(path, suite.suite())
+  assert store.refuse_older_state(opened) == Error(store.OlderState)
+}
+
 /// A file written by schema 1, with a committed outbox row, migrates to
 /// schema 2 in place: the row survives, nothing is due for retransmission,
 /// and the new fingerprint table answers.

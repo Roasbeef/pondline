@@ -3522,7 +3522,9 @@ fn fault(outcome: Result(a, store.Error)) -> Result(a, Failure) {
       Error(Unavailable)
     }
 
-    Error(store.FutureSchema(..) as error) | Error(store.Corrupt(_) as error) -> {
+    Error(store.FutureSchema(..) as error)
+    | Error(store.OlderState as error)
+    | Error(store.Corrupt(_) as error) -> {
       log.warning("engine", "storage_failed", [log_field.tag("reason", error)])
       Error(Unavailable)
     }

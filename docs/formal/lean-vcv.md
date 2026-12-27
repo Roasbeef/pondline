@@ -49,7 +49,8 @@ toolchain gap, not a wrong proof; it builds on 4.34.1. Moving `formal/lean` to
 
 A room entry is signed with libp521's P-521 Schnorr and with ML-DSA-65, and
 a member accepts it only if both verify. Rooms do not use Ed25519. The
-pairwise identities of ADR-005 pair Ed25519 with ML-DSA-65 in the same way,
+pairwise identities of ADR-005 pair Schnorr on secp256k1 (ADR-021) with
+ML-DSA-65 in the same way,
 and the theorem, being generic, covers them as well. `scheme a b` is that construction over any two
 `SignatureAlg`s: keygen runs `a` then `b`, signing signs with both, and
 verification is `va && vb`.

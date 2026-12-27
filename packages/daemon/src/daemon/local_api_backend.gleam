@@ -417,6 +417,9 @@ fn describe_start_error(error: node.StartError) -> String {
     node.MailboxNotPermitted ->
       "the mailbox endpoint is not permitted by the carrier policy"
     node.BadProvisioning -> "the provisioning file is missing or malformed"
+    node.StateFromOlderRelease ->
+      "this state directory was written by an older release, whose contacts"
+      <> " cannot be carried over: start with a new directory and pair again"
     node.BadLookupSettings(error:) ->
       "the name lookup settings cannot be used: "
       <> explain.to_text(explain.config_error(error))

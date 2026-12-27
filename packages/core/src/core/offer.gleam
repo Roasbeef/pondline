@@ -39,7 +39,7 @@
 
 import core/crypto/error
 import core/crypto/identity.{type Identity}
-import core/crypto/keys.{type KemSecret, type X25519Secret}
+import core/crypto/keys.{type KemSecret, type P521Secret}
 import core/crypto/pqxdh.{type InitialMessage, Prekeys, Response}
 import core/crypto/suite.{type Suite}
 import core/endpoint.{type CarrierPolicy}
@@ -98,7 +98,7 @@ pub type Stock {
     /// Our pairwise identity for the relationship this offer creates.
     identity: Identity,
     /// The signed prekey's secret half.
-    spk_secret: X25519Secret,
+    spk_secret: P521Secret,
     /// The post-quantum prekey's secret half.
     pqspk_secret: KemSecret,
     /// The file we export; holds the public bundle and our route.
