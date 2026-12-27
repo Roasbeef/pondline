@@ -15,6 +15,13 @@ handshake and ticket rows, the 28 rendezvous rows and the 16 named-intro
 rows. All of them were run together at 103f5c1 on 2026-11-30, which took
 14 minutes at `-j 4`.
 
+ADR-021 then changed the classical signature, and its signatures became
+hedged in `pairing.pv.in`. The 24 rows of that file were run again on
+2026-12-27 at 4e32dec, on Linux with ProVerif 2.05, and all of them match.
+The other three models did not change and were not run again. The times in
+the tables below are from the earlier run. The new ones are not comparable,
+because the provers were paused and shared the machine with other work.
+
 Every property the profile claims for the handshake holds in every scenario
 where it should, and fails where it should not (a leaked invitation lets its
 holder redeem it, and prekey secrets that are not retired forfeit forward
