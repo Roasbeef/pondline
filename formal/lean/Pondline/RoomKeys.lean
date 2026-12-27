@@ -6,9 +6,11 @@ rules of `Learns`. It answers which stolen keys expose which epochs, before
 anyone spends effort on probabilities, so it is a check of the design and
 not a security proof.
 
-The schedule under test is `E (e+1) = KDF (E e, s (e+1))`. The entry that
-starts epoch `e+1` draws `s (e+1)`, seals it to the sealing key of every
-other remaining member, and seals `E (e+1)` itself to any newcomer.
+The schedule under test is `E (e+1) = KDF (E e, s (e+1))`. ADR-020 also
+mixes in the log hash after the change; the last section shows what that
+adds. The entry that starts epoch `e+1` draws `s (e+1)`, seals it to the
+sealing key of every other remaining member, and seals `E (e+1)` itself to
+any newcomer.
 
 Stolen signing keys are not modelled. A thief who holds one can post as the
 member, or replace its sealing key, until an admin removes it.
@@ -166,5 +168,49 @@ reused or leaked one exposes the epoch with no other leak. -/
 theorem leaked_newcomer_key (c : Schedule) (l : Leaks) (e k : Nat)
     (leak : l.kem k) (sealed : k ∈ c.welcomes e) : Learns c l e :=
   .welcome ⟨k, sealed, leak⟩
+
+/-! ## Epoch keys are bound to the log
+
+ADR-020 mixes the log hash after each change into the next epoch secret:
+`E(e+1) = KDF(next(e), s(e+1), room, e+1, H)`. Here the KDF is a
+constructor, which is what a perfect KDF means in this file: two secrets are
+equal only if they were derived from the same inputs. The theorem below says
+what that buys. Members whose logs part derive different keys from then on,
+so a split view cannot go on reading one room. -/
+
+/-- An epoch secret as a term: the founder's draw, or a derivation from the
+previous secret, the commit secret, and the log hash after the change. -/
+inductive EpochKey where
+  | founded (draw : Nat)
+  | derived (previous : EpochKey) (commit : Nat) (head : List Nat)
+  deriving DecidableEq
+
+/-- The secret after a run of changes, **newest first**: each carries its
+commit secret and the log hash after it. -/
+def keyAfter (draw : Nat) : List (Nat × List Nat) → EpochKey
+  | [] => .founded draw
+  | (commit, head) :: older => .derived (keyAfter draw older) commit head
+
+/-- **One key, one history.** If two members hold the same epoch secret, they
+derived it from the same founding draw through the same changes, with the
+same commit secrets and the same log hashes, in the same order. -/
+theorem keyAfter_injective {d d' : Nat} :
+    ∀ {l l' : List (Nat × List Nat)}, keyAfter d l = keyAfter d' l' → d = d' ∧ l = l'
+  | [], [], h => by simp only [keyAfter, EpochKey.founded.injEq] at h; exact ⟨h, rfl⟩
+  | [], _ :: _, h => by simp [keyAfter] at h
+  | _ :: _, [], h => by simp [keyAfter] at h
+  | (c, x) :: l, (c', x') :: l', h => by
+    simp only [keyAfter, EpochKey.derived.injEq] at h
+    obtain ⟨prior, rfl, rfl⟩ := h
+    obtain ⟨rfl, rfl⟩ := keyAfter_injective prior
+    exact ⟨rfl, rfl⟩
+
+/-- In particular, two log hashes at one change give two keys. -/
+theorem split_keys {d : Nat} {older : List (Nat × List Nat)} {c : Nat} {x y : List Nat}
+    (h : x ≠ y) : keyAfter d ((c, x) :: older) ≠ keyAfter d ((c, y) :: older) := by
+  intro e
+  have := (keyAfter_injective e).2
+  simp at this
+  exact h this
 
 end Pondline.RoomKeys

@@ -343,16 +343,36 @@ when the choice matters.
   equal, or `collide` returns two different byte strings with the same
   hash. Agreeing on 32 bytes is agreeing on the room, unless the hash is
   broken, and the proof names the collision.
+- **Skipping what is refused.** Members share one append credential per
+  epoch (ADR-020), so junk can be stored in the log. A member runs `run`,
+  which skips any entry `step` refuses. `run_accepted` says the entries it
+  accepts are a sublog of what was fetched and replay strictly to the same
+  state, so every theorem about accepted logs holds of what a member runs.
+  `agree_or_collide_run` is the agreement theorem in that form.
+- **Joining from a state.** A newcomer starts from the state its welcome
+  carries, not from the setup. `agree_or_collide_from`: two members who
+  start from one state and reach the same log hash at the same position hold
+  the same entries and state, or `collideFrom` names a collision. The
+  position is a hypothesis because a state's head has no known preimage.
+- **Size.** `step` refuses `tooLarge` an entry whose signed bytes, with the
+  seal's 64 bytes of overhead, would not fit `max_ciphertext_bytes`.
+  `Entry.Ok` still bounds the boxes alone. The examples show that a change
+  adding 148 newcomers is now too large, so `roomFull` is shown on `act`.
 - **The roster stays sound.** `replay_sound`: member numbers are distinct and
   below `next`, there is at least one admin, and the roster holds at most
   150. `removed_is_gone` and `gone_stays_gone`: a removed number is never in
-  the roster again, since newcomers get fresh numbers.
+  the roster again, since newcomers get fresh numbers. `run_sound` and
+  `run_gone` carry both through skipping, from any sound starting state.
 
 `RoomKeys.lean` is a separate, symbolic check of the epoch key schedule
 `E(e+1) = KDF(E(e), s(e+1))`, where cryptography is perfect and the only
 question is which stolen keys expose which epochs. `forward_secrecy`, `heals`,
 `stays_healed` and `removed` are the design's claims; `one_stale_key_blocks_healing`
 and `leaked_newcomer_key` are its limits, stated so they cannot be forgotten.
+ADR-020 mixes the log hash after each change into the next epoch secret.
+`keyAfter_injective` models the KDF as a constructor and shows that one
+epoch secret means one history of draws, commit secrets and log hashes;
+`split_keys` is the case of two heads at one change.
 It is a check of the design, not a security proof.
 
 None of this is tied to Gleam yet, since there is no Gleam: no vectors are

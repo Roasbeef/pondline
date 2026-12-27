@@ -76,19 +76,23 @@ over the commands: bare names, `intros_waiting` in health, and the guide in
 listed below. It did not cover the seal, the formal models, the simulation
 or the rotation of a name's key.
 
-**Rooms (encrypted groups and forums)** are at the specification stage on
-branch `wip/project-thread-smsnfg`: no Gleam yet. `formal/lean/Pondline/Room.lean`
-specifies the log a room's members replay, and two claims are proved over it.
-`agree_or_collide` (core Lean) says two members with the same head hash hold
-the same entries and roster unless the hash collides, and `unforgeable_le_min`
-(`formal/lean-vcv`, VCVio) says a forged entry needs both halves of its signature
-forged: libp521's P-521 Schnorr and ML-DSA-65. Room keys are sealed with
-libp521's P-521 ECDH and ML-KEM-1024. Rooms use no Curve25519. The design note (flat keys, the epoch
-schedule, the build order) is not in the tree yet; `docs/formal/lean.md` ("Rooms") and
-`docs/formal/lean-vcv.md` cover the proofs and what is still open. The next
-theorem joins the two: instantiate the room's `verify` with the hybrid scheme.
-Before any Gleam, the design needs an ADR (the log, the key schedule, the
-mailbox's role), and the spec a section.
+**Rooms (encrypted groups and forums)** are at the specification stage: no
+Gleam yet. `formal/lean/Pondline/Room.lean` specifies the log a room's members
+replay, and two claims are proved over it. `agree_or_collide` (core Lean) says
+two members with the same head hash hold the same entries and roster unless
+the hash collides. `unforgeable_le_min` (`formal/lean-vcv`, VCVio) says a
+forged entry needs both halves of its signature forged: libp521's P-521
+Schnorr and ML-DSA-65. Room keys are sealed with libp521's P-521 ECDH and
+ML-KEM-1024, so rooms use no Curve25519. `docs/formal/lean.md` ("Rooms") and
+`docs/formal/lean-vcv.md` cover the proofs and what is still open.
+
+ADR-020 proposes the protocol around that spec: the mailbox log with CAS
+appends, shared per-epoch credentials, the key schedule, the seal, and joining
+by welcome. It is not accepted. The four changes to `Room.lean` it asked for are made
+and proved: skipping refused entries, bounding the whole sealed entry,
+joining from a state, and binding epoch keys to the head.
+Rooms also wait on a native P-521 in the crypto module. Don't start the room
+code before the owner accepts the ADR.
 
 Branch `dst-depth` is local, unmerged and unreviewed, and still uses the old
 name. It is 14 commits of harness fixes, and its tip is `3ae1bd4`. Its

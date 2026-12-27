@@ -13,4 +13,6 @@ open Pondline.Security
 #print axioms Hybrid.unforgeable_le_second
 #print axioms Hybrid.unforgeable_le_min
 #print axioms Pondline.Room.agree_or_collide
+#print axioms Pondline.Room.agree_or_collide_run
+#print axioms Pondline.Room.agree_or_collide_from
 #print axioms Pondline.Room.verified_of_writtenBy
