@@ -198,8 +198,8 @@ cryptographer has reviewed this code.
 - `core/grant` (ADR-015): `GrantToken` (an `Endpoint` and a 32-byte `Capability(Provision)`, opaque), `encode`/`decode` of the `plg1` codex32 text (131 characters onion, 75 loopback), domain-separated from `pl1` tickets.
 - `core/http1`: pure, total HTTP/1.1 framing for the mailbox binding; an
   incremental response parser bounded as bytes arrive.
-- `core/crypto/keys`, `identity`, `hkdf`: typed X25519, Ed25519, ML-DSA-65
-  and ML-KEM keys, and `HybridSignature` (Ed25519 and ML-DSA-65 over one
+- `core/crypto/keys`, `identity`, `hkdf`: typed X25519, Schnorr, ML-DSA-65
+  and ML-KEM keys, and `HybridSignature` (Schnorr and ML-DSA-65 over one
   message); the per-relationship `Identity` (two signing keys and an
   agreement key) whose `PublicIdentity` exists only with a verified hybrid
   binding; RFC 5869 HKDF.
@@ -336,10 +336,15 @@ None. `core` sends no messages and owns no processes.
   committed.
 - Authentication is hybrid (`docs/adr/005-hybrid-authentication.md`):
   every signature check (identity binding, both prekey signatures, the
-  joiner's transcript) requires the Ed25519 and the ML-DSA-65 half, and
+  joiner's transcript) requires the Schnorr and the ML-DSA-65 half, and
   `keys` has no function that verifies one half alone. `respond` verifies
   the transcript before any agreement. Each check is mutation-tested in
   `packages/primitives/test/primitives/hybrid_auth_test.gleam`.
+- `pqxdh.wire_version` names the handshake and its classical signature scheme
+  (2 is secp256k1 Schnorr; 1 was Ed25519 and is refused, ADR-021), and
+  `snapshot.format_version` moves with it. A new scheme takes a new number.
+  `snapshot.is_older` lets the daemon tell an older release's state from a
+  damaged one.
 - Skip bounds are checked before any key is derived; the skipped-key store
   evicts its oldest keys rather than refusing, and `decode_state` refuses
   a stored count over the bound.

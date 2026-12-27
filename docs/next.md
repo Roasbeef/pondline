@@ -11,6 +11,11 @@ branch `named-intro-endpoints`, baselined against its commit `3971e2f`. It
 builds ADR-017 (Roasbeef/pondline#9) on `main` at `0bd4466`. The state of
 the tree and what is next were checked again. Older rulings were kept.
 
+On 2026-12-27 the branch that replaces Ed25519 (ADR-021) added its own
+parts: the first entry under "In flight", item 3 of "What to do next" and
+the ruling. It did not check the rest again. PR 15, which this edition calls
+open, has been merged.
+
 The previous edition is wrong in these places now. ADR-017 is built, and
 not just decided. Its step for `make release-smoke` can't be done as
 written, and ADR-017's last addendum says why. The TLA+, ProVerif and
@@ -34,12 +39,12 @@ change the P model.
 | Body of work | Where it stands |
 | --- | --- |
 | Protocol core (`packages/core`) | Pure `transition(model, event)` state machines, hybrid PQXDH + Double Ratchet, TLV codec, tickets, retention and retransmit policy. Pure simulation swarm in its tests. |
-| Crypto (`packages/primitives`) | OTP 29 bindings; Wycheproof and ACVP vectors run through them. Hybrid authentication (ADR-005). |
+| Crypto (`packages/primitives`) | OTP 29 bindings, and libsecp256k1 in a Rust NIF for Schnorr (ADR-021); Wycheproof, ACVP and BIP 340 vectors run through them. Hybrid authentication (ADR-005). |
 | Mailbox (`packages/mailbox`) | SQLite store on generated SQL (ADR-007), HTTP binding, onion hosting, sealed blobs (ADR-009). |
 | Daemon (`packages/daemon`) | Engine, scheduler, fetchers, provisioner, carrier, local API, CLI. ADRs 006, 008, 009, 010, 011. |
 | Logging (`packages/telemetry`) | Typed logfmt over `logger`; OTP's reports are rebuilt from their shape; send payloads and invitation files travel as `Secret` (ADR-012). |
 | Tor (`packages/tor`, `native/pondline-tor`) | Arti sidecar over an Erlang port (ADR-001). |
-| Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay, spoken-code pairings and requests to published names under faults (29 general and 30 named-intro corpus seeds). Judged; see item 3 below and `docs/architecture/sim.md`. |
+| Shell DST (`packages/sim`) | Real daemons and mailbox, exact replay, spoken-code pairings and requests to published names under faults (29 general and 30 named-intro corpus seeds). Judged; see item 4 below and `docs/architecture/sim.md`. |
 | Packaging | Self-contained release, install, dist, `pondline-update` and CI/release workflows (ADR-003). macOS arm64 and Linux x86_64 built and smoke-tested. |
 | Formal (`docs/formal/README.md`) | Lean, P (delivery and the spoken-code rendezvous), TLA+ (131 configurations, 92 of them named intro endpoints) and ProVerif (74 rows, 28 of them the spoken-code exchange). Mutants fail as expected in each. |
 | Spoken pairing codes (ADR-016) | `invite create --code` and `invite accept --code`: a six-digit nameplate and three words, the password of the CPaceOQUAKE hybrid PAKE, run over a rendezvous slot at the inviter's mailbox, handing off a ticket. Merged; unreviewed by an outside cryptographer, so not recommended. See "Spoken pairing codes" below. |
@@ -47,6 +52,12 @@ change the P model.
 | Docs | Every package has an architecture `README.md`; `docs/architecture/system.md` covers the whole. The top README and `docs/quickstart.md` are for outside readers. |
 
 ## In flight
+
+**Ed25519 is replaced by Schnorr over secp256k1** (ADR-021), on the branch
+`wip/project-thread-h2rgdj`. It bumps the handshake version and the snapshot
+format, so contacts made by v0.1.0 or v0.1.1 must be paired again, and the
+next release's notes have to say so. `make schnorr` is a new step of every
+build. The macOS half of the release script is untested until CI runs it.
 
 **Named intro endpoints are PR 15**, from the branch
 `wip/project-thread-bzj010`. It holds the local branch
@@ -65,7 +76,7 @@ edits and that its campaign logs were in a session's scratch directory.
 Neither was checked again. **Look in `.worktrees/dst-depth` before pruning or
 removing anything.** Its first recall run found 6 of 10, and its mutation
 labels contradict their own results, so treat those numbers as unverified.
-Merge `main` into it before going on; item 3 below is what it is working
+Merge `main` into it before going on; item 4 below is what it is working
 towards. The remote branch `formal/rendezvous-p-model-wip` is superseded by
 PR #11, and the owner can delete it.
 
@@ -172,7 +183,18 @@ on regtest, and proof of work still works with no Lightning node. *Cut:* no
 payment without the operator's policy, and no invoice made in
 `GetIntroKey`.
 
-### 3. Make the swarm exercise what it claims
+### 3. Move the classical signature to P-521
+
+The owner's next step after ADR-021, which has a section on what it takes and
+on the ways to reuse `Roasbeef/libp521`. **Its own ADR comes first.** It must
+freeze the scheme (the library's transcript is a draft and its README says not
+to use real keys), choose between a Rust port in the existing NIF and a Go
+process, and say whether secp256k1 contacts are kept, which the version byte
+allows. *Exit:* new pairings sign with P-521, the new code matches vectors
+from the Go library, and the choice about existing contacts is tested. *Cut:*
+no cgo NIF, and no change to X25519.
+
+### 4. Make the swarm exercise what it claims
 
 `docs/review/2026-11-02-dst-harness-review.md` has the findings, and
 `docs/architecture/sim.md` the measurements (recall 7 of 10, core mutation 29
@@ -188,7 +210,7 @@ into the arch doc. *Cut:* no driving of the real carrier or mist in the swarm,
 and no nightly job. Expect new production bugs; triage each as production,
 harness or policy.
 
-### 4. Close the core test gaps
+### 5. Close the core test gaps
 
 The survivors name them: the `<=` limits on payload, description and
 content type (R-class refusal exactly at a limit passes), the receipt in
@@ -196,7 +218,7 @@ content type (R-class refusal exactly at a limit passes), the receipt in
 deadline, `recognise_retry`, `check_names`. Note that 18 of 62 written
 mutants were cut unrun. **Exit:** those mutants die in `packages/core`.
 
-### 5. Rewrite this file
+### 6. Rewrite this file
 
 At the end of each body of work, and as each step of item 1 lands: a
 session can end at any point, so record what landed and what is next
@@ -208,15 +230,18 @@ Each of these is settled. Re-open one only with new evidence, and record
 the reopening where the ruling lives.
 
 **Tor-first, transport abstracted, Arti as a sidecar** (ADR-001).
-**PQ from day one over OTP's crypto, no custom crypto library** (ADR-002).
+**PQ from day one over OTP's crypto, no custom crypto library** (ADR-002; its
+addendum has the one exception).
 **Self-contained releases with their own ERTS and libcrypto; one tree for
 both programs** (ADR-003 and its addenda).
 **An authenticated application message in `AwaitingAccept` is an implicit
 Accept** (ADR-004).
-**Authentication is hybrid Ed25519 + ML-DSA-65; the joiner signs the
-transcript; initiator deniability is given up for now; Ed25519 verification
-stays OpenSSL's, accepting small-order keys** (ADR-005 and its addendum;
-Roasbeef/pondline#2).
+**Authentication is hybrid, Schnorr over secp256k1 + ML-DSA-65; the joiner
+signs the transcript; initiator deniability is given up for now** (ADR-005 and
+its addenda, ADR-021; Roasbeef/pondline#2).
+**Pondline makes no Ed25519 key or signature. Tor's onion addresses and other
+people's DNSSEC zones are the only places it appears. Schnorr comes from
+libsecp256k1 in a NIF, and P-521 Schnorr is to follow** (ADR-021).
 **End-to-end retransmit of the same committed bytes under a fresh envelope
 id** (ADR-006).
 **SQL is generated by parrot from checked-in `.sql`; its runtime is vendored; a
@@ -304,7 +329,8 @@ None of these is unfinished work somebody forgot.
 `make check` is the full gate: `gleam format --check`, a warning-free build, every
 package's tests, `make lint` (errors gate) and `make doc-check`. Set
 `PONDLINE_TOR_BIN` to a built sidecar and run `make -o sidecar check` to skip the
-cargo build in a worktree. `make formal` runs the formal checks (they need Lean, P,
+cargo build in a worktree. The Schnorr NIF is always built, which takes
+seconds. `make formal` runs the formal checks (they need Lean, P,
 TLC and ProVerif; ProVerif is at `~/tools/proverif-2.05` on this machine, not on
 `PATH` by default, and the TLA+ and ProVerif runs take about 25 minutes each).
 `make release release-smoke` checks the shipped tree.
@@ -314,7 +340,7 @@ Hazards that have cost real time here:
 - **`gleam` on this machine's `PATH` may be Loom's older copy**, which now refuses
   the tree with a version error. Put `~/tools/gleam-1.19.2` first. Don't
   `brew upgrade gleam` casually: it also moves Erlang and OpenSSL for every project.
-- **`sim/swarm` exits 0 whatever it finds.** Read its census, until item 3 fixes it.
+- **`sim/swarm` exits 0 whatever it finds.** Read its census, until item 4 fixes it.
 - **A divergence in the corpus is a harness bug until shown otherwise.** The
   one seen on CI came from the idle probe (`sim_ffi:quiesce`), which now
   scans every process twice; a new process type, a dirty NIF or a seam that

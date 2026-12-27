@@ -197,7 +197,7 @@ before it, loses the inviter runs it held, and their rendezvous slots are
 left to the mailbox's expiry.
 
 The engine reaches the workers through exactly one function. It calls
-`notify` after each commit, and `route_notice` (`daemon/node.gleam:632`)
+`notify` after each commit, and `route_notice` (`daemon/node.gleam:643`)
 maps a notice to a nudge: `Transmit` to `scheduler.nudge`, `CreateQueue` to
 `provisioner.nudge`, `Topology` to `fetch_manager.nudge`, `NamesChanged`
 to `name_keeper.nudge`, `IntroApproved` to `redeemer.nudge`,
@@ -250,7 +250,7 @@ The mailbox side of the `Append` in step 10 of the diagram is the Append pipelin
    `relationship.send` with the real `Suite` and the injected clock, and
    receives a `Plan` of records. The ciphertext in the plan is final; no
    later step encrypts again.
-3. **Commit.** `store.commit` (`daemon/store.gleam:820`) writes the new
+3. **Commit.** `store.commit` (`daemon/store.gleam:837`) writes the new
    relationship state with a version check, the `Outbound` record as an
    `outbox` row with status `queued`, and the `sent_messages` row in one
    `BEGIN IMMEDIATE` transaction. `engine.commit_change`
@@ -415,7 +415,7 @@ rather than by a recovery routine.
   (spec §8.4).
 
 Both SQLite files use `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`
-and `checkpoint_fullfsync=ON` (`daemon/store.gleam:688`,
+and `checkpoint_fullfsync=ON` (`daemon/store.gleam:720`,
 `mailbox/store.gleam:402`), so a commit that returned is on disk. The table
 lists where a crash can land and what finds the work afterwards.
 

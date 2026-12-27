@@ -8,8 +8,9 @@ checked against it. Where this document and the code disagree, that is a
 bug in one of them, to be settled by an ADR.
 
 The decision to build this over OTP's `crypto` is `docs/adr/002-pq-crypto-over-otp.md`,
-and the decision to make every authentication step hybrid is
-`docs/adr/005-hybrid-authentication.md`. No new primitive is designed here:
+the decision to make every authentication step hybrid is
+`docs/adr/005-hybrid-authentication.md`, and the choice of the classical
+signature is `docs/adr/021-schnorr-identities.md`. No new primitive is designed here:
 every algorithm below is a published one, and the protocols are Signal's
 PQXDH and Double Ratchet, specialised. The profile is not yet frozen
 (`docs/spec.md` §5.2), so it is still V1 and its labels still end in `_v1`.
@@ -19,7 +20,7 @@ PQXDH and Double Ratchet, specialised. The profile is not yet frozen
 | Role | Algorithm | Sizes (bytes) |
 | --- | --- | --- |
 | Key agreement | X25519 (RFC 7748) | key 32, shared secret 32 |
-| Signatures (classical half) | Ed25519 (RFC 8032, pure) | key 32, signature 64 |
+| Signatures (classical half) | Schnorr over secp256k1 (BIP 340), 32 fresh bytes of auxiliary randomness | x-only public key 32, secret key 32, signature 64 |
 | Signatures (post-quantum half) | ML-DSA-65 (FIPS 204, pure, empty context, hedged signing) | public key 1952, secret key 4032 (OpenSSL's expanded form), signature 3309 |
 | Post-quantum KEM | ML-KEM-1024 (FIPS 203) | encapsulation key 1568, decapsulation key 3168 (OpenSSL's expanded form), ciphertext 1568, shared secret 32 |
 | Hash | SHA-256 (FIPS 180-4) | 32 |
@@ -28,49 +29,54 @@ PQXDH and Double Ratchet, specialised. The profile is not yet frozen
 | KDF | HKDF-SHA-256 (RFC 5869) | up to 8160 |
 | AEAD | ChaCha20-Poly1305 (RFC 8439) | key 32, nonce 12, tag 16 |
 
-Integers in every layout are big-endian. A "version" byte is `0x01` in v1.
+Integers in every layout are big-endian. The
+"version" byte of the bundle and of the initial message (§3, §4) is `0x02`.
+It names the handshake with its classical signature scheme: `0x01` was the
+same layout signed with Ed25519, and it is refused (ADR-021). Every other
+"version" byte is `0x01`.
 
-A **hybrid signature** is an Ed25519 signature and an ML-DSA-65 signature by
+A **hybrid signature** is a Schnorr signature and an ML-DSA-65 signature by
 one identity's two signing keys over the same message, encoded as
 
 ```text
-HybridSignature = ed25519_signature (64) || mldsa65_signature (3309)       3373 bytes
+HybridSignature = schnorr_signature (64) || mldsa65_signature (3309)       3373 bytes
 ```
 
 and it verifies only when both halves verify. No step in this profile
 accepts one half alone, and the implementation has no function that
-verifies one half alone. ML-DSA-65 signing is hedged (OpenSSL mixes fresh
-randomness into every signature), so two signatures of one message differ;
+verifies one half alone. Signing is hedged in both halves (BIP 340's
+auxiliary randomness comes from the CSPRNG, and OpenSSL mixes fresh
+randomness into every ML-DSA-65 signature), so two signatures of one message differ;
 nothing here relies on a signature being reproducible.
 
 ## 2. Identity
 
 Each relationship has its own identity, so an identity links nothing across
-relationships. An identity is two signing keys, Ed25519 and ML-DSA-65, and
+relationships. An identity is two signing keys, Schnorr and ML-DSA-65, and
 an X25519 agreement key. The three are tied by a hybrid binding signature,
 in place of Signal's XEdDSA use of one key for both jobs.
 
 ```text
-binding_message = "Pondline_IdentityBinding_v1" || ed25519_public (32)
+binding_message = "Pondline_IdentityBinding_v1" || schnorr_public (32)
                   || mldsa65_public (1952) || x25519_public (32)
-binding         = Ed25519.Sign(ed25519_secret, binding_message)
+binding         = Schnorr.Sign(schnorr_secret, binding_message)
                   || ML-DSA-65.Sign(mldsa65_secret, binding_message)          3373 bytes
 
-PublicIdentity  = ed25519_public (32) || mldsa65_public (1952)
+PublicIdentity  = schnorr_public (32) || mldsa65_public (1952)
                   || x25519_public (32) || binding (3373)                     5389 bytes
 fingerprint     = SHA-256(PublicIdentity)
 ```
 
 Both halves sign all three public keys, so the binding ties the two
 signing keys to each other as well as to the agreement key: an attacker
-cannot keep someone's Ed25519 key and splice in an ML-DSA-65 key of its
-own, because the Ed25519 half also signed the original ML-DSA-65 key. The
+cannot keep someone's Schnorr key and splice in an ML-DSA-65 key of its
+own, because the Schnorr half also signed the original ML-DSA-65 key. The
 fingerprint covers all three keys and the binding.
 
 A decoder verifies both halves of the binding and refuses the identity if
 either fails, so no public identity that reaches the protocol lacks a
 valid hybrid binding. A stored identity holds the three secret keys
-(Ed25519 32, ML-DSA-65 4032, X25519 32) beside its public identity.
+(Schnorr 32, ML-DSA-65 4032, X25519 32) beside its public identity.
 
 ## 3. Prekey bundle
 
@@ -87,7 +93,7 @@ Bundle = version (1) || PublicIdentity (5389) || spk (32) || spk_signature (3373
 bundle_commitment = SHA-256(Bundle)
 ```
 
-`HybridSign(identity, m)` is the Ed25519 signature of `m` followed by the
+`HybridSign(identity, m)` is the Schnorr signature of `m` followed by the
 ML-DSA-65 signature of `m`, both by the identity's signing keys. Decoding a
 bundle verifies the identity binding and both prekey signatures, each with
 both halves, under the bundle's identity. A bundle whose prekey was
@@ -186,7 +192,7 @@ hybrid assumptions. Its first reply is encrypted under keys derived from
 `SK`, and `SK` needs the SPK secret (for DH3, and DH1), the PQSPK secret
 (for `SS`) and the identity's X25519 secret (for DH2). The SPK and the
 PQSPK are each signed under both of the responder's signing keys, so a
-party that substitutes either prekey must forge an Ed25519 and an
+party that substitutes either prekey must forge a Schnorr and an
 ML-DSA-65 signature, and a party that does not substitute them cannot
 derive `SK` without the PQSPK secret, which a quantum adversary cannot
 recover from the ML-KEM-1024 public key.
@@ -303,12 +309,12 @@ guesses per run (§12).
 What v1 provides:
 
 - **Hybrid authentication.** Every authentication step needs both a
-  classical proof (Ed25519 signatures, and for the implicit parts the
+  classical proof (Schnorr signatures, and for the implicit parts the
   X25519 agreements) and a post-quantum one (ML-DSA-65 signatures, and
   for the implicit parts ML-KEM-1024). The identity binding, both prekey
   signatures and the initiator's transcript signature are hybrid, and each
   check requires both halves, so forging an identity, substituting a
-  prekey or impersonating the initiator needs Ed25519 and ML-DSA-65 both
+  prekey or impersonating the initiator needs Schnorr and ML-DSA-65 both
   broken. The responder is authenticated implicitly, through prekeys whose
   signatures are hybrid and an ML-KEM secret only it holds (§4). Messages
   after the handshake are authenticated by the AEAD under ratchet keys
@@ -408,10 +414,12 @@ bundle commitment, which the symbolic model shows is sufficient and necessary
 under the hybrid signatures; a KDF binding would also hold against a forger,
 and costs nothing on the wire (`docs/formal/crypto.md`, finding 1).
 
-Ed25519 verification is the RFC 8032 equation as OpenSSL implements it, and
-accepts small-order and mixed-order public keys; X25519 accepts non-canonical
-encodings. Both are decided and pinned by the Wycheproof tests (ADR-005,
-addendum).
+Schnorr is libsecp256k1's, and all 19 of BIP 340's published vectors run
+through `primitives`: signing reproduces the vectors byte for byte
+(`packages/primitives/test/primitives/schnorr_test.gleam`). The group has a
+prime order, so there are no small-order keys, and an x-only key has one
+encoding. X25519 accepts non-canonical encodings, which is decided and pinned
+by the Wycheproof tests (ADR-005, addendum).
 
 ## 11. Invitation tickets
 

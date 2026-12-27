@@ -1,12 +1,12 @@
 # Primitives Architecture
 
-The `primitives` package is the only place Pondline calls OTP's `crypto` application. It exposes X25519, Ed25519, ML-KEM-1024, ML-DSA-65, ChaCha20-Poly1305, SHA-256, SHA-512, HMAC-SHA-256, constant-time comparison and the OS random source as byte-level functions, and it packages them as the `Suite` record that the pure `core/crypto` modules take as input. This document describes the binding boundary, why every fallible shim catches exceptions, and how the vector tests exercise the binding. It reflects the code at `632db2f`, except the sections on SHA-512, the spoken-code PAKE vectors and the ML-KEM reference, which reflect `a2aadc2`.
+The `primitives` package is the only place Pondline calls OTP's `crypto` application, and the only place it calls libsecp256k1. It exposes X25519, secp256k1 Schnorr (BIP 340), ML-KEM-1024, ML-DSA-65, ChaCha20-Poly1305, SHA-256, SHA-512, HMAC-SHA-256, constant-time comparison and the OS random source as byte-level functions, and it packages them as the `Suite` record that the pure `core/crypto` modules take as input. This document describes the binding boundary, why every fallible shim catches exceptions, and how the vector tests exercise the binding. It reflects the code at `632db2f`, except the sections on SHA-512, the spoken-code PAKE vectors and the ML-KEM reference, which reflect `a2aadc2`, and those on Schnorr, which came with ADR-021.
 
-The algorithms, byte layouts and guarantees are fixed in [crypto-profile-v1.md](../../docs/crypto-profile-v1.md); this package implements none of them beyond calling the library. The choice of OTP over OpenSSL, and not a Rust crate, is [ADR-002](../../docs/adr/002-pq-crypto-over-otp.md). The symbolic proof and the account of each vector suite are in [formal/crypto.md](../../docs/formal/crypto.md). The package's short reference is [CLAUDE.md](CLAUDE.md).
+The algorithms, byte layouts and guarantees are fixed in [crypto-profile-v1.md](../../docs/crypto-profile-v1.md); this package implements none of them beyond calling the library. The choice of OTP over OpenSSL, and not a Rust crate, is [ADR-002](../../docs/adr/002-pq-crypto-over-otp.md). Schnorr is the one exception, because OTP has no Schnorr signature: [ADR-021](../../docs/adr/021-schnorr-identities.md). The symbolic proof and the account of each vector suite are in [formal/crypto.md](../../docs/formal/crypto.md). The package's short reference is [CLAUDE.md](CLAUDE.md).
 
 ## Components
 
-Three Gleam modules and one Erlang module sit between the protocol code and OpenSSL. No process is involved: every call is a synchronous function call in the caller's process.
+Three Gleam modules and one Erlang module sit between the protocol code and OpenSSL. A second Erlang module loads the NIF that holds libsecp256k1. No process is involved: every call is a synchronous function call in the caller's process.
 
 ```mermaid
 flowchart TB
@@ -29,6 +29,11 @@ flowchart TB
         crypto["crypto:generate_key, compute_key,<br/>sign, verify, encapsulate_key,<br/>decapsulate_key, crypto_one_time_aead"]
     end
 
+    subgraph Nif["native/pondline-schnorr (Rust NIF)"]
+        direction TB
+        schnorr["public, sign, verify<br/>over libsecp256k1"]
+    end
+
     shell["daemon, mailbox, sim<br/>(gleam.toml dependents)"]
 
     shell -- "suite.suite()" --> suite
@@ -36,23 +41,25 @@ flowchart TB
     suite -- "returns" --> suite_t
     proto -- "calls through the record" --> suite_t
     api --> ffi --> erl --> crypto
+    erl -- "primitives_schnorr_nif" --> schnorr
 ```
 
 `core` depends on no foreign code, so it cannot call this package. The shell builds the record once with `primitives/suite.suite()` (`src/primitives/suite.gleam:22`) and passes it in. The fake suite used by `core`'s own tests lives under `core`'s `test/` directory, outside anything a release build compiles, so it cannot be selected in production (spec §13.3). `daemon`, `mailbox` and `sim` depend on this package by path (`packages/daemon/gleam.toml:17`, `packages/mailbox/gleam.toml:16`, `packages/sim/gleam.toml:20`).
 
 | Module | Owns | Does not own |
 | --- | --- | --- |
-| `primitives` | The Gleam name and signature of each primitive, and the byte sizes as named constants (`x25519_bytes` 32, `mlkem1024_public_bytes` 1568, `mldsa65_signature_bytes` 3309, `aead_tag_bytes` 16, and the others at `src/primitives.gleam:19` to `56`). | Key types. A secret and a public key are both `BitArray`, so `core/crypto` adds the typed layer that stops one being passed as the other. |
+| `primitives` | The Gleam name and signature of each primitive, and the byte sizes as named constants (`x25519_bytes` 32, `mlkem1024_public_bytes` 1568, `mldsa65_signature_bytes` 3309, `aead_tag_bytes` 16, and the others at `src/primitives.gleam:21` to `62`). | Key types. A secret and a public key are both `BitArray`, so `core/crypto` adds the typed layer that stops one being passed as the other. |
 | `primitives/suite` | The one place the `Suite` record is filled with real implementations. | The test suite, which lives in `core`. |
 | `primitives/internal/ffi_crypto` | The `@external(erlang, "primitives_ffi", ...)` declarations, confined here by the FFI rule. | Any logic. |
-| `primitives_ffi` (Erlang) | Argument size guards and exception handling for each call into `crypto`. | Algorithm choice. Key and signature sizes come from the profile. |
+| `primitives_ffi` (Erlang) | Argument size guards and exception handling for each call into `crypto` and into the Schnorr NIF. | Algorithm choice. Key and signature sizes come from the profile. |
+| `primitives_schnorr_nif` (Erlang) | Loading `priv/pondline_schnorr.so` when the module loads. The library is built by `make schnorr`. If it is missing, the module doesn't load, and every Schnorr call answers `Error(Nil)` or `False`. | Any check. The NIF checks every size and value itself. |
 | HKDF | Not here. HKDF-SHA-256 is built from `hmac_sha256` in `core/crypto/hkdf`; the Wycheproof HKDF suite reaches it through the `Suite` (`test/primitives/wycheproof_hkdf_sha256_test.gleam`). | |
 
 ## Calling convention
 
-A fallible operation returns `Result(_, Nil)` and a verification returns `Bool`. Neither ever raises. The Gleam signature fixes the shape and the Erlang shim fixes the behaviour: the shim returns `{ok, X}` or `{error, nil}`, which Gleam reads as `Ok(X)` or `Error(Nil)`, and returns `true` or `false` for `ed25519_verify` and `mldsa65_verify`.
+A fallible operation returns `Result(_, Nil)` and a verification returns `Bool`. Neither ever raises. The Gleam signature fixes the shape and the Erlang shim fixes the behaviour: the shim returns `{ok, X}` or `{error, nil}`, which Gleam reads as `Ok(X)` or `Error(Nil)`, and returns `true` or `false` for `schnorr_verify` and `mldsa65_verify`.
 
-Each shim has the same structure, shown here for ML-KEM decapsulation (`src/primitives_ffi.erl:85`):
+Each shim has the same structure, shown here for ML-KEM decapsulation (`src/primitives_ffi.erl:93`):
 
 ```mermaid
 flowchart LR
@@ -69,32 +76,33 @@ flowchart LR
     guard -- "any exception" --> err
 ```
 
-1. **Size guard.** A function clause matches only the sizes in the profile (`src/primitives_ffi.erl:43`, `50`, `58`, `62`, `78`, `85`, `99`, `117`, `124`). A wrong-sized input falls to the catch-all clause and returns the error value without calling `crypto`.
-2. **Guarded call.** The `?GUARD` macro (`src/primitives_ffi.erl:20`) wraps the `crypto` call in `try ... catch _:_`. The two verifiers use an explicit `try` that returns `false` on any exception (`src/primitives_ffi.erl:68`, `108`).
-3. **Normalised result.** `aead_seal` appends the 16-byte tag to the ciphertext (`src/primitives_ffi.erl:119`). `aead_open` splits it off and returns the plaintext or `{error, nil}` for any forgery, truncation or wrong key (`src/primitives_ffi.erl:124`).
+1. **Size guard.** A function clause matches only the sizes in the profile (`src/primitives_ffi.erl:52`, `59`, `86`, `93`, `107`, `114`, `125`, `132`). A wrong-sized input falls to the catch-all clause and returns the error value without calling `crypto`.
+2. **Guarded call.** The `?GUARD` macro (`src/primitives_ffi.erl:23`) wraps the `crypto` call in `try ... catch _:_`. The two verifiers use an explicit `try` that returns `false` on any exception (`src/primitives_ffi.erl:76`, `114`). The three Schnorr functions have no size guard here, because the NIF answers a wrong size by itself. Their `try` is for a call that raises instead, such as one with an argument that is not a binary.
+3. **Normalised result.** `aead_seal` appends the 16-byte tag to the ciphertext (`src/primitives_ffi.erl:125`). `aead_open` splits it off and returns the plaintext or `{error, nil}` for any forgery, truncation or wrong key (`src/primitives_ffi.erl:132`).
 
 ## Why every shim catches exceptions
 
-OTP's `crypto` raises errors whose arguments include the key material it was given. An uncaught `badarg` from `crypto:sign` would put a private key into the crash report that a supervisor prints. The module header states this as a security property (`src/primitives_ffi.erl:4`), and spec §12.4 forbids secrets in logs. [ADR-012](../../docs/adr/012-logging-and-crash-reports.md) describes the case it reproduced: a failing `crypto_one_time_aead` call printed its full argument list. The guard in this package closes that path for the calls made here. The telemetry formatter closes it for exceptions raised elsewhere (see [telemetry](../telemetry/README.md)).
+OTP's `crypto` raises errors whose arguments include the key material it was given. An uncaught `badarg` from `crypto:sign` would put a private key into the crash report that a supervisor prints. The module header states this as a security property (`src/primitives_ffi.erl:5`), and spec §12.4 forbids secrets in logs. [ADR-012](../../docs/adr/012-logging-and-crash-reports.md) describes the case it reproduced: a failing `crypto_one_time_aead` call printed its full argument list. The guard in this package closes that path for the calls made here. The telemetry formatter closes it for exceptions raised elsewhere (see [telemetry](../telemetry/README.md)).
 
-The catch is paired with the size guard because the library's behaviour on a wrong-sized key differs by call: some raise and some return a value. The guard makes the answer the same for all of them. An ML-DSA verify with a wrong-sized public key raises in `crypto:verify`, and the size clause plus the catch turn that into `false` (`src/primitives_ffi.erl:103`).
+The catch is paired with the size guard because the library's behaviour on a wrong-sized key differs by call: some raise and some return a value. The guard makes the answer the same for all of them. An ML-DSA verify with a wrong-sized public key raises in `crypto:verify`, and the size clause plus the catch turn that into `false` (`src/primitives_ffi.erl:111`).
 
 Not every function is wrapped, and the reason is stated in the source. These functions have no `?GUARD`:
 
 | Function | Reason in the source |
 | --- | --- |
 | `sha256`, `sha512`, `hmac_sha256` | They raise only for a non-binary or non-byte-aligned bitstring, which no caller passes, and an HMAC key of any length is valid. The comment above `sha256` gives the reason: the Gleam API stays a plain `BitArray`. |
-| `random_bytes`, `equal`, `openssl_version` | Total over their guarded inputs, or no secret in a raised error. `equal` returns `false` on a length mismatch instead of calling `crypto:hash_equals` (`src/primitives_ffi.erl:36`). |
-| `x25519_keypair`, `ed25519_keypair`, `mlkem1024_keypair`, `mldsa65_keypair` | They take no input, and a raised error would carry no caller-supplied key. |
+| `random_bytes`, `equal`, `openssl_version` | Total over their guarded inputs, or no secret in a raised error. `equal` returns `false` on a length mismatch instead of calling `crypto:hash_equals` (`src/primitives_ffi.erl:43`). |
+| `x25519_keypair`, `mlkem1024_keypair`, `mldsa65_keypair` | They take no input, and a raised error would carry no caller-supplied key. |
 
 ## Behaviour a caller must know
 
-- **ML-KEM uses implicit rejection.** Decapsulating a well-sized but forged ciphertext returns an unrelated shared secret, not an error. The only error is a malformed key or ciphertext size. Authentication comes from what the secret later keys (`src/primitives.gleam:234`).
-- **ML-DSA signing is hedged.** OpenSSL mixes fresh randomness into every signature, so two signatures of one message differ and both verify (`src/primitives.gleam:265`). Signing uses an empty context string. The secret key is OpenSSL's 4032-byte expanded form, because OTP 29 cannot rebuild a key from a seed through `generate_key/3` (`src/primitives_ffi.erl:92`).
-- **X25519 refuses a zero shared secret.** OpenSSL rejects the all-zero output of a low-order public key, and the guard turns the rejection into `Error(Nil)` (`src/primitives_ffi.erl:49`).
-- **Ed25519 is pure Ed25519.** `crypto:sign(eddsa, none, ...)` with a 32-byte secret (`src/primitives_ffi.erl:65`).
+- **ML-KEM uses implicit rejection.** Decapsulating a well-sized but forged ciphertext returns an unrelated shared secret, not an error. The only error is a malformed key or ciphertext size. Authentication comes from what the secret later keys (`src/primitives.gleam:285`).
+- **ML-DSA signing is hedged.** OpenSSL mixes fresh randomness into every signature, so two signatures of one message differ and both verify (`src/primitives.gleam:317`). Signing uses an empty context string. The secret key is OpenSSL's 4032-byte expanded form, because OTP 29 cannot rebuild a key from a seed through `generate_key/3` (`src/primitives_ffi.erl:98`).
+- **X25519 refuses a zero shared secret.** OpenSSL rejects the all-zero output of a low-order public key, and the guard turns the rejection into `Error(Nil)` (`src/primitives_ffi.erl:56`).
+- **Schnorr is BIP 340's, over the message itself.** The message can have any length and is not hashed first, and its domain-separation label is the caller's. `schnorr_sign` draws 32 fresh bytes of auxiliary randomness, so two signatures of one message differ. `schnorr_sign_with` takes those bytes, for the vectors and for the simulation, which must replay.
+- **Ed25519 is only verified, and only for DNSSEC.** `primitives/dnssec_verifier` binds `crypto:verify` for zones that sign with algorithm 15. Nothing here can make an Ed25519 key or signature.
 - **SHA-512 is in the suite for CPace alone.** `sha512` is `crypto:hash(sha512, _)`, unwrapped like `sha256` because it raises only on input no caller passes. It is the `Suite`'s only SHA-512 field, added for the spoken-code PAKE's CPace stage ([ADR-016](../../docs/adr/016-spoken-pairing-codes.md)), which hashes its generator string and its key with it; nothing else in the profile uses SHA-512. It is checked against FIPS 180-4's `abc` digest (`sha512_fips_180_4_abc_test` in `test/primitives/cpace_test.gleam`).
-- **The OpenSSL version.** ML-KEM needs OpenSSL 3.5 or newer. Release launchers enforce that floor directly via `crypto:info_lib/0` before Gleam runs (ADR-003), while `openssl_version` returns the human-readable banner (`src/primitives_ffi.erl:136`) and `openssl_supports_mlkem_test` asserts `>= 3.5` (`test/primitives/known_answer_test.gleam:182`).
+- **The OpenSSL version.** ML-KEM needs OpenSSL 3.5 or newer. Release launchers enforce that floor directly via `crypto:info_lib/0` before Gleam runs (ADR-003), while `openssl_version` returns the human-readable banner (`src/primitives_ffi.erl:142`) and `openssl_supports_mlkem_test` asserts `>= 3.5` (`test/primitives/known_answer_test.gleam:159`).
 
 ## Vector tests
 
@@ -102,12 +110,12 @@ The tests run the standard vector suites through the `primitives` API and never 
 
 ```mermaid
 flowchart LR
-    up["Upstream repositories<br/>Wycheproof, NIST ACVP-Server"]
+    up["Upstream repositories<br/>Wycheproof, NIST ACVP-Server,<br/>BIP 340"]
     trim["test/vectors/trim.py<br/>records commit and SHA-256"]
     files["test/vectors/*.json<br/>trimmed, tcId kept"]
     load["vectors.load(name)"]
-    suites["wycheproof_*_test, acvp_*_test"]
-    api["primitives.x25519, ed25519_verify,<br/>aead_open, mlkem1024_decapsulate, ..."]
+    suites["wycheproof_*_test, acvp_*_test,<br/>schnorr_test"]
+    api["primitives.x25519, schnorr_verify,<br/>aead_open, mlkem1024_decapsulate, ..."]
     shim["primitives_ffi"]
 
     up --> trim --> files --> load --> suites --> api --> shim
@@ -118,14 +126,15 @@ Each suite asserts the case count it loaded before asserting outcomes, so a rege
 | Suite | Cases | What is asserted |
 | --- | --- | --- |
 | Wycheproof X25519 | 518 | 31 zero shared secrets refused; 264 valid cases agree; 223 acceptable cases return the RFC 7748 output. |
-| Wycheproof Ed25519 | 210 | 117 valid verify; 64 invalid refused; 29 acceptable cases pinned as accepted. |
+| BIP 340 Schnorr | 19 | 8 rows with a secret key are signed byte for byte; 9 valid signatures verify; 10 invalid ones refused. |
+| Wycheproof Ed25519 (the DNSSEC verifier's) | 210 | 117 valid verify; 64 invalid refused; 29 acceptable cases pinned as accepted. |
 | Wycheproof ChaCha20-Poly1305 | 325 | 256 valid seal and open; 60 modified tags refused; 9 wrong nonce sizes refused. |
 | Wycheproof HMAC-SHA-256 | 174 | 66 valid tags match; 108 modified tags differ. |
 | Wycheproof HKDF-SHA-256 | 86 | 83 valid derive the expected output; 3 oversize requests refused. |
 | ACVP ML-KEM-1024 | 24 | Key pairs, encapsulation, 10 decapsulations (5 with modified ciphertexts that must give the implicit-rejection secret), 4 encapsulation-key checks, 4 decapsulation-key checks. |
 | ACVP ML-DSA-65 | 10 | 3 key pairs sign and verify through the binding; NIST signatures verify under an empty context and not under another. |
 
-Three further groups complement the vectors. `known_answer_test.gleam` checks the RFC examples (4231, 7748, 8032, 8439, FIPS 180-4) and the size and low-order refusals. `mldsa_test.gleam` covers what ML-DSA-65 cannot be checked against without seeded key generation: sizes, round trips, hedging, and every rejection a verifier owes, including that garbage keys never raise. `protocol_test.gleam` and `hybrid_auth_test.gleam` run the handshake and ratchet over real primitives, and the second fails if any hybrid signature check verifies only its classical half. The two Ed25519 and X25519 acceptable-case behaviours are pinned so a change in OpenSSL is noticed (`docs/formal/crypto.md` records the sources, hashes and what each suite cannot reach).
+Three further groups complement the vectors. `known_answer_test.gleam` checks the RFC examples (4231, 7748, 8439, FIPS 180-4) and the size and low-order refusals. `mldsa_test.gleam` covers what ML-DSA-65 cannot be checked against without seeded key generation: sizes, round trips, hedging, and every rejection a verifier owes, including that garbage keys never raise. `protocol_test.gleam` and `hybrid_auth_test.gleam` run the handshake and ratchet over real primitives, and the second fails if any hybrid signature check verifies only its classical half. The two Ed25519 and X25519 acceptable-case behaviours are pinned so a change in OpenSSL is noticed (`docs/formal/crypto.md` records the sources, hashes and what each suite cannot reach).
 
 ## The spoken-code PAKE over real primitives
 

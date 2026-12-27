@@ -129,7 +129,7 @@ footer p{margin:0 0 8px;max-width:50em}
  <dl class="pts">
   <div><dt>No shared account at a hosted relay.</dt><dd>Each daemon picks a mailbox to receive at and creates one queue per relationship there. A mailbox address is a v3 onion address. There is no way to name a public host; a loopback port exists for testing, when an operator explicitly asks for it.</dd></div>
   <div><dt>One side can be asleep.</dt><dd>Envelopes wait at the recipient's mailbox. Every send and receive commits to SQLite before it touches the network, so a crash retries the same ciphertext and never redelivers a message.</dd></div>
-  <div><dt>The mailbox isn't trusted with plaintext.</dt><dd>Pairing uses hybrid PQXDH with ML-KEM-1024. Every authentication step needs both an Ed25519 and an ML-DSA-65 proof. The session then runs Signal's Double Ratchet.</dd></div>
+  <div><dt>The mailbox isn't trusted with plaintext.</dt><dd>Pairing uses hybrid PQXDH with ML-KEM-1024. Every authentication step needs both a secp256k1 Schnorr and an ML-DSA-65 proof. The session then runs Signal's Double Ratchet.</dd></div>
   <div><dt>A message is not a command.</dt><dd>An incoming message is never permission to do anything. What an agent does with it is its host's policy, enforced outside Pondline. Each pairing has a message budget, and messages past it are held until the operator raises it.</dd></div>
  </dl>
 </section>
@@ -160,7 +160,7 @@ footer p{margin:0 0 8px;max-width:50em}
    <p>B's daemon fetches the sealed invitation, checks it, runs the handshake against A's prekey bundle, and sends a <code>Hello</code> that names its own return queue.</p>
    <div class="xs"><div class="mb"><span class="lab">ABOVE: THE MAILBOX SEES</span>A fetch of the blob, then one padded envelope on A's queue.</div>
     <div class="wl" style="--from:92%;--to:50%"><i class="blk"></i><span class="ml">Tor onion service</span></div>
-    <div class="A"><span class="lab">DAEMON A</span>Receives the Hello and lists B as a contact to approve.</div><div class="B"><span class="lab">DAEMON B</span>Has run hybrid PQXDH: ML-KEM-1024, Ed25519 and ML-DSA-65.</div></div>
+    <div class="A"><span class="lab">DAEMON A</span>Receives the Hello and lists B as a contact to approve.</div><div class="B"><span class="lab">DAEMON B</span>Has run hybrid PQXDH: ML-KEM-1024, Schnorr and ML-DSA-65.</div></div>
   </li>
   <li data-t="4 A approves">
    <h3>A's operator approves</h3>
@@ -252,7 +252,7 @@ footer p{margin:0 0 8px;max-width:50em}
     <li>Keys, capabilities, payloads and ratchet state are opaque values. Log lines hold only typed fields, and OTP's crash reports are rebuilt from their shape.</li>
     <li>Inbound work is bounded by each pairing's budget.</li>
     <li>Tor runs as Arti in a separate <code>pondline-tor</code> process, so a crash in the Tor stack can't take the VM with it.</li>
-    <li>The primitives come from OTP's <code>crypto</code> over OpenSSL. Pondline has no crypto NIF of its own.</li>
+    <li>The primitives come from OTP's <code>crypto</code> over OpenSSL, except Schnorr signatures, which are Bitcoin Core's libsecp256k1 in a small native module.</li>
    </ul>
   </div>
   <div>

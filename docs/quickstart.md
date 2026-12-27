@@ -74,7 +74,7 @@ to**:
    or agents uses a 130-character `pl1...` ticket
    ([ADR-009](adr/009-invitation-tickets.md)). `pondline invite create --ticket`
    creates a dedicated inbound queue for that peer, seals a 14 KB post-quantum
-   prekey bundle (`X25519 + ML-KEM-1024`, `Ed25519 + ML-DSA-65`) at A's
+   prekey bundle (`X25519 + ML-KEM-1024`, `secp256k1 Schnorr + ML-DSA-65`) at A's
    mailbox, and prints the short `pl1...` ticket. `pondline invite accept --ticket`
    fetches and verifies that bundle over Tor, provisions B's own return queue
    using B's saved grant, runs hybrid PQXDH + Signal's Double Ratchet, and sets

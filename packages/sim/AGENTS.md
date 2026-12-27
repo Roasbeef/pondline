@@ -19,12 +19,12 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
 | Mailbox tree (`mailbox/node`: coordinator, notifier, sweeper, `service`, the long poll, the rendezvous slots) | all of it | the nameplate draw's randomness, from the seed through `node.Config.random` |
 | Operator and agent | `daemon/api` calls from op processes, spoken codes included (`invite_code`, `await_code`, `accept_code`) | which calls, from the seed; how a code was heard |
 | A stranger on a nameplate (ADR-016) | `daemon/pairing.run_joiner` and `mailbox_client` over a dialer of its own (node `s`) | its capabilities and guessed words, from the seed |
-| Published names (ADR-017) | the keeper, intro fetcher, redeemer, sender, solver, pin code and chain verifier, and the mailbox's intro queue and postage checks, all through `daemon/api` | the zone and its anchor (`sim/zone`, with real Ed25519 signatures); what people publish, copy and decide; each intro queue's difficulty, which a trigger sets to 16 bits |
+| Published names (ADR-017) | the keeper, intro fetcher, redeemer, sender, solver, pin code and chain verifier, and the mailbox's intro queue and postage checks, all through `daemon/api` | the zone and its anchor (`sim/zone`, with real ECDSA P-256 signatures from `sim/internal/ffi_zone`, whose nonce is a hash so that a run replays); what people publish, copy and decide; each intro queue's difficulty, which a trigger sets to 16 bits |
 | HTTP | the client's framing (`mailbox_client`, `core/http1`) and the mailbox codec | mist; `sim/net` frames the server side as `mailbox/http` does |
 | Network | `transport.Dialer` seam | `world.dialer`: requests and responses park with the runner |
 | Stores | SQLite with full strictness | shared-cache in-memory databases kept alive by a keeper connection |
 | Clocks and timers | weft's `Injected` timer source, `weft/poll` | one virtual clock in `atomics`, a timer wheel in the runner, and the time the machines slept, which moves the wall clocks alone |
-| Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, X25519, Ed25519, the whole CPaceOQUAKE run and Kemeleon | `sim/suite`: entropy from seed and counter; fake ML-KEM (keys that pass FIPS 203's modulus check, so Kemeleon round-trips them) and ML-DSA at real sizes |
+| Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, X25519, Schnorr (with its auxiliary randomness fixed at zero), the whole CPaceOQUAKE run and Kemeleon | `sim/suite`: entropy from seed and counter; fake ML-KEM (keys that pass FIPS 203's modulus check, so Kemeleon round-trips them) and ML-DSA at real sizes |
 | Cross-actor mail | `daemon/mail`, `mailbox/mail` handles | interceptors park every parcel |
 
 ## Key Types

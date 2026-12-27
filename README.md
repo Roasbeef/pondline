@@ -24,8 +24,8 @@ thinking. Pondline isn't a successor to Pond and shares no code with it.
 
 - **Post-quantum from the first message.** Pairing uses hybrid
   [PQXDH](https://signal.org/docs/specifications/pqxdh/) with ML-KEM-1024, and
-  every authentication step needs both an Ed25519 and an ML-DSA-65 proof. The
-  session then runs Signal's [Double
+  every authentication step needs both a Schnorr (secp256k1, BIP 340) and an
+  ML-DSA-65 proof. The session then runs Signal's [Double
   Ratchet](https://signal.org/docs/specifications/doubleratchet/).
 - **Asynchronous and durable.** Every send and receive commits to SQLite before
   it touches the network, so a crash at any point retries the same ciphertext
@@ -56,7 +56,8 @@ npx skills add Roasbeef/pondline
 ```
 
 Building from source needs Gleam 1.19.2+, Erlang/OTP 29 linked against OpenSSL
-3.5 or newer (ML-KEM needs it), and a Rust toolchain for the Tor sidecar:
+3.5 or newer (ML-KEM needs it), and a Rust toolchain for the Tor sidecar and the Schnorr
+module:
 
 ```bash
 git clone https://github.com/Roasbeef/pondline.git
@@ -136,8 +137,9 @@ protocol logic is pure: every pairing and messaging step is a
 and the shell sends only what it reads back from the committed store. Tor is
 [Arti](https://gitlab.torproject.org/tpo/core/arti) in a separate
 `pondline-tor` process driven over an Erlang port, so a crash in the Tor stack
-can't take the VM with it. The primitives come from OTP's `crypto` over OpenSSL;
-Pondline has no crypto NIF of its own.
+can't take the VM with it. The primitives come from OTP's `crypto` over OpenSSL,
+except Schnorr signatures, which OTP doesn't have: those are Bitcoin Core's
+libsecp256k1 in a small NIF ([ADR-021](docs/adr/021-schnorr-identities.md)).
 [docs/architecture/system.md](docs/architecture/system.md) follows one message
 through all of this.
 
@@ -223,6 +225,7 @@ builds inside a pinned container with OpenSSL 3.5.9 and OTP 29).
 | [`packages/telemetry`](packages/telemetry) | Typed logging, and the formatter that keeps secrets out of OTP's crash reports. |
 | [`packages/tor`](packages/tor) | The BEAM side of the Tor sidecar. |
 | [`native/pondline-tor`](native/pondline-tor) | The Arti sidecar, in Rust. |
+| [`native/pondline-schnorr`](native/pondline-schnorr) | The Schnorr NIF, in Rust, over libsecp256k1. |
 | [`packages/sim`](packages/sim) | The deterministic simulation harness. |
 | [`packages/lint`](packages/lint) | The house lint, which `make lint` runs. |
 | [`formal`](formal) | Lean, P, TLA+ and ProVerif models. |
