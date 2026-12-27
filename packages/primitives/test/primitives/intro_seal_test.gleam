@@ -7,7 +7,7 @@
 //// with this repository). For each `open_ok_*` vector the ML-KEM key pair
 //// is derived from `mlkem_seed` by the test-only FIPS 203 reference, and
 //// the suite's randomness is replaced by exactly the vector's: the
-//// ephemeral X25519 key and the encapsulation message. Everything else, the
+//// ephemeral P-521 key and the encapsulation message. Everything else, the
 //// HKDF schedule, the AEAD, the commitment and the layout, runs for real,
 //// and `seal` must give the vector's `request` byte for byte. Then the
 //// real suite opens it. Every `open_bad_*` vector must be refused.
@@ -94,18 +94,18 @@ fn named(prefix: String) -> List(Vector) {
 }
 
 /// The intro key pair a vector's seeds define: the ML-KEM pair from the
-/// reference, the X25519 secret as given, and the document the vector
+/// reference, the P-521 secret as given, and the document the vector
 /// states, which must be what they derive.
 fn pair_of(vector: Vector) -> #(intro_key.IntroKeyPair, BitArray) {
   let #(encapsulation_key, decapsulation_key) =
     mlkem_reference.derive_key_pair(hex(vector, "mlkem_seed"))
-  let x25519_secret = hex(vector, "x25519_secret")
-  let assert Ok(x25519_public) = primitives.x25519_public(x25519_secret)
-  let document = <<1, x25519_public:bits, encapsulation_key:bits>>
+  let p521_secret = hex(vector, "p521_secret")
+  let assert Ok(p521_public) = primitives.p521_public(p521_secret)
+  let document = <<1, p521_public:bits, encapsulation_key:bits>>
 
   let assert Ok(pair) =
     intro_key.from_secret(
-      secret.new(<<document:bits, x25519_secret:bits, decapsulation_key:bits>>),
+      secret.new(<<document:bits, p521_secret:bits, decapsulation_key:bits>>),
     )
 
   #(pair, encapsulation_key)
@@ -115,11 +115,11 @@ fn pair_of(vector: Vector) -> #(intro_key.IntroKeyPair, BitArray) {
 /// the ephemeral key pair and the encapsulation message.
 fn seeded(vector: Vector, encapsulation_key: BitArray) -> Suite {
   let ephemeral_secret = hex(vector, "ephemeral_secret")
-  let assert Ok(ephemeral_public) = primitives.x25519_public(ephemeral_secret)
+  let assert Ok(ephemeral_public) = primitives.p521_public(ephemeral_secret)
 
   Suite(
     ..real.suite(),
-    x25519_keypair: fn() { #(ephemeral_secret, ephemeral_public) },
+    p521_keypair: fn() { #(ephemeral_secret, ephemeral_public) },
     kem_encapsulate: fn(key) {
       case key == encapsulation_key {
         True ->
@@ -146,7 +146,7 @@ fn fields_of(vector: Vector) -> intro_seal.Fields {
 /// The file holds the two sealing vectors and eleven refusals.
 pub fn the_file_has_the_expected_vectors_test() {
   assert list.length(named("open_ok_")) == 2
-  assert list.length(named("open_bad_")) == 11
+  assert list.length(named("open_bad_")) == 13
 }
 
 /// The document the vector states is what its seeds derive, and its hash is
@@ -303,7 +303,7 @@ pub fn an_unreduced_encapsulation_key_is_refused_at_seal_test() {
   let suite = real.suite()
   let assert Ok(pair) = intro_key.generate(suite)
   let document = intro_key.encode(intro_key.public(pair))
-  let assert <<head:bytes-size(33), _, _, rest:bytes>> = document
+  let assert <<head:bytes-size(67), _, _, rest:bytes>> = document
   let assert Ok(unreduced) =
     intro_key.decode(<<head:bits, 0xFF, 0xFF, rest:bits>>)
 

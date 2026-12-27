@@ -1,10 +1,10 @@
 //// A relationship's identity: two signing keys, Schnorr and ML-DSA-65,
-//// bound to an X25519 agreement key.
+//// bound to a P-521 agreement key.
 ////
 //// Signal's X3DH uses one Curve25519 key for both agreement and signing
 //// through XEdDSA. Pondline keeps separate keys instead (`docs/review/
 //// 2026-10-31-design-review.md`, rulings): the signing keys sign, the
-//// X25519 key agrees, and a binding signature ties them together. The keys
+//// P-521 key agrees, and a binding signature ties them together. The keys
 //// are generated fresh per relationship, so an identity says nothing about
 //// any other relationship.
 ////
@@ -23,20 +23,20 @@
 
 import core/crypto/error.{type Error, BadSignature}
 import core/crypto/keys.{
-  type HybridSignature, type MldsaPublic, type MldsaSecret, type SchnorrPublic,
-  type SchnorrSecret, type X25519Public, type X25519Secret,
+  type HybridSignature, type MldsaPublic, type MldsaSecret, type P521Public,
+  type P521Secret, type SchnorrPublic, type SchnorrSecret,
 }
 import core/crypto/suite.{type Suite}
 import core/crypto/wire
 import gleam/result
 
 /// The size of an encoded public identity: the Schnorr key (32), the
-/// ML-DSA-65 key (1952), the X25519 key (32) and the hybrid binding
-/// signature (3373), 5389 bytes.
-pub const public_identity_bytes = 5389
+/// ML-DSA-65 key (1952), the P-521 key (66) and the hybrid binding
+/// signature (3373), 5423 bytes.
+pub const public_identity_bytes = 5423
 
 /// The domain-separation label of the binding signature, which signs this
-/// label followed by the Schnorr, ML-DSA-65 and X25519 public keys.
+/// label followed by the Schnorr, ML-DSA-65 and P-521 public keys.
 pub const binding_label = <<"Pondline_IdentityBinding_v1":utf8>>
 
 /// The public half of an identity, with a binding signature that has been
@@ -45,7 +45,7 @@ pub opaque type PublicIdentity {
   PublicIdentity(
     signing: SchnorrPublic,
     pq_signing: MldsaPublic,
-    agreement: X25519Public,
+    agreement: P521Public,
     binding: HybridSignature,
   )
 }
@@ -60,14 +60,14 @@ pub type Identity {
     signing: SchnorrSecret,
     /// The ML-DSA-65 signing key, the post-quantum half.
     pq_signing: MldsaSecret,
-    /// The X25519 key the handshake agrees with.
-    agreement: X25519Secret,
+    /// The P-521 key the handshake agrees with.
+    agreement: P521Secret,
     /// The public identity these secrets answer.
     public: PublicIdentity,
   )
 }
 
-/// A fresh identity: new Schnorr, ML-DSA-65 and X25519 keys and the hybrid
+/// A fresh identity: new Schnorr, ML-DSA-65 and P-521 keys and the hybrid
 /// binding over them.
 ///
 /// ## Examples
@@ -80,7 +80,7 @@ pub fn generate(suite: Suite) -> Result(Identity, Error) {
     suite,
   ))
   use #(pq_secret, pq_public) <- result.try(keys.generate_mldsa(suite))
-  use #(agreement_secret, agreement_public) <- result.try(keys.generate_x25519(
+  use #(agreement_secret, agreement_public) <- result.try(keys.generate_p521(
     suite,
   ))
   use binding <- result.try(keys.hybrid_sign(
@@ -111,19 +111,19 @@ pub fn generate(suite: Suite) -> Result(Identity, Error) {
 /// ## Examples
 ///
 /// ```gleam
-/// identity.binding_message(schnorr_public, mldsa_public, x25519_public)
+/// identity.binding_message(schnorr_public, mldsa_public, p521_public)
 /// // -> <<"Pondline_IdentityBinding_v1", ..>>
 /// ```
 pub fn binding_message(
   signing: SchnorrPublic,
   pq_signing: MldsaPublic,
-  agreement: X25519Public,
+  agreement: P521Public,
 ) -> BitArray {
   <<
     binding_label:bits,
     keys.schnorr_public_bytes(signing):bits,
     keys.mldsa_public_bytes(pq_signing):bits,
-    keys.x25519_public_bytes(agreement):bits,
+    keys.p521_public_bytes(agreement):bits,
   >>
 }
 
@@ -180,14 +180,14 @@ pub fn signing_key(public: PublicIdentity) -> SchnorrPublic {
   public.signing
 }
 
-/// The X25519 key peers agree against.
+/// The P-521 key peers agree against.
 ///
 /// ## Examples
 ///
 /// ```gleam
 /// identity.agreement_key(public)
 /// ```
-pub fn agreement_key(public: PublicIdentity) -> X25519Public {
+pub fn agreement_key(public: PublicIdentity) -> P521Public {
   public.agreement
 }
 
@@ -203,9 +203,9 @@ pub fn pq_signing_key(public: PublicIdentity) -> MldsaPublic {
   public.pq_signing
 }
 
-/// The canonical encoding of a public identity, 5389 bytes with no framing:
-/// the Schnorr public key (32), the ML-DSA-65 public key (1952), the X25519
-/// public key (32), then the hybrid binding signature (64 + 3309). This is
+/// The canonical encoding of a public identity, 5423 bytes with no framing:
+/// the Schnorr public key (32), the ML-DSA-65 public key (1952), the P-521
+/// public key (66), then the hybrid binding signature (64 + 3309). This is
 /// the encoding that is fingerprinted (the session's associated data holds
 /// the two fingerprints) and that the initiator's transcript signs.
 ///
@@ -213,13 +213,13 @@ pub fn pq_signing_key(public: PublicIdentity) -> MldsaPublic {
 ///
 /// ```gleam
 /// identity.encode_public(public)
-/// // -> <<_:43_112>>
+/// // -> <<_:43_384>>
 /// ```
 pub fn encode_public(public: PublicIdentity) -> BitArray {
   <<
     keys.schnorr_public_bytes(public.signing):bits,
     keys.mldsa_public_bytes(public.pq_signing):bits,
-    keys.x25519_public_bytes(public.agreement):bits,
+    keys.p521_public_bytes(public.agreement):bits,
     keys.hybrid_signature_bytes(public.binding):bits,
   >>
 }
@@ -269,7 +269,7 @@ pub fn read_public(
   ))
   use #(agreement, rest) <- result.try(wire.take(
     rest,
-    keys.x25519_bytes,
+    keys.p521_bytes,
     "public identity",
   ))
   use #(binding, rest) <- result.try(wire.take(
@@ -279,7 +279,7 @@ pub fn read_public(
   ))
   use signing <- result.try(keys.schnorr_public(signing))
   use pq_signing <- result.try(keys.mldsa_public(pq_signing))
-  use agreement <- result.try(keys.x25519_public(agreement))
+  use agreement <- result.try(keys.p521_public(agreement))
   use binding <- result.try(keys.hybrid_signature(binding))
 
   let public =

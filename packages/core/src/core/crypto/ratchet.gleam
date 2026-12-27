@@ -1,4 +1,4 @@
-//// The Double Ratchet (Signal's specification, with X25519, HKDF-SHA-256 and
+//// The Double Ratchet (Signal's specification, with P-521, HKDF-SHA-256 and
 //// HMAC-SHA-256 chains), written as a pure function from one state value to
 //// the next.
 ////
@@ -32,7 +32,7 @@
 ////
 //// ## What the mailbox sees
 ////
-//// Headers are not encrypted in v1. Each message is the 40-byte header (the
+//// Headers are not encrypted in v1. Each message is the 74-byte header (the
 //// sender's current ratchet public key, the previous chain's length PN and
 //// this message's number N) followed by the AEAD ciphertext, and the
 //// mailbox, or anyone who can read it, sees the header. That reveals when a
@@ -69,7 +69,7 @@
 ////
 //// There is no post-quantum ratchet. The root key is seeded from PQXDH, so
 //// the initial secret is protected against a quantum adversary, but every
-//// later DH step is classical X25519. The state's version byte reserves room
+//// later DH step is classical P-521. The state's version byte reserves room
 //// for Signal's sparse post-quantum ratchet.
 
 import core/crypto/error.{
@@ -78,7 +78,7 @@ import core/crypto/error.{
   SkippedKeyStoreFull,
 }
 import core/crypto/hkdf
-import core/crypto/keys.{type X25519Public, type X25519Secret}
+import core/crypto/keys.{type P521Public, type P521Secret}
 import core/crypto/suite.{type Suite}
 import core/crypto/wire
 import core/limits
@@ -90,11 +90,12 @@ import gleam/result
 
 /// The version byte at the head of a serialized state. A state with any
 /// other version is refused, which is how a future ratchet with new fields
-/// (the post-quantum steps) will be told apart.
-pub const state_version = 1
+/// (the post-quantum steps) will be told apart. Version 1 held X25519 keys
+/// (ADR-022).
+pub const state_version = 2
 
 /// The size of a message header: ratchet public key, PN and N.
-pub const header_bytes = 40
+pub const header_bytes = 74
 
 /// The HKDF `info` of the root-key step.
 pub const root_info = <<"Pondline_Ratchet_v1":utf8>>
@@ -114,8 +115,8 @@ pub const message_info = <<"Pondline_MessageKeys_v1":utf8>>
 pub opaque type State {
   State(
     ad: BitArray,
-    sending_secret: X25519Secret,
-    sending_public: X25519Public,
+    sending_secret: P521Secret,
+    sending_public: P521Public,
     root: Secret,
     sending_chain: Option(Secret),
     receiving: Option(ReceivingChain),
@@ -127,18 +128,18 @@ pub opaque type State {
 
 /// The chain that decrypts the peer's current ratchet key's messages.
 type ReceivingChain {
-  ReceivingChain(remote: X25519Public, chain: Secret, next: Int)
+  ReceivingChain(remote: P521Public, chain: Secret, next: Int)
 }
 
 /// A message key derived for a message that has not arrived yet, kept under
 /// the ratchet key and number that identify it.
 type Skipped {
-  Skipped(remote: X25519Public, number: Int, message_key: Secret)
+  Skipped(remote: P521Public, number: Int, message_key: Secret)
 }
 
 /// A parsed message header.
 type Header {
-  Header(remote: X25519Public, previous: Int, number: Int)
+  Header(remote: P521Public, previous: Int, number: Int)
 }
 
 /// The initiator's state after the handshake: it has the responder's first
@@ -154,9 +155,9 @@ pub fn init_sender(
   suite: Suite,
   shared: Secret,
   ad: BitArray,
-  remote: X25519Public,
+  remote: P521Public,
 ) -> Result(State, Error) {
-  use #(secret, public) <- result.try(keys.generate_x25519(suite))
+  use #(secret, public) <- result.try(keys.generate_p521(suite))
   use dh_out <- result.try(keys.dh(suite, secret, remote))
   use #(root, chain) <- result.try(kdf_rk(suite, shared, dh_out))
 
@@ -188,8 +189,8 @@ pub fn init_sender(
 pub fn init_receiver(
   shared: Secret,
   ad: BitArray,
-  secret: X25519Secret,
-  public: X25519Public,
+  secret: P521Secret,
+  public: P521Public,
 ) -> State {
   State(
     ad: ad,
@@ -205,7 +206,7 @@ pub fn init_receiver(
 }
 
 /// Encrypts `plaintext` and returns the next state with the wire message:
-/// the 40-byte header followed by the sealed body. The input state is
+/// the 74-byte header followed by the sealed body. The input state is
 /// unchanged; the caller keeps the returned one if and only if it commits
 /// the message.
 ///
@@ -344,11 +345,11 @@ fn advance(
 fn dh_ratchet(
   suite: Suite,
   state: State,
-  remote: X25519Public,
+  remote: P521Public,
 ) -> Result(#(State, ReceivingChain), Error) {
   use received <- result.try(keys.dh(suite, state.sending_secret, remote))
   use #(root, receiving_chain) <- result.try(kdf_rk(suite, state.root, received))
-  use #(secret, public) <- result.try(keys.generate_x25519(suite))
+  use #(secret, public) <- result.try(keys.generate_p521(suite))
   use sent <- result.try(keys.dh(suite, secret, remote))
   use #(root, sending_chain) <- result.try(kdf_rk(suite, root, sent))
 
@@ -540,8 +541,8 @@ fn message_keys(
   Ok(#(key, nonce))
 }
 
-fn encode_header(public: X25519Public, previous: Int, number: Int) -> BitArray {
-  <<keys.x25519_public_bytes(public):bits, previous:size(32), number:size(32)>>
+fn encode_header(public: P521Public, previous: Int, number: Int) -> BitArray {
+  <<keys.p521_public_bytes(public):bits, previous:size(32), number:size(32)>>
 }
 
 /// Splits a wire message into its parsed header, the raw header bytes (which are authenticated as AD) and the sealed body.
@@ -555,10 +556,10 @@ fn parse_message(
   ))
   use #(remote, rest) <- result.try(wire.take(
     raw_header,
-    keys.x25519_bytes,
+    keys.p521_bytes,
     "message header",
   ))
-  use remote <- result.try(keys.x25519_public(remote))
+  use remote <- result.try(keys.p521_public(remote))
   use #(previous, rest) <- result.try(wire.read_u32(rest, "message header"))
   use #(number, _) <- result.try(wire.read_u32(rest, "message header"))
 
@@ -569,7 +570,7 @@ fn parse_message(
 /// `Secret` because it contains every key the session has.
 ///
 /// The layout is the version byte; the session AD with a 32-bit length; the
-/// sending key pair, 32 bytes each; the root key; the sending chain as a tag
+/// sending key pair, 66 bytes each; the root key; the sending chain as a tag
 /// byte (0 or 1) and, if 1, its key; the receiving chain as a tag byte and,
 /// if 1, the peer's ratchet key, the chain key and the next number (32
 /// bits); the sent count and PN (32 bits each); and the skipped keys as a
@@ -589,8 +590,8 @@ pub fn encode_state(state: State) -> Secret {
     state_version:size(8),
     bit_array.byte_size(state.ad):size(32),
     state.ad:bits,
-    keys.expose_x25519_secret(state.sending_secret):bits,
-    keys.x25519_public_bytes(state.sending_public):bits,
+    keys.expose_p521_secret(state.sending_secret):bits,
+    keys.p521_public_bytes(state.sending_public):bits,
     secret.expose(state.root):bits,
     encode_sending(state.sending_chain):bits,
     encode_receiving(state.receiving):bits,
@@ -613,7 +614,7 @@ fn encode_receiving(receiving: Option(ReceivingChain)) -> BitArray {
   case receiving {
     Some(chain) -> <<
       1,
-      keys.x25519_public_bytes(chain.remote):bits,
+      keys.p521_public_bytes(chain.remote):bits,
       secret.expose(chain.chain):bits,
       chain.next:size(32),
     >>
@@ -626,7 +627,7 @@ fn encode_skipped(skipped: List(Skipped)) -> BitArray {
   list.fold(skipped, <<>>, fn(acc, entry) {
     <<
       acc:bits,
-      keys.x25519_public_bytes(entry.remote):bits,
+      keys.p521_public_bytes(entry.remote):bits,
       entry.number:size(32),
       secret.expose(entry.message_key):bits,
     >>
@@ -651,8 +652,8 @@ pub fn decode_state(bytes: BitArray) -> Result(State, Error) {
   use Nil <- result.try(check_version(version))
   use #(ad_size, rest) <- result.try(wire.read_u32(rest, "state"))
   use #(ad, rest) <- result.try(wire.take(rest, ad_size, "state"))
-  use #(sending_secret, rest) <- result.try(read_x25519_secret(rest))
-  use #(sending_public, rest) <- result.try(read_x25519_public(rest))
+  use #(sending_secret, rest) <- result.try(read_p521_secret(rest))
+  use #(sending_public, rest) <- result.try(read_p521_public(rest))
   use #(root, rest) <- result.try(read_secret(rest))
   use #(sending_chain, rest) <- result.try(decode_sending(rest))
   use #(receiving, rest) <- result.try(decode_receiving(rest))
@@ -682,22 +683,18 @@ fn check_version(version: Int) -> Result(Nil, Error) {
   }
 }
 
-/// Reads a 32-byte X25519 secret key off the front of a serialized state.
-fn read_x25519_secret(
-  bytes: BitArray,
-) -> Result(#(X25519Secret, BitArray), Error) {
-  use #(raw, rest) <- result.try(wire.take(bytes, keys.x25519_bytes, "state"))
-  use key <- result.try(keys.x25519_secret(raw))
+/// Reads a 66-byte P-521 secret key off the front of a serialized state.
+fn read_p521_secret(bytes: BitArray) -> Result(#(P521Secret, BitArray), Error) {
+  use #(raw, rest) <- result.try(wire.take(bytes, keys.p521_bytes, "state"))
+  use key <- result.try(keys.p521_secret(raw))
 
   Ok(#(key, rest))
 }
 
-/// Reads a 32-byte X25519 public key off the front of a serialized state.
-fn read_x25519_public(
-  bytes: BitArray,
-) -> Result(#(X25519Public, BitArray), Error) {
-  use #(raw, rest) <- result.try(wire.take(bytes, keys.x25519_bytes, "state"))
-  use key <- result.try(keys.x25519_public(raw))
+/// Reads a 66-byte P-521 public key off the front of a serialized state.
+fn read_p521_public(bytes: BitArray) -> Result(#(P521Public, BitArray), Error) {
+  use #(raw, rest) <- result.try(wire.take(bytes, keys.p521_bytes, "state"))
+  use key <- result.try(keys.p521_public(raw))
 
   Ok(#(key, rest))
 }
@@ -739,7 +736,7 @@ fn decode_receiving(
     0 -> Ok(#(None, rest))
 
     1 -> {
-      use #(remote, rest) <- result.try(read_x25519_public(rest))
+      use #(remote, rest) <- result.try(read_p521_public(rest))
       use #(chain, rest) <- result.try(read_secret(rest))
       use #(next, rest) <- result.try(wire.read_u32(rest, "state"))
 
@@ -775,7 +772,7 @@ fn read_skipped(
     0 -> Ok(#(list.reverse(acc), bytes))
 
     _ -> {
-      use #(remote, rest) <- result.try(read_x25519_public(bytes))
+      use #(remote, rest) <- result.try(read_p521_public(bytes))
       use #(number, rest) <- result.try(wire.read_u32(rest, "state"))
       use #(message_key, rest) <- result.try(read_secret(rest))
       let entry =

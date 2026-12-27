@@ -73,6 +73,7 @@
 //// them: the retransmit recovers it.
 
 import core/crypto/fake_suite
+import core/crypto/ratchet
 import core/crypto/suite.{type Suite}
 import core/endpoint
 import core/envelope.{type Padded}
@@ -1619,7 +1620,7 @@ fn id_history(
   }
 }
 
-/// The ratchet header is the message's nonce input: its first 40 bytes are
+/// The ratchet header is the message's nonce input: its fixed first bytes are
 /// the sender's key, PN and N. The same header committed with different
 /// bytes means one message key sealed two messages.
 fn check_headers(
@@ -1632,7 +1633,8 @@ fn check_headers(
       plan.Outbound(padded:, ..) ->
         case frame.open(world.suite, padded) {
           Ok(frame.Ratchet(bytes)) -> {
-            let assert Ok(header) = bit_array.slice(bytes, 0, 40)
+            let assert Ok(header) =
+              bit_array.slice(bytes, 0, ratchet.header_bytes)
             let mine = party(world, number)
 
             case dict.get(mine.headers, header) {

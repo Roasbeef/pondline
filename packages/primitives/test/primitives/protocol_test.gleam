@@ -121,7 +121,7 @@ pub fn in_order_both_directions_test() {
 }
 
 pub fn a_responder_cannot_send_before_receiving_test() {
-  let assert Ok(#(dh_secret, dh_public)) = keys.generate_x25519(suite.suite())
+  let assert Ok(#(dh_secret, dh_public)) = keys.generate_p521(suite.suite())
   let state =
     ratchet.init_receiver(secret.new(<<0:256>>), <<>>, dh_secret, dh_public)
 
@@ -337,6 +337,31 @@ pub fn encoding_is_deterministic_and_decoding_is_total_test() {
   assert result.is_error(ratchet.decode_state(truncated))
 }
 
+/// A state of version 1 held X25519 keys (ADR-022). It is refused by its
+/// version, before any key is read, even when the rest of it is a valid
+/// state of today's layout.
+pub fn a_state_of_the_x25519_layout_is_refused_test() {
+  let assert <<2, rest:bits>> =
+    secret.expose(ratchet.encode_state(handshake().joiner))
+
+  assert ratchet.decode_state(<<1, rest:bits>>)
+    == Error(Malformed("state version"))
+}
+
+/// A P-521 key and its negation differ in the parity bit and agree on the
+/// same secret, so a receiver that took the header's key from the agreement
+/// alone would accept a header someone changed. The header is associated
+/// data, so the change is refused, and the receiver's state is untouched.
+pub fn a_header_key_with_its_parity_flipped_is_refused_test() {
+  let pair = handshake()
+  let #(_, m1) = send(pair.joiner, "m1")
+  let assert <<parity:1, rest:bits>> = m1
+
+  assert decrypt_error(pair.inviter, <<{ 1 - parity }:1, rest:bits>>)
+    == AuthenticationFailed
+  let _ = receive(pair.inviter, m1, "m1")
+}
+
 pub fn a_state_claiming_too_many_skipped_keys_is_refused_test() {
   let pair = handshake()
   let encoded = secret.expose(ratchet.encode_state(pair.joiner))
@@ -351,17 +376,17 @@ pub fn a_state_claiming_too_many_skipped_keys_is_refused_test() {
 
 /// Where the bundle's fields start: the version byte, the identity, the
 /// SPK and its hybrid signature, the PQSPK and its hybrid signature.
-const spk_at = 5390
+const spk_at = 5424
 
-const spk_signature_at = 5422
+const spk_signature_at = 5490
 
-const pqspk_at = 8795
+const pqspk_at = 8863
 
-const pqspk_signature_at = 10_363
+const pqspk_signature_at = 10_431
 
 pub fn the_bundle_layout_offsets_hold_test() {
   assert spk_at == 1 + identity.public_identity_bytes
-  assert spk_signature_at == spk_at + keys.x25519_bytes
+  assert spk_signature_at == spk_at + keys.p521_bytes
   assert pqspk_at == spk_signature_at + keys.hybrid_signature_size
   assert pqspk_signature_at == pqspk_at + keys.kem_public_size
   assert pqxdh.bundle_bytes == pqspk_signature_at + keys.hybrid_signature_size
@@ -538,7 +563,7 @@ pub fn identity_encoding_and_fingerprint_test() {
 }
 
 pub fn key_sizes_match_the_primitives_test() {
-  assert keys.x25519_bytes == primitives.x25519_bytes
+  assert keys.p521_bytes == primitives.p521_bytes
   assert keys.schnorr_key_bytes == primitives.schnorr_key_bytes
   assert keys.schnorr_signature_bytes == primitives.schnorr_signature_bytes
   assert keys.kem_public_size == primitives.mlkem1024_public_bytes
@@ -556,7 +581,7 @@ fn state_with_skipped_count(count: Int) -> BitArray {
   let encoded = secret.expose(ratchet.encode_state(handshake().joiner))
   let size = bit_array.byte_size(encoded)
   let assert Ok(body) = bit_array.slice(encoded, 0, size - 4)
-  let entries = <<0:size(68 * 8)>>
+  let entries = <<0:size(102 * 8)>>
 
   int.range(
     from: 0,
@@ -577,36 +602,31 @@ pub fn the_stored_key_count_is_bounded_when_decoding_test() {
 pub fn a_message_number_at_the_limit_is_refused_test() {
   let pair = handshake()
   let #(_, m1) = send(pair.joiner, "m1")
-  let assert Ok(prefix) = bit_array.slice(m1, 0, 36)
-  let assert Ok(rest) = bit_array.slice(m1, 40, bit_array.byte_size(m1) - 40)
+  let assert Ok(prefix) = bit_array.slice(m1, 0, 70)
+  let assert Ok(rest) = bit_array.slice(m1, 74, bit_array.byte_size(m1) - 74)
   let forged = <<prefix:bits, 0xFFFFFFFF:size(32), rest:bits>>
 
   assert decrypt_error(pair.inviter, forged) == error.CounterExhausted
 }
 
 /// Known answer for the handshake's key derivation, computed independently
-/// (Python hmac/hashlib) for DH1..DH3 = 0x01.., 0x02.., 0x03.. and SS = 0x04..
-/// in 32-byte runs, with 32 bytes of 0xFF as the prefix. A prefix of 31 zero
-/// bytes and one 0xFF, which an earlier revision produced, gives another value.
+/// (Python hmac/hashlib) for DH1..DH3 = 66 bytes of 0x01, 0x02 and 0x03 and
+/// SS = 32 bytes of 0x04, with 32 bytes of 0xFF as the prefix.
 pub fn pqxdh_shared_secret_known_answer_test() {
+  let run = fn(byte, count) {
+    bit_array.concat(list.repeat(<<byte>>, times: count))
+  }
   let assert Ok(shared) =
     pqxdh.derive_shared(
       suite.suite(),
-      <<
-        0x0101010101010101010101010101010101010101010101010101010101010101:size(256),
-      >>,
-      <<
-        0x0202020202020202020202020202020202020202020202020202020202020202:size(256),
-      >>,
-      <<
-        0x0303030303030303030303030303030303030303030303030303030303030303:size(256),
-      >>,
-      <<
-        0x0404040404040404040404040404040404040404040404040404040404040404:size(256),
-      >>,
+      run(1, 66),
+      run(2, 66),
+      run(3, 66),
+      run(4, 32),
     )
+
   assert secret.expose(shared)
     == <<
-      0x3ead1ec7a28aaab8448c828a178f7cd6f772fc65336720a0670e066844066bc6:size(256),
+      0xa3c12ba5a0920216f32b962274ab60ed0eaa16e7af67ca98ab3ee776594df2fb:size(256),
     >>
 }

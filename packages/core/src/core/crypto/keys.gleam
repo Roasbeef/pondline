@@ -1,10 +1,10 @@
-//// Typed keys: the layer that stops an X25519 key being passed as a Schnorr
+//// Typed keys: the layer that stops a P-521 agreement key being passed as a Schnorr
 //// key and a secret key being printed.
 ////
 //// `suite` is byte-level on purpose, so that a test can substitute a
 //// deterministic one. This module wraps its bytes in distinct opaque types,
 //// each constructed only through a function that checks the size, so a value
-//// of type `X25519Public` is always 32 bytes and never an ML-KEM key. Every
+//// of type `P521Public` is always 66 bytes and never an ML-KEM key. Every
 //// secret key is held as a `core/secret.Secret`, which keeps it out of logs
 //// and crash reports; the bytes come out only through the `expose_*`
 //// functions, and each call site of those is a place a reviewer should read.
@@ -12,6 +12,21 @@
 //// The operations here (agreement, signing, encapsulation) are thin: they
 //// call the suite and translate its `Error(Nil)` into the shared `Error`,
 //// which carries no key material.
+////
+//// ## P-521 public keys
+////
+//// A public key is packed as libp521 and the encrypted rooms pack theirs
+//// (ADR-020): 66 bytes, big-endian, with the parity of y in the top bit,
+//// six zero bits, and the 521 bits of x. Not every such string is a point.
+//// `core` has no curve arithmetic, so `p521_public` checks the size alone,
+//// and `dh` is where a key that names no point is refused. That is early
+//// enough: a public key has no other use than an agreement.
+////
+//// The shared secret is the x coordinate of the shared point. A key and its
+//// negation, which differ only in the parity bit, therefore agree on the same
+//// secret, so a protocol must authenticate the keys it used as well as the
+//// secret. All of them here do: the handshake signs them, the ratchet has
+//// them in its associated data, and the intro seal hashes them into its keys.
 ////
 //// ## Hybrid signatures
 ////
@@ -32,8 +47,9 @@ import core/secret.{type Secret}
 import gleam/bit_array
 import gleam/result
 
-/// The size of an X25519 key and of its shared secret.
-pub const x25519_bytes = 32
+/// The size of a P-521 public key (packed), of a secret key, and of the
+/// shared secret.
+pub const p521_bytes = 66
 
 /// The size of a Schnorr key.
 pub const schnorr_key_bytes = 32
@@ -66,14 +82,14 @@ pub const mldsa_signature_size = 3309
 /// the ML-DSA-65 signature (3309).
 pub const hybrid_signature_size = 3373
 
-/// An X25519 public key: exactly 32 bytes.
-pub opaque type X25519Public {
-  X25519Public(bytes: BitArray)
+/// A P-521 public key for key agreement: exactly 66 bytes, packed.
+pub opaque type P521Public {
+  P521Public(bytes: BitArray)
 }
 
-/// An X25519 secret key: exactly 32 bytes, held as a `Secret`.
-pub opaque type X25519Secret {
-  X25519Secret(secret: Secret)
+/// A P-521 secret key for key agreement: exactly 66 bytes, held as a `Secret`.
+pub opaque type P521Secret {
+  P521Secret(secret: Secret)
 }
 
 /// A Schnorr public key: exactly 32 bytes.
@@ -131,54 +147,55 @@ fn sized(bytes: BitArray, size: Int, what: String) -> Result(BitArray, Error) {
   }
 }
 
-/// An X25519 public key from 32 bytes.
+/// A P-521 public key from 66 bytes. Only the size is checked; a key that
+/// is no point of the curve fails in `dh`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_public(<<1, 2>>)
-/// // -> Error(Malformed("x25519 public key"))
+/// keys.p521_public(<<1, 2>>)
+/// // -> Error(Malformed("p-521 public key"))
 /// ```
-pub fn x25519_public(bytes: BitArray) -> Result(X25519Public, Error) {
-  sized(bytes, x25519_bytes, "x25519 public key")
-  |> result.map(X25519Public)
+pub fn p521_public(bytes: BitArray) -> Result(P521Public, Error) {
+  sized(bytes, p521_bytes, "p-521 public key")
+  |> result.map(P521Public)
 }
 
-/// The bytes of an X25519 public key.
+/// The bytes of a P-521 public key.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_public_bytes(public)
-/// // -> <<_:256>>
+/// keys.p521_public_bytes(public)
+/// // -> <<_:528>>
 /// ```
-pub fn x25519_public_bytes(key: X25519Public) -> BitArray {
+pub fn p521_public_bytes(key: P521Public) -> BitArray {
   key.bytes
 }
 
-/// An X25519 secret key from 32 bytes.
+/// A P-521 secret key from 66 bytes.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.x25519_secret(<<1, 2>>)
-/// // -> Error(Malformed("x25519 secret key"))
+/// keys.p521_secret(<<1, 2>>)
+/// // -> Error(Malformed("p-521 secret key"))
 /// ```
-pub fn x25519_secret(bytes: BitArray) -> Result(X25519Secret, Error) {
-  sized(bytes, x25519_bytes, "x25519 secret key")
-  |> result.map(fn(valid) { X25519Secret(secret.new(valid)) })
+pub fn p521_secret(bytes: BitArray) -> Result(P521Secret, Error) {
+  sized(bytes, p521_bytes, "p-521 secret key")
+  |> result.map(fn(valid) { P521Secret(secret.new(valid)) })
 }
 
-/// The bytes of an X25519 secret key. The caller is handling key material
+/// The bytes of a P-521 secret key. The caller is handling key material
 /// and should say why.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// keys.expose_x25519_secret(key)
-/// // -> <<_:256>>
+/// keys.expose_p521_secret(key)
+/// // -> <<_:528>>
 /// ```
-pub fn expose_x25519_secret(key: X25519Secret) -> BitArray {
+pub fn expose_p521_secret(key: P521Secret) -> BitArray {
   secret.expose(key.secret)
 }
 
@@ -418,19 +435,17 @@ pub fn hybrid_signature_bytes(signature: HybridSignature) -> BitArray {
   <<signature.classical.bytes:bits, signature.post_quantum:bits>>
 }
 
-/// A fresh X25519 key pair from the suite, as `#(secret, public)`.
+/// A fresh P-521 key pair from the suite, as `#(secret, public)`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// let assert Ok(#(secret, public)) = keys.generate_x25519(suite)
+/// let assert Ok(#(secret, public)) = keys.generate_p521(suite)
 /// ```
-pub fn generate_x25519(
-  suite: Suite,
-) -> Result(#(X25519Secret, X25519Public), Error) {
-  let #(secret_bytes, public_bytes) = suite.x25519_keypair()
-  use secret <- result.try(x25519_secret(secret_bytes))
-  use public <- result.try(x25519_public(public_bytes))
+pub fn generate_p521(suite: Suite) -> Result(#(P521Secret, P521Public), Error) {
+  let #(secret_bytes, public_bytes) = suite.p521_keypair()
+  use secret <- result.try(p521_secret(secret_bytes))
+  use public <- result.try(p521_public(public_bytes))
   Ok(#(secret, public))
 }
 
@@ -481,8 +496,9 @@ pub fn generate_mldsa(
   Ok(#(secret, public))
 }
 
-/// The X25519 shared secret of `secret` and `public`. A low-order public key
-/// is `KeyAgreementFailed`.
+/// The P-521 shared secret of `secret` and `public`: the x coordinate of the
+/// shared point, 66 bytes. A public key that is no point of the curve, or not
+/// in its one packed form, is `KeyAgreementFailed`.
 ///
 /// ## Examples
 ///
@@ -492,11 +508,11 @@ pub fn generate_mldsa(
 /// ```
 pub fn dh(
   suite: Suite,
-  secret: X25519Secret,
-  public: X25519Public,
+  secret: P521Secret,
+  public: P521Public,
 ) -> Result(BitArray, Error) {
   // The secret key is the input of the agreement and goes no further.
-  suite.x25519(expose_x25519_secret(secret), public.bytes)
+  suite.p521_agree(expose_p521_secret(secret), public.bytes)
   |> result.replace_error(KeyAgreementFailed)
 }
 

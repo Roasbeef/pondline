@@ -1247,7 +1247,7 @@ pub fn intro_messages_have_the_documented_bytes_test() {
   assert codec.encode_response(protocol.Refused(protocol.BadAdmission))
     == <<0, 2, 0, 1, 2, 1, 6, 32, 1, 9>>
 
-  // 2169 is a three-byte BigSize, 0xfd and then the length.
+  // 2203 is a three-byte BigSize, 0xfd and then the length.
   assert codec.encode_request(an_intro_append())
     == <<
       0,
@@ -1265,8 +1265,8 @@ pub fn intro_messages_have_the_documented_bytes_test() {
       5:64,
       58,
       0xfd,
-      2169:16,
-      fill(2169):bits,
+      2203:16,
+      fill(2203):bits,
       60,
       9,
       1,
@@ -1293,9 +1293,9 @@ pub fn intro_messages_have_the_documented_bytes_test() {
       15,
       56,
       0xfd,
-      3202:16,
+      3270:16,
       intro_key.encode(key_document(7)):bits,
-      0:size(12_808),
+      0:size(13_080),
       62,
       35,
       1,
@@ -1512,12 +1512,12 @@ pub fn the_postage_bounds_fit_the_message_bounds_test() {
   let answer = with_offers(keys, largest_offers(limits.max_intro_offers))
 
   assert limits.max_intro_admission_bytes == 16_384
-  assert bit_array.byte_size(request) == 18_597
+  assert bit_array.byte_size(request) == 18_631
   assert bit_array.byte_size(request) <= codec.max_request_bytes()
   let assert Ok(protocol.IntroAppend(admission: protocol.UnknownAdmission, ..)) =
     codec.decode_request(request)
 
-  assert bit_array.byte_size(answer) == 4257
+  assert bit_array.byte_size(answer) == 4325
   assert bit_array.byte_size(answer) <= codec.max_response_bytes()
   let assert Ok(protocol.IntroKeyServed(..)) = codec.decode_response(answer)
 

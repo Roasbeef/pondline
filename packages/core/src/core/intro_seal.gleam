@@ -13,14 +13,14 @@
 //// ## Shape
 ////
 //// ```text
-//// ss_x         = X25519(e, x25519_public)             abort if all zero
+//// ss_p         = P-521 ECDH(e, p521_public)      abort if not a point
 //// (ct_m, ss_m) = ML-KEM-1024.Encaps(mlkem1024_ek)
 //// PRK          = HKDF-Extract("Pondline_IntroSeal_v1",
-////                  ss_m || ss_x || E || ct_m || key_hash)
+////                  ss_m || ss_p || E || ct_m || key_hash)
 //// key, nonce   = HKDF-Expand(PRK, "Pondline_IntroSealKey_v1", 44)
 //// commit_key   = HKDF-Expand(PRK, "Pondline_IntroSealCommitment_v1", 32)
 ////
-//// header       = 0x01 || prefix (8) || E (32) || ct_m (1568)
+//// header       = 0x01 || prefix (8) || E (66) || ct_m (1568)
 //// request      = header || HMAC(commit_key, plaintext)
 ////                       || ChaCha20-Poly1305(key, nonce,
 ////                            "Pondline_IntroRequest_v1" || header, plaintext)
@@ -37,7 +37,7 @@
 ////
 //// `open` refuses, returning nothing and saying nothing about why, unless
 //// each check passes in the profile's order: the exact length, the version,
-//// a key prefix the daemon holds, a nonzero X25519 result, the
+//// a key prefix the daemon holds, an ephemeral key on the curve, the
 //// decapsulation, the AEAD, the commitment in constant time, the plaintext's
 //// lengths, and zero padding. The error is `Nil` on purpose: a mailbox or a
 //// stranger that can submit requests must not learn how far one got, and
@@ -113,8 +113,8 @@ pub type SealError {
   /// `seal_plaintext` can report it.
   PlaintextLength
 
-  /// The X25519 agreement failed or gave all zeros, which for the real
-  /// primitive means the key's X25519 half is a low-order point.
+  /// The P-521 agreement failed, which for the real primitive means the
+  /// key's P-521 half is no point of the curve.
   KeyAgreementFailed
 
   /// The suite's ML-KEM encapsulation refused the key. For the real
@@ -170,23 +170,20 @@ pub fn seal_plaintext(
 
   // The ephemeral secret is the input of the one agreement it exists for.
   use #(ephemeral_secret, ephemeral_public) <- result.try(
-    keys.generate_x25519(suite) |> result.replace_error(PrimitiveFailed),
+    keys.generate_p521(suite) |> result.replace_error(PrimitiveFailed),
   )
-  use shared_x <- result.try(
-    keys.dh(suite, ephemeral_secret, intro_key.x25519_public(key))
+  use shared_p <- result.try(
+    keys.dh(suite, ephemeral_secret, intro_key.p521_public(key))
     |> result.replace_error(KeyAgreementFailed),
   )
 
-  // An all-zero result means the key's X25519 half is a low-order point,
-  // and the profile aborts on it even if the suite did not.
-  use <- bool.guard(is_zero(shared_x), Error(KeyAgreementFailed))
   use #(shared_m, kem_ciphertext) <- result.try(
     keys.kem_encapsulate(suite, intro_key.kem_public(key))
     |> result.replace_error(EncapsulationFailed),
   )
 
   let hash = intro_key.key_hash(suite, key)
-  let ephemeral = keys.x25519_public_bytes(ephemeral_public)
+  let ephemeral = keys.p521_public_bytes(ephemeral_public)
   let ciphertext = keys.kem_ciphertext_bytes(kem_ciphertext)
   let header = <<
     request_version,
@@ -196,7 +193,7 @@ pub fn seal_plaintext(
   >>
 
   use schedule <- result.try(
-    key_schedule(suite, shared_m, shared_x, ephemeral, ciphertext, hash)
+    key_schedule(suite, shared_m, shared_p, ephemeral, ciphertext, hash)
     |> result.replace_error(PrimitiveFailed),
   )
   use sealed <- result.try(
@@ -364,7 +361,7 @@ type Parts {
 /// of it is interpreted.
 fn request_parts(request: BitArray) -> Result(Parts, Nil) {
   let prefix_size = intro_key.prefix_bytes
-  let ephemeral_size = keys.x25519_bytes
+  let ephemeral_size = keys.p521_bytes
   let ciphertext_size = keys.kem_ciphertext_size
   let commitment_size = hkdf.hash_bytes
 
@@ -424,8 +421,8 @@ fn holder_of(
   })
 }
 
-/// The plaintext of a request whose holder is known: the X25519
-/// agreement (nonzero), the decapsulation, the AEAD, and the commitment in
+/// The plaintext of a request whose holder is known: the P-521
+/// agreement, the decapsulation, the AEAD, and the commitment in
 /// constant time, each refusing before the next runs.
 fn open_sealed(
   suite: Suite,
@@ -435,15 +432,14 @@ fn open_sealed(
 ) -> Result(BitArray, Nil) {
   // The private halves are the inputs of the agreement and the
   // decapsulation and go no further.
-  let #(x25519_secret, kem_secret) = intro_key.private_halves(pair)
+  let #(p521_secret, kem_secret) = intro_key.private_halves(pair)
 
   use ephemeral <- result.try(
-    keys.x25519_public(parts.ephemeral) |> result.replace_error(Nil),
+    keys.p521_public(parts.ephemeral) |> result.replace_error(Nil),
   )
-  use shared_x <- result.try(
-    keys.dh(suite, x25519_secret, ephemeral) |> result.replace_error(Nil),
+  use shared_p <- result.try(
+    keys.dh(suite, p521_secret, ephemeral) |> result.replace_error(Nil),
   )
-  use <- bool.guard(is_zero(shared_x), Error(Nil))
   use ciphertext <- result.try(
     keys.kem_ciphertext(parts.ciphertext) |> result.replace_error(Nil),
   )
@@ -457,7 +453,7 @@ fn open_sealed(
   use schedule <- result.try(key_schedule(
     suite,
     shared_m,
-    shared_x,
+    shared_p,
     parts.ephemeral,
     parts.ciphertext,
     hash,
@@ -512,7 +508,7 @@ type Schedule {
 fn key_schedule(
   suite: Suite,
   shared_m: BitArray,
-  shared_x: BitArray,
+  shared_p: BitArray,
   ephemeral: BitArray,
   ciphertext: BitArray,
   hash: KeyHash,
@@ -520,7 +516,7 @@ fn key_schedule(
   let prk =
     hkdf.extract(suite, <<extract_salt:utf8>>, <<
       shared_m:bits,
-      shared_x:bits,
+      shared_p:bits,
       ephemeral:bits,
       ciphertext:bits,
       intro_key.hash_to_bytes(hash):bits,
@@ -553,8 +549,8 @@ fn associated_data(header: BitArray) -> BitArray {
   <<request_label:utf8, header:bits>>
 }
 
-/// Whether every byte is zero. Used on the X25519 result and the padding,
-/// neither of which is a secret compared against another value.
+/// Whether every byte is zero. Used on the padding, which is not a secret
+/// compared against another value.
 fn is_zero(bytes: BitArray) -> Bool {
   let size = bit_array.byte_size(bytes) * 8
 

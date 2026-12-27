@@ -391,7 +391,7 @@ pub fn secrets_never_appear_in_a_rendering_test() {
   let assert Ok(append) = capability.from_bytes(marked(marker_capability, 32))
   let assert Ok(admin) = capability.from_bytes(marked(marker_capability, 32))
   let assert Ok(signing) = keys.schnorr_secret(marked(marker_key, 32))
-  let assert Ok(agreement) = keys.x25519_secret(marked(marker_key, 32))
+  let assert Ok(agreement) = keys.p521_secret(marked(marker_key, 66))
   let marker_rel =
     relationship.Relationship(
       ..rel,
@@ -420,7 +420,7 @@ pub fn secrets_never_appear_in_a_rendering_test() {
 
   // A held offer: prekey secrets and the identity inside it.
   let assert Some(found) = world.offer(w, 0)
-  let assert Ok(spk) = keys.x25519_secret(marked(marker_key, 32))
+  let assert Ok(spk) = keys.p521_secret(marked(marker_key, 66))
   let marker_offer = case found.phase {
     offer.Open(stock) ->
       offer.Offer(

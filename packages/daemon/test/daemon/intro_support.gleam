@@ -712,9 +712,9 @@ pub fn keys_of(text: Secret) -> ticket.Keys {
 
 /// The private halves of a key pair, as bytes to search for.
 pub fn private_bytes(key: intro.Key) -> List(BitArray) {
-  let #(x25519, kem) = intro_key.private_halves(key.pair)
+  let #(p521, kem) = intro_key.private_halves(key.pair)
 
-  [keys.expose_x25519_secret(x25519), keys.expose_kem_secret(kem)]
+  [keys.expose_p521_secret(p521), keys.expose_kem_secret(kem)]
 }
 
 // ------------------------------------------------------------- the daemon

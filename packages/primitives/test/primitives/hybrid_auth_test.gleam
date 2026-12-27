@@ -91,36 +91,36 @@ fn respond(handshake: Handshake, initial: pqxdh.InitialMessage) {
 }
 
 // Offsets inside an encoded public identity: the Schnorr key, the ML-DSA-65
-// key, the X25519 key, then the binding's Schnorr and ML-DSA-65 halves.
+// key, the P-521 key, then the binding's Schnorr and ML-DSA-65 halves.
 const identity_mldsa_at = 32
 
-const binding_at = 2016
+const binding_at = 2050
 
-const binding_mldsa_at = 2080
+const binding_mldsa_at = 2114
 
 // Offsets inside an encoded bundle (see `protocol_test`).
-const spk_signature_at = 5422
+const spk_signature_at = 5490
 
-const pqspk_signature_at = 10_363
+const pqspk_signature_at = 10_431
 
 // The transcript signature's offset inside an encoded initial message:
 // version, identity, EK, CT and commitment come first.
-const transcript_signature_at = 7022
+const transcript_signature_at = 7090
 
 pub fn the_offsets_used_here_hold_test() {
   assert identity_mldsa_at == keys.schnorr_key_bytes
   assert binding_at
-    == keys.schnorr_key_bytes + keys.mldsa_public_size + keys.x25519_bytes
+    == keys.schnorr_key_bytes + keys.mldsa_public_size + keys.p521_bytes
   assert binding_mldsa_at == binding_at + keys.schnorr_signature_bytes
   assert identity.public_identity_bytes
     == binding_at + keys.hybrid_signature_size
-  assert spk_signature_at == 1 + identity.public_identity_bytes + 32
+  assert spk_signature_at == 1 + identity.public_identity_bytes + 66
   assert pqspk_signature_at
     == spk_signature_at + keys.hybrid_signature_size + keys.kem_public_size
   assert transcript_signature_at
     == 1
     + identity.public_identity_bytes
-    + keys.x25519_bytes
+    + keys.p521_bytes
     + keys.kem_ciphertext_size
     + pqxdh.commitment_bytes
   assert pqxdh.initial_fixed_bytes
@@ -199,8 +199,8 @@ pub fn the_fingerprint_covers_all_three_keys_test() {
     == keys.schnorr_public_bytes(identity.signing_key(public))
   assert slice(encoded, identity_mldsa_at, keys.mldsa_public_size)
     == keys.mldsa_public_bytes(identity.pq_signing_key(public))
-  assert slice(encoded, binding_at - 32, 32)
-    == keys.x25519_public_bytes(identity.agreement_key(public))
+  assert slice(encoded, binding_at - 66, 66)
+    == keys.p521_public_bytes(identity.agreement_key(public))
   assert identity.fingerprint(s, public) == primitives.sha256(encoded)
 }
 
@@ -288,7 +288,7 @@ pub fn the_transcript_layout_test() {
       identity.encode_public(handshake.joiner.public):bits,
       identity.encode_public(handshake.inviter.public):bits,
       pqxdh.commitment(s, handshake.prekeys.bundle):bits,
-      keys.x25519_public_bytes(initial.ephemeral):bits,
+      keys.p521_public_bytes(initial.ephemeral):bits,
       keys.kem_ciphertext_bytes(initial.kem_ciphertext):bits,
       initial.message:bits,
     >>
@@ -314,7 +314,7 @@ pub fn the_session_associated_data_is_the_two_fingerprints_test() {
   assert bit_array.byte_size(expected) == 64
 
   let stored = fn(state) {
-    let assert <<1, size:size(32), ad:bytes-size(size), _:bytes>> =
+    let assert <<2, size:size(32), ad:bytes-size(size), _:bytes>> =
       secret.expose(ratchet.encode_state(state))
     ad
   }
@@ -469,9 +469,9 @@ pub fn the_hybrid_encodings_have_their_documented_sizes_test() {
   let handshake = start(fresh_identity(), fresh_identity())
   let wire = pqxdh.encode_initial(handshake.initial)
 
-  assert identity.public_identity_bytes == 5389
-  assert pqxdh.bundle_bytes == 13_736
-  assert pqxdh.initial_fixed_bytes == 10_395
+  assert identity.public_identity_bytes == 5423
+  assert pqxdh.bundle_bytes == 13_804
+  assert pqxdh.initial_fixed_bytes == 10_463
   assert bit_array.byte_size(pqxdh.encode_bundle(handshake.prekeys.bundle))
     == pqxdh.bundle_bytes
   assert bit_array.byte_size(wire)

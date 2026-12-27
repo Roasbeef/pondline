@@ -258,7 +258,7 @@ pub fn the_fake_handshake_rejects_a_bad_bundle_signature_test() {
 
   // The first byte of the signed prekey's signature, after the version, the
   // identity and the prekey itself.
-  let at = 1 + identity.public_identity_bytes + keys.x25519_bytes
+  let at = 1 + identity.public_identity_bytes + keys.p521_bytes
   let assert Ok(head) = bit_array.slice(encoded, 0, at)
   let assert Ok(<<byte>>) = bit_array.slice(encoded, at, 1)
   let assert Ok(tail) =
@@ -326,9 +326,9 @@ pub fn the_stored_key_bound_evicts_over_the_fake_suite_test() {
 pub fn a_message_number_at_the_limit_is_refused_test() {
   let Session(a, b) = session()
   let #(_, message) = encrypt(a, <<"m">>)
-  let assert Ok(prefix) = bit_array.slice(message, 0, 36)
+  let assert Ok(prefix) = bit_array.slice(message, 0, 70)
   let assert Ok(rest) =
-    bit_array.slice(message, 40, bit_array.byte_size(message) - 40)
+    bit_array.slice(message, 74, bit_array.byte_size(message) - 74)
   let forged = <<prefix:bits, 0xFFFFFFFF:size(32), rest:bits>>
 
   assert decrypt(b, forged) == Error(error.CounterExhausted)

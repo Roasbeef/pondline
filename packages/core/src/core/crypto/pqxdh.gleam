@@ -19,17 +19,17 @@
 //// DH1 = DH(IK_init, SPK)   DH2 = DH(EK, IK_resp)   DH3 = DH(EK, SPK)
 //// (SS, CT) = ML-KEM-1024.Encaps(PQSPK)
 //// SK = HKDF(salt = 0^32, ikm = 0xFF^32 || DH1 || DH2 || DH3 || SS,
-////           info = "Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1", L = 32)
+////           info = "Pondline_PQXDH_P-521_SHA-256_ML-KEM-1024_v1", L = 32)
 //// AD = fingerprint(IK_init) || fingerprint(IK_resp)
 //// ```
 ////
 //// The ratchet starts from `SK` and `AD`, and the responder's first ratchet
 //// key pair is the signed prekey, as in Signal's hand-off from X3DH. Signal
 //// puts the identity encodings themselves in `AD`; a hybrid identity is
-//// 5389 bytes, and `AD` is stored in every ratchet state and authenticated
+//// 5423 bytes, and `AD` is stored in every ratchet state and authenticated
 //// with every message, so Pondline uses the identities' fingerprints
 //// (SHA-256 of each encoding) instead. SHA-256's collision resistance binds
-//// the identities as tightly, for 64 bytes rather than 10778.
+//// the identities as tightly, for 64 bytes rather than 10846.
 ////
 //// ## What authenticates what
 ////
@@ -43,7 +43,7 @@
 //// The joiner authenticates explicitly: it signs the transcript
 //// (`initial_transcript`) with both of its signing keys, and `respond`
 //// verifies both signatures before any agreement. Classical PQXDH
-//// authenticates the joiner only through DH1, an X25519 agreement a
+//// authenticates the joiner only through DH1, a P-521 agreement a
 //// quantum adversary could forge; the signature makes the joiner's
 //// authentication need ML-DSA-65 broken as well. The inviter stays
 //// implicitly authenticated, as in PQXDH: only the holder of the SPK and
@@ -71,7 +71,7 @@ import core/crypto/hkdf
 import core/crypto/identity.{type Identity, type PublicIdentity}
 import core/crypto/keys.{
   type HybridSignature, type KemCiphertext, type KemPublic, type KemSecret,
-  type X25519Public, type X25519Secret,
+  type P521Public, type P521Secret,
 }
 import core/crypto/ratchet
 import core/crypto/suite.{type Suite}
@@ -80,17 +80,17 @@ import core/secret
 import gleam/result
 
 /// The version byte of a bundle and of an initial message. It names the whole
-/// handshake, the classical signature scheme included: 1 signed with Ed25519
-/// and is refused, 2 signs with secp256k1 Schnorr (ADR-021). Another scheme
-/// or a handshake that adds post-quantum ratchet material takes the next
+/// handshake, both classical algorithms included: 1 signed with Ed25519 and
+/// agreed on X25519, and is refused; 2 signs with secp256k1 Schnorr (ADR-021)
+/// and agrees on P-521 (ADR-022). Another scheme or a handshake that adds post-quantum ratchet material takes the next
 /// number, so an old peer is refused by its version and never as a forgery.
 pub const wire_version = 2
 
 /// The HKDF `info` of the shared-secret derivation.
-pub const kdf_info = <<"Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1":utf8>>
+pub const kdf_info = <<"Pondline_PQXDH_P-521_SHA-256_ML-KEM-1024_v1":utf8>>
 
-/// The label the signed X25519 prekey's signature covers, followed by the
-/// 32-byte public key.
+/// The label the signed P-521 prekey's signature covers, followed by the
+/// 66-byte public key.
 pub const spk_label = <<"Pondline_SignedPrekey_v1":utf8>>
 
 /// The label the signed ML-KEM prekey's signature covers, followed by the
@@ -102,18 +102,18 @@ pub const pqspk_label = <<"Pondline_PQSignedPrekey_v1":utf8>>
 pub const transcript_label = <<"Pondline_InitiatorTranscript_v1":utf8>>
 
 /// The size of an encoded bundle: the version (1), the inviter's public
-/// identity (5389), the SPK (32) and its hybrid signature (3373), the PQSPK
-/// (1568) and its hybrid signature (3373), 13736 bytes.
-pub const bundle_bytes = 13_736
+/// identity (5423), the SPK (66) and its hybrid signature (3373), the PQSPK
+/// (1568) and its hybrid signature (3373), 13804 bytes.
+pub const bundle_bytes = 13_804
 
 /// The size of the bundle commitment: a SHA-256 digest.
 pub const commitment_bytes = 32
 
 /// The size of an initial message before its ratchet message: the version
-/// (1), the initiator's public identity (5389), EK (32), CT (1568), the
+/// (1), the initiator's public identity (5423), EK (66), CT (1568), the
 /// bundle commitment (32) and the hybrid transcript signature (3373),
-/// 10395 bytes.
-pub const initial_fixed_bytes = 10_395
+/// 10463 bytes.
+pub const initial_fixed_bytes = 10_463
 
 /// The inviter's public prekey bundle. Opaque: it is built only by
 /// `generate_prekeys` or by `decode_bundle`, and both guarantee that the
@@ -121,7 +121,7 @@ pub const initial_fixed_bytes = 10_395
 pub opaque type Bundle {
   Bundle(
     identity: PublicIdentity,
-    spk: X25519Public,
+    spk: P521Public,
     spk_signature: HybridSignature,
     pqspk: KemPublic,
     pqspk_signature: HybridSignature,
@@ -137,7 +137,7 @@ pub opaque type Bundle {
 /// Nothing checks that the secrets answer the bundle's public keys; a
 /// mismatch shows up as `AuthenticationFailed` from `respond`.
 pub type Prekeys {
-  Prekeys(bundle: Bundle, spk_secret: X25519Secret, pqspk_secret: KemSecret)
+  Prekeys(bundle: Bundle, spk_secret: P521Secret, pqspk_secret: KemSecret)
 }
 
 /// What the joiner sends first. The identity inside has a verified
@@ -148,8 +148,8 @@ pub type InitialMessage {
   InitialMessage(
     /// The joiner's public identity.
     identity: PublicIdentity,
-    /// The joiner's ephemeral X25519 key, EK.
-    ephemeral: X25519Public,
+    /// The joiner's ephemeral P-521 key, EK.
+    ephemeral: P521Public,
     /// The ML-KEM-1024 ciphertext to the bundle's PQSPK.
     kem_ciphertext: KemCiphertext,
     /// SHA-256 of the bundle the joiner answered.
@@ -168,7 +168,7 @@ pub type Response {
   Response(state: ratchet.State, plaintext: BitArray, consumed_bundle: BitArray)
 }
 
-/// Fresh prekeys signed by `identity`: a signed X25519 prekey and a signed
+/// Fresh prekeys signed by `identity`: a signed P-521 prekey and a signed
 /// ML-KEM-1024 prekey, with their secrets.
 ///
 /// ## Examples
@@ -180,7 +180,7 @@ pub fn generate_prekeys(
   suite: Suite,
   owner: Identity,
 ) -> Result(Prekeys, Error) {
-  use #(spk_secret, spk) <- result.try(keys.generate_x25519(suite))
+  use #(spk_secret, spk) <- result.try(keys.generate_p521(suite))
   use #(pqspk_secret, pqspk) <- result.try(keys.generate_kem(suite))
   use spk_signature <- result.try(identity.sign(suite, owner, spk_message(spk)))
   use pqspk_signature <- result.try(identity.sign(
@@ -202,8 +202,8 @@ pub fn generate_prekeys(
   ))
 }
 
-fn spk_message(spk: X25519Public) -> BitArray {
-  <<spk_label:bits, keys.x25519_public_bytes(spk):bits>>
+fn spk_message(spk: P521Public) -> BitArray {
+  <<spk_label:bits, keys.p521_public_bytes(spk):bits>>
 }
 
 fn pqspk_message(pqspk: KemPublic) -> BitArray {
@@ -222,9 +222,9 @@ pub fn bundle_identity(bundle: Bundle) -> PublicIdentity {
 }
 
 /// The canonical encoding of a bundle: the version byte, the inviter's
-/// public identity (5389 bytes), the signed prekey (32) and its hybrid
+/// public identity (5423 bytes), the signed prekey (66) and its hybrid
 /// signature (3373), the ML-KEM prekey (1568) and its hybrid signature
-/// (3373), 13736 bytes in all.
+/// (3373), 13804 bytes in all.
 ///
 /// ## Examples
 ///
@@ -236,7 +236,7 @@ pub fn encode_bundle(bundle: Bundle) -> BitArray {
   <<
     wire_version:size(8),
     identity.encode_public(bundle.identity):bits,
-    keys.x25519_public_bytes(bundle.spk):bits,
+    keys.p521_public_bytes(bundle.spk):bits,
     keys.hybrid_signature_bytes(bundle.spk_signature):bits,
     keys.kem_public_bytes(bundle.pqspk):bits,
     keys.hybrid_signature_bytes(bundle.pqspk_signature):bits,
@@ -259,7 +259,7 @@ pub fn decode_bundle(suite: Suite, bytes: BitArray) -> Result(Bundle, Error) {
   use #(version, rest) <- result.try(wire.read_u8(bytes, "bundle"))
   use Nil <- result.try(check_version(version, "bundle"))
   use #(owner, rest) <- result.try(identity.read_public(suite, rest))
-  use #(spk, rest) <- result.try(read_x25519_public(rest))
+  use #(spk, rest) <- result.try(read_p521_public(rest))
   use #(spk_signature, rest) <- result.try(read_signature(rest, "bundle"))
   use #(pqspk, rest) <- result.try(read_kem_public(rest))
   use #(pqspk_signature, rest) <- result.try(read_signature(rest, "bundle"))
@@ -304,12 +304,10 @@ fn check_version(version: Int, what: String) -> Result(Nil, Error) {
   }
 }
 
-/// Reads a 32-byte X25519 public key off the front of a bundle.
-fn read_x25519_public(
-  bytes: BitArray,
-) -> Result(#(X25519Public, BitArray), Error) {
-  use #(raw, rest) <- result.try(wire.take(bytes, keys.x25519_bytes, "bundle"))
-  use key <- result.try(keys.x25519_public(raw))
+/// Reads a 66-byte P-521 public key off the front of a bundle.
+fn read_p521_public(bytes: BitArray) -> Result(#(P521Public, BitArray), Error) {
+  use #(raw, rest) <- result.try(wire.take(bytes, keys.p521_bytes, "bundle"))
+  use key <- result.try(keys.p521_public(raw))
 
   Ok(#(key, rest))
 }
@@ -376,7 +374,7 @@ pub fn initiate(
 ) -> Result(#(ratchet.State, InitialMessage), Error) {
   let responder_agreement = identity.agreement_key(bundle.identity)
 
-  use #(ek_secret, ek_public) <- result.try(keys.generate_x25519(suite))
+  use #(ek_secret, ek_public) <- result.try(keys.generate_p521(suite))
   use dh1 <- result.try(keys.dh(suite, initiator.agreement, bundle.spk))
   use dh2 <- result.try(keys.dh(suite, ek_secret, responder_agreement))
   use dh3 <- result.try(keys.dh(suite, ek_secret, bundle.spk))
@@ -426,8 +424,8 @@ pub fn initiate(
 ///
 /// ```text
 /// transcript_label || version (1)
-///   || encode(IK_init) (5389) || encode(IK_resp) (5389)
-///   || bundle_commitment (32) || EK (32) || CT (1568) || ratchet_message
+///   || encode(IK_init) (5423) || encode(IK_resp) (5423)
+///   || bundle_commitment (32) || EK (66) || CT (1568) || ratchet_message
 /// ```
 ///
 /// That is every field of the initial message except the signature itself,
@@ -469,7 +467,7 @@ fn transcript(
   initiator: PublicIdentity,
   responder: PublicIdentity,
   bundle_commitment: BitArray,
-  ephemeral: X25519Public,
+  ephemeral: P521Public,
   kem_ciphertext: KemCiphertext,
   message: BitArray,
 ) -> BitArray {
@@ -479,7 +477,7 @@ fn transcript(
     identity.encode_public(initiator):bits,
     identity.encode_public(responder):bits,
     bundle_commitment:bits,
-    keys.x25519_public_bytes(ephemeral):bits,
+    keys.p521_public_bytes(ephemeral):bits,
     keys.kem_ciphertext_bytes(kem_ciphertext):bits,
     message:bits,
   >>
@@ -518,7 +516,7 @@ pub fn respond(
 
   // Explicit initiator authentication, both halves, before any agreement:
   // without it the joiner is authenticated only through DH1, which is
-  // X25519 alone.
+  // P-521 alone.
   use Nil <- result.try(check_transcript(suite, responder, initial))
   use dh1 <- result.try(keys.dh(
     suite,
@@ -650,7 +648,7 @@ pub fn associated_data(
 }
 
 /// The wire form of an initial message: the version byte, the initiator's
-/// public identity (5389 bytes), the ephemeral key (32), the KEM
+/// public identity (5423 bytes), the ephemeral key (66), the KEM
 /// ciphertext (1568), the bundle commitment (32), the hybrid transcript
 /// signature (3373), then the ratchet message to the end. The fixed part
 /// is `initial_fixed_bytes`.
@@ -664,7 +662,7 @@ pub fn encode_initial(initial: InitialMessage) -> BitArray {
   <<
     wire_version:size(8),
     identity.encode_public(initial.identity):bits,
-    keys.x25519_public_bytes(initial.ephemeral):bits,
+    keys.p521_public_bytes(initial.ephemeral):bits,
     keys.kem_ciphertext_bytes(initial.kem_ciphertext):bits,
     initial.bundle_commitment:bits,
     keys.hybrid_signature_bytes(initial.transcript_signature):bits,
@@ -692,7 +690,7 @@ pub fn decode_initial(
   use #(initiator, rest) <- result.try(identity.read_public(suite, rest))
   use #(ephemeral, rest) <- result.try(wire.take(
     rest,
-    keys.x25519_bytes,
+    keys.p521_bytes,
     "initial message",
   ))
   use #(ciphertext, rest) <- result.try(wire.take(
@@ -709,7 +707,7 @@ pub fn decode_initial(
     rest,
     "initial message",
   ))
-  use ephemeral <- result.try(keys.x25519_public(ephemeral))
+  use ephemeral <- result.try(keys.p521_public(ephemeral))
   use ciphertext <- result.try(keys.kem_ciphertext(ciphertext))
 
   Ok(InitialMessage(
