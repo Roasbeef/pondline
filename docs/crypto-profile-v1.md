@@ -10,7 +10,8 @@ bug in one of them, to be settled by an ADR.
 The decision to build this over OTP's `crypto` is `docs/adr/002-pq-crypto-over-otp.md`,
 the decision to make every authentication step hybrid is
 `docs/adr/005-hybrid-authentication.md`, and the choice of the classical
-signature is `docs/adr/021-schnorr-identities.md`. No new primitive is designed here:
+signature is `docs/adr/021-schnorr-identities.md`, and the choice of the
+classical key agreement is `docs/adr/022-p521-key-agreement.md`. No new primitive is designed here:
 every algorithm below is a published one, and the protocols are Signal's
 PQXDH and Double Ratchet, specialised. The profile is not yet frozen
 (`docs/spec.md` §5.2), so it is still V1 and its labels still end in `_v1`.
@@ -19,7 +20,8 @@ PQXDH and Double Ratchet, specialised. The profile is not yet frozen
 
 | Role | Algorithm | Sizes (bytes) |
 | --- | --- | --- |
-| Key agreement | X25519 (RFC 7748) | key 32, shared secret 32 |
+| Key agreement | ECDH over P-521 (SP 800-56A, the x coordinate), keys packed as below | public key 66, secret key 66, shared secret 66 |
+| Key agreement (CPace only, §12) | X25519 (RFC 7748) | key 32, shared secret 32 |
 | Signatures (classical half) | Schnorr over secp256k1 (BIP 340), 32 fresh bytes of auxiliary randomness | x-only public key 32, secret key 32, signature 64 |
 | Signatures (post-quantum half) | ML-DSA-65 (FIPS 204, pure, empty context, hedged signing) | public key 1952, secret key 4032 (OpenSSL's expanded form), signature 3309 |
 | Post-quantum KEM | ML-KEM-1024 (FIPS 203) | encapsulation key 1568, decapsulation key 3168 (OpenSSL's expanded form), ciphertext 1568, shared secret 32 |
@@ -31,9 +33,26 @@ PQXDH and Double Ratchet, specialised. The profile is not yet frozen
 
 Integers in every layout are big-endian. The
 "version" byte of the bundle and of the initial message (§3, §4) is `0x02`.
-It names the handshake with its classical signature scheme: `0x01` was the
-same layout signed with Ed25519, and it is refused (ADR-021). Every other
-"version" byte is `0x01`.
+It names the handshake with its classical algorithms: `0x01` was signed with
+Ed25519 and agreed on X25519, and it is refused (ADR-021, ADR-022). The
+ratchet state's version byte is `0x02` (§5); `0x01` held X25519 keys. Every
+other "version" byte is `0x01`.
+
+A **P-521 public key** is packed into 66 bytes, as libp521 and the encrypted
+rooms pack theirs:
+
+```text
+p521_public = parity of y (1 bit) || 0 (6 bits) || x (521 bits)            66 bytes, big-endian
+```
+
+A key with a spare bit set, or with x at or above the field prime, is
+refused, so each point has one encoding. A key whose x is on no point of the
+curve is refused by the agreement, the one use a public key has. The
+group has prime order, so no key can force a small set of results. The
+shared secret is x alone, so a key and its negation agree on the same
+secret. Every protocol here therefore authenticates the public keys
+themselves: by signature in the handshake, as associated data in the
+ratchet, and in the key schedule of the intro seal.
 
 A **hybrid signature** is a Schnorr signature and an ML-DSA-65 signature by
 one identity's two signing keys over the same message, encoded as
@@ -53,17 +72,17 @@ nothing here relies on a signature being reproducible.
 
 Each relationship has its own identity, so an identity links nothing across
 relationships. An identity is two signing keys, Schnorr and ML-DSA-65, and
-an X25519 agreement key. The three are tied by a hybrid binding signature,
+a P-521 agreement key. The three are tied by a hybrid binding signature,
 in place of Signal's XEdDSA use of one key for both jobs.
 
 ```text
 binding_message = "Pondline_IdentityBinding_v1" || schnorr_public (32)
-                  || mldsa65_public (1952) || x25519_public (32)
+                  || mldsa65_public (1952) || p521_public (66)
 binding         = Schnorr.Sign(schnorr_secret, binding_message)
                   || ML-DSA-65.Sign(mldsa65_secret, binding_message)          3373 bytes
 
 PublicIdentity  = schnorr_public (32) || mldsa65_public (1952)
-                  || x25519_public (32) || binding (3373)                     5389 bytes
+                  || p521_public (66) || binding (3373)                       5423 bytes
 fingerprint     = SHA-256(PublicIdentity)
 ```
 
@@ -76,7 +95,7 @@ fingerprint covers all three keys and the binding.
 A decoder verifies both halves of the binding and refuses the identity if
 either fails, so no public identity that reaches the protocol lacks a
 valid hybrid binding. A stored identity holds the three secret keys
-(Schnorr 32, ML-DSA-65 4032, X25519 32) beside its public identity.
+(Schnorr 32, ML-DSA-65 4032, P-521 66) beside its public identity.
 
 ## 3. Prekey bundle
 
@@ -88,8 +107,8 @@ invitation's bundle is single-use by construction.
 spk_signature   = HybridSign(identity, "Pondline_SignedPrekey_v1"   || spk)      3373 bytes
 pqspk_signature = HybridSign(identity, "Pondline_PQSignedPrekey_v1" || pqspk)    3373 bytes
 
-Bundle = version (1) || PublicIdentity (5389) || spk (32) || spk_signature (3373)
-         || pqspk (1568) || pqspk_signature (3373)                   13736 bytes
+Bundle = version (1) || PublicIdentity (5423) || spk (66) || spk_signature (3373)
+         || pqspk (1568) || pqspk_signature (3373)                   13804 bytes
 bundle_commitment = SHA-256(Bundle)
 ```
 
@@ -106,43 +125,43 @@ the other prekey.
 The joiner is the initiator and the inviter is the responder.
 
 ```text
-DH1 = X25519(IK_init.x25519_secret, SPK)
-DH2 = X25519(EK_secret,             IK_resp.x25519_public)
-DH3 = X25519(EK_secret,             SPK)
+DH1 = ECDH-P521(IK_init.p521_secret, SPK)                 66 bytes each
+DH2 = ECDH-P521(EK_secret,           IK_resp.p521_public)
+DH3 = ECDH-P521(EK_secret,           SPK)
 (SS, CT) = ML-KEM-1024.Encaps(PQSPK)
 
 SK = HKDF-SHA-256(salt = 0x00 x 32,
                   ikm  = 0xFF x 32 || DH1 || DH2 || DH3 || SS,
-                  info = "Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1",
+                  info = "Pondline_PQXDH_P-521_SHA-256_ML-KEM-1024_v1",
                   L    = 32)
 AD = SHA-256(PublicIdentity(IK_init)) || SHA-256(PublicIdentity(IK_resp))   64 bytes
    = fingerprint(IK_init) || fingerprint(IK_resp)
 ```
 
 Signal's `AD` is the two identity encodings themselves. A hybrid identity
-is 5389 bytes, and `AD` is stored in every ratchet state and authenticated
+is 5423 bytes, and `AD` is stored in every ratchet state and authenticated
 with every message, so here it is the two fingerprints (§2) instead.
 SHA-256's collision resistance binds the identities as tightly: two
 distinct identities with equal fingerprints are a SHA-256 collision. The
-fingerprints save 10714 bytes in every stored ratchet state and in the
+fingerprints save 10782 bytes in every stored ratchet state and in the
 associated data of every message. `AD` carries no domain label; it is only
 ever associated data under keys derived from this handshake's `SK`, so it
 cannot be confused with any other use of the same bytes.
 
-The prefix is 32 bytes of `0xFF`, Signal's `F`. For DH1 = `0x01` x 32,
-DH2 = `0x02` x 32, DH3 = `0x03` x 32 and SS = `0x04` x 32, `SK` is
-`3ead1ec7a28aaab8448c828a178f7cd6f772fc65336720a0670e066844066bc6`
+The prefix is 32 bytes of `0xFF`, Signal's `F`. For DH1 = `0x01` x 66,
+DH2 = `0x02` x 66, DH3 = `0x03` x 66 and SS = `0x04` x 32, `SK` is
+`a3c12ba5a0920216f32b962274ab60ed0eaa16e7af67ca98ab3ee776594df2fb`
 (computed independently and pinned by `pqxdh_shared_secret_known_answer_test`).
 
 ### Initiator authentication
 
 Classical PQXDH authenticates the initiator only implicitly, through DH1,
-an X25519 agreement. Here the initiator also signs the handshake
+a P-521 agreement. Here the initiator also signs the handshake
 transcript with both of its signing keys:
 
 ```text
 transcript = "Pondline_InitiatorTranscript_v1" || version (1)
-             || PublicIdentity(IK_init) (5389) || PublicIdentity(IK_resp) (5389)
+             || PublicIdentity(IK_init) (5423) || PublicIdentity(IK_resp) (5423)
              || bundle_commitment (32) || EK_public (32) || CT (1568)
              || ratchet_message (rest)
 transcript_signature = HybridSign(IK_init, transcript)                3373 bytes
@@ -162,10 +181,10 @@ signature covers it.
 The initiator's first message:
 
 ```text
-InitialMessage = version (1) || PublicIdentity(IK_init) (5389) || EK_public (32)
+InitialMessage = version (1) || PublicIdentity(IK_init) (5423) || EK_public (66)
                  || CT (1568) || bundle_commitment (32)
                  || transcript_signature (3373) || ratchet_message (rest)
-                 fixed part 10395 bytes
+                 fixed part 10463 bytes
 ```
 
 The responder, in this order: checks that its identity is the bundle's;
@@ -190,7 +209,7 @@ anyone else changed fails the transcript signature first.
 The responder stays implicitly authenticated, as in PQXDH, but now under
 hybrid assumptions. Its first reply is encrypted under keys derived from
 `SK`, and `SK` needs the SPK secret (for DH3, and DH1), the PQSPK secret
-(for `SS`) and the identity's X25519 secret (for DH2). The SPK and the
+(for `SS`) and the identity's P-521 secret (for DH2). The SPK and the
 PQSPK are each signed under both of the responder's signing keys, so a
 party that substitutes either prekey must forge a Schnorr and an
 ML-DSA-65 signature, and a party that does not substitute them cannot
@@ -208,11 +227,11 @@ KDF_CK(ck)           : message_key = HMAC-SHA-256(ck, 0x01)
 message keys         = HKDF-SHA-256(salt = 0x00 x 32, ikm = message_key,
                                     info = "Pondline_MessageKeys_v1", L = 44)
                        -> AEAD key (32) || AEAD nonce (12)
-Header               = ratchet_public (32) || PN (u32) || N (u32)               40 bytes
+Header               = ratchet_public (66) || PN (u32) || N (u32)               74 bytes
 ratchet_message      = Header || ChaCha20-Poly1305(key, nonce, aad = AD || Header, plaintext)
 ```
 
-The initiator's first sending chain comes from `KDF_RK(SK, X25519(its new
+The initiator's first sending chain comes from `KDF_RK(SK, ECDH-P521(its new
 ratchet key, SPK))`. A responder has no sending chain until it has received
 a message. Skipped message keys are stored under the sender's ratchet public
 key and message number. A sender never uses message number 2^32 - 1: a chain
@@ -228,12 +247,12 @@ bytes, not by encrypting again.
 ### State serialization
 
 `encode_state` produces a versioned fixed layout, held as a secret: the
-version byte (1); the session AD with a 32-bit length; the sending key pair
-(32 and 32); the root key (32); the sending chain (tag byte 0 or 1, then 32
+version byte (2); the session AD with a 32-bit length; the sending key pair
+(66 and 66); the root key (32); the sending chain (tag byte 0 or 1, then 32
 bytes when 1); the receiving chain (tag byte, then the peer's ratchet public
-key 32, the chain key 32 and the next number u32 when 1); the sent count
+key 66, the chain key 32 and the next number u32 when 1); the sent count
 and PN (u32 each); the skipped-key count (u32); then each skipped key as
-ratchet public key (32), number (u32) and message key (32). `decode_state`
+ratchet public key (66), number (u32) and message key (32). `decode_state`
 is total, enforces the skipped-key bound before reading entries, and rejects
 trailing bytes. It checks structure only; it does not check that a stored
 public key matches its secret.
@@ -253,21 +272,21 @@ public key matches its secret.
 | Encoding | Bytes |
 | --- | --- |
 | `HybridSignature` | 3373 |
-| `PublicIdentity` | 5389 |
-| `Bundle` | 13 736 |
-| Largest invitation file (route and description at their bounds) | about 14 550 |
-| `InitialMessage`, fixed part | 10 395 |
-| Initial frame before padding (length prefix, tag, fixed part, ratchet header, AEAD tag, `Hello` of 0 to 1024 bytes) | 10 456 to 11 480 |
+| `PublicIdentity` | 5423 |
+| `Bundle` | 13 804 |
+| Largest invitation file (route and description at their bounds) | about 14 620 |
+| `InitialMessage`, fixed part | 10 463 |
+| Initial frame before padding (length prefix, tag, fixed part, ratchet header, AEAD tag, `Hello` of 0 to 1024 bytes) | 10 558 to 11 582 |
 | Padded initial frame | 16 384, always (the 4 KiB bucket is too small) |
 | Session AD (in every ratchet state and every message's associated data) | 64 |
-| Ratchet state after the handshake (initiator, responder) | 211, 279 |
-| Ratchet state with a full skipped-key store | about 136 300 |
-| Associated data authenticated per message (`AD` and the header) | 104 |
+| Ratchet state after the handshake (initiator, responder) | 279, 381 |
+| Ratchet state with a full skipped-key store | about 204 400 |
+| Associated data authenticated per message (`AD` and the header) | 138 |
 
 The invitation bound moved from 4 KiB to 16 KiB with hybrid
-authentication; no other bound moved. A `Hello` carries no identity, so
+authentication; no other bound moved, then or with P-521 keys (ADR-022). A `Hello` carries no identity, so
 `limits.max_hello_bytes` stands, and the largest snapshot (a full
-skipped-key store, about 136 KB) stays far under
+skipped-key store, about 204 KB) stays far under
 `limits.max_snapshot_bytes`.
 
 A header claiming a gap over `max_skip_per_message` is refused, since the gap
@@ -310,7 +329,7 @@ What v1 provides:
 
 - **Hybrid authentication.** Every authentication step needs both a
   classical proof (Schnorr signatures, and for the implicit parts the
-  X25519 agreements) and a post-quantum one (ML-DSA-65 signatures, and
+  P-521 agreements) and a post-quantum one (ML-DSA-65 signatures, and
   for the implicit parts ML-KEM-1024). The identity binding, both prekey
   signatures and the initiator's transcript signature are hybrid, and each
   check requires both halves, so forging an identity, substituting a
@@ -321,11 +340,11 @@ What v1 provides:
   that descend from `SK`, so they inherit this until a ratchet state is
   compromised; recovery from that is classical (below).
 - **Confidentiality of the initial key against a quantum adversary.** `SK`
-  mixes an ML-KEM-1024 shared secret with three X25519 secrets, so a
+  mixes an ML-KEM-1024 shared secret with three P-521 secrets, so a
   recording of the handshake does not let a future quantum computer recover
   `SK` unless it also breaks ML-KEM. This is the harvest-now-decrypt-later
   protection PQXDH exists for. Hybrid authentication did not change the
-  key agreement: `SK` is derived exactly as before.
+  shape of the key agreement, and ADR-022 changed only its curve.
 - **Forward secrecy and post-compromise security against a classical
   adversary**, from the Double Ratchet's DH steps and chain-key deletion.
   Forward secrecy of `SK` itself rests on two things: retiring the prekeys
@@ -340,7 +359,7 @@ What v1 provides:
 What v1 does not provide:
 
 - **Post-quantum post-compromise security.** After the handshake every DH
-  ratchet step is X25519, so a quantum adversary who learns a ratchet state
+  ratchet step is P-521, so a quantum adversary who learns a ratchet state
   is not locked out by later steps. The version bytes in the state, bundle
   and initial message reserve room for Signal's sparse post-quantum ratchet,
   which is not implemented.
@@ -363,10 +382,10 @@ What v1 does not provide:
 | String | Used for |
 | --- | --- |
 | `Pondline_IdentityBinding_v1` | identity binding signature (both halves) |
-| `Pondline_SignedPrekey_v1` | signed X25519 prekey signature (both halves) |
+| `Pondline_SignedPrekey_v1` | signed P-521 prekey signature (both halves) |
 | `Pondline_PQSignedPrekey_v1` | signed ML-KEM prekey signature (both halves) |
 | `Pondline_InitiatorTranscript_v1` | initiator's transcript signature (both halves) |
-| `Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1` | handshake HKDF info |
+| `Pondline_PQXDH_P-521_SHA-256_ML-KEM-1024_v1` | handshake HKDF info |
 | `Pondline_Ratchet_v1` | root-key HKDF info |
 | `Pondline_MessageKeys_v1` | message-key HKDF info |
 | `Pondline_Ticket_v1` | ticket HKDF-Extract salt (§11) |
@@ -418,8 +437,12 @@ Schnorr is libsecp256k1's, and all 19 of BIP 340's published vectors run
 through `primitives`: signing reproduces the vectors byte for byte
 (`packages/primitives/test/primitives/schnorr_test.gleam`). The group has a
 prime order, so there are no small-order keys, and an x-only key has one
-encoding. X25519 accepts non-canonical encodings, which is decided and pinned
-by the Wycheproof tests (ADR-005, addendum).
+encoding. P-521 ECDH is OpenSSL's through OTP. Wycheproof's
+`ecdh_secp521r1_ecpoint_test.json` runs through `primitives`, with every
+valid case agreeing and every point off the curve refused, beside RFC 5903
+§8.3 (`packages/primitives/test/primitives/wycheproof_ecdh_p521_test.gleam`).
+X25519, now used by CPace alone, accepts non-canonical encodings, which is
+decided and pinned by the Wycheproof tests (ADR-005, addendum).
 
 ## 11. Invitation tickets
 
@@ -686,7 +709,7 @@ code.
 
 ## 13. Intro requests
 
-*Added by ADR-017.* A named daemon publishes an intro key; a stranger
+*Added by ADR-017; its classical half is P-521 since ADR-022.* A named daemon publishes an intro key; a stranger
 seals a ticket to it and appends the result to the intro queue. This is
 the suite's one seal to a static published key. It is part of V1 for the
 reason §11 and §12 are: the profile is not frozen (`docs/spec.md` §5.2),
@@ -695,7 +718,7 @@ and ADR-017 is the decision behind these bytes.
 ### Intro key
 
 ```text
-IntroKey  = 0x01 || x25519_public (32) || mlkem1024_ek (1568)        1601 bytes
+IntroKey  = 0x01 || p521_public (66) || mlkem1024_ek (1568)          1635 bytes
 key_hash  = SHA-256(IntroKey)                                         the name record's `ik`
 prefix    = key_hash[0:8]
 ```
@@ -709,27 +732,27 @@ fails it makes the seal fail and no request is produced.
 ### Seal
 
 The requester has fetched `IntroKey` and checked `key_hash` against the
-verified record. It then draws an ephemeral X25519 key pair `(e, E)` and
+verified record. It then draws an ephemeral P-521 key pair `(e, E)` and
 encapsulates to the ML-KEM half:
 
 ```text
-ss_x            = X25519(e, x25519_public)          abort if all zero
+ss_p            = ECDH-P521(e, p521_public)        abort if not a point
 (ct_m, ss_m)    = ML-KEM-1024.Encaps(mlkem1024_ek)
 PRK             = HKDF-Extract(salt = "Pondline_IntroSeal_v1",
-                    ikm = ss_m || ss_x || E || ct_m || key_hash)
+                    ikm = ss_m || ss_p || E || ct_m || key_hash)
 key, nonce      = HKDF-Expand(PRK, "Pondline_IntroSealKey_v1", 44)        32 then 12
 commit_key      = HKDF-Expand(PRK, "Pondline_IntroSealCommitment_v1", 32)
 
-header          = 0x01 || prefix (8) || E (32) || ct_m (1568)
+header          = 0x01 || prefix (8) || E (66) || ct_m (1568)
 commitment      = HMAC-SHA-256(commit_key, plaintext)
 request         = header || commitment (32)
                   || ChaCha20-Poly1305(key, nonce,
                        aad = "Pondline_IntroRequest_v1" || header, plaintext)
-                                                                      2169 bytes
+                                                                      2203 bytes
 ```
 
 The combiner has X-Wing's shape at the suite's level. Both shared secrets
-enter one extract, and so do the ephemeral X25519 key, the whole ML-KEM
+enter one extract, and so do the ephemeral P-521 key, the whole ML-KEM
 ciphertext and `key_hash`, which commits to both halves of the recipient's
 key. PQXDH's HKDF can leave the ciphertext and the recipient key out
 because a signature binds them there (§10); a stranger's seal has no
@@ -740,7 +763,7 @@ ciphertext-binding (`docs/formal/crypto.md`, "Named intro requests").
 The binding in the extract is kept for the combiner's computational
 argument, which a symbolic model cannot check. HMAC-SHA-256 is a dual PRF in
 either input under the usual assumption, so `PRK` stays secret while
-either `ss_m` or `ss_x` does. ML-KEM-1024 comes first in `ikm` because it
+either `ss_m` or `ss_p` does. ML-KEM-1024 comes first in `ikm` because it
 is the half that must hold against a quantum adversary, and its
 fixed length keeps the concatenation unambiguous. Every field has a fixed
 length, so the concatenation needs no framing.
@@ -770,9 +793,10 @@ must escape it.
 ### Open
 
 The named daemon refuses, returning nothing, unless each of these holds,
-in this order: the request is exactly 2169 bytes; the version is `0x01`;
+in this order: the request is exactly 2203 bytes; the version is `0x01`;
 the prefix matches a key it holds (the current one or, during a rotation,
-its predecessor); `X25519(x25519_secret, E)` is not all zero;
+its predecessor); `E` is a point of the curve, which the agreement
+`ECDH-P521(p521_secret, E)` checks;
 decapsulation, then the AEAD under the associated data above; the
 commitment, compared in constant time; the lengths within their limits;
 and every padding byte zero. ML-KEM's implicit rejection means a damaged
@@ -817,13 +841,14 @@ and the mailbox accepts the current epoch's and the previous one's.
 
 `packages/primitives/test/primitives/intro_seal_vectors.txt` is generated by
 `scripts/vectors/intro_seal.py`, which shares no code with the Gleam: it
-uses pyca/cryptography for X25519, HKDF, HMAC and ChaCha20-Poly1305, and
+uses pyca/cryptography for P-521 ECDH, HKDF, HMAC and ChaCha20-Poly1305, and
 the OpenSSL command line for ML-KEM-1024, keyed from a fixed seed and
 encapsulating with a fixed message. Two vectors seal and open (a short
 ticket with an empty description, and both at their limits) and list
-every intermediate value. Eleven refusals each break one thing: the
-version, the key prefix, the ML-KEM ciphertext, the ephemeral key, the
-commitment, the AEAD, the length either way, a nonzero padding byte, and
+every intermediate value. Thirteen refusals each break one thing: the
+version, the key prefix, the ML-KEM ciphertext, the ephemeral key, its
+parity bit (the negated key agrees alike, so only the key schedule's
+binding of `E` refuses it), one of its spare bits, the commitment, the AEAD, the length either way, a nonzero padding byte, and
 a ticket or description length past its limit, each of the last three
 sealed validly so that only the decoder can refuse it. Run the script
 again and compare before trusting an edit to either side.

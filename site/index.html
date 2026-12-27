@@ -259,7 +259,7 @@ footer p{margin:0 0 8px;max-width:50em}
    <h3 class="m">NOT CLAIMED</h3>
    <ul class="l">
     <li>It isn't metadata-free, as the list below shows.</li>
-    <li>Ratchet headers aren't encrypted, and post-compromise recovery is classical: each ratchet step is X25519.</li>
+    <li>Ratchet headers aren't encrypted, and post-compromise recovery is classical: each ratchet step is P-521 ECDH.</li>
     <li>The joiner's signed first message isn't deniable.</li>
     <li>The state directory is protected by file permissions only.</li>
     <li>There has been no independent security review, and neither the wire format nor the profile is frozen. Weigh that before relying on it for anything sensitive.</li>

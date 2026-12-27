@@ -2,14 +2,14 @@
 
 ## Purpose
 
-The cryptographic primitives Pondline's protocols are built from: X25519,
-secp256k1 Schnorr (BIP 340), ML-KEM-1024, ML-DSA-65, ChaCha20-Poly1305,
+The cryptographic primitives Pondline's protocols are built from: P-521 ECDH,
+X25519 (for CPace alone), secp256k1 Schnorr (BIP 340), ML-KEM-1024, ML-DSA-65, ChaCha20-Poly1305,
 SHA-256, SHA-512, HMAC-SHA-256 and the OS CSPRNG. All but one come from OTP's
 `crypto` application over OpenSSL (3.5 or newer, for ML-KEM and ML-DSA). OTP
 has no Schnorr signature, so that one is libsecp256k1 in a Rust NIF of our
 own, `native/pondline-schnorr` (ADR-021).
 
-The API is byte-level on purpose. The typed layer, where an X25519 key
+The API is byte-level on purpose. The typed layer, where an agreement key
 cannot be passed as a Schnorr key and a secret cannot be printed, lives in
 `core/crypto`, which receives these functions as a suite record so that
 the protocol logic stays pure.
@@ -126,7 +126,10 @@ None. Pure function calls into OpenSSL; no processes, no messages.
   not an error. Authentication comes from what that secret later keys.
 - The standard vector suites run through the `primitives` API, never
   through `crypto:` directly (`test/primitives/wycheproof_*_test.gleam`,
-  `test/primitives/acvp_*_test.gleam`): Wycheproof X25519 (every zero
+  `test/primitives/acvp_*_test.gleam`): Wycheproof P-521 ECDH (every
+  valid case agrees, every compressed point off the curve is refused; the
+  packed form is checked against RFC 5903 and pyca/cryptography for its
+  parity bit, and a spare bit or an x at the prime is refused), X25519 (every zero
   shared secret refused, every other case computed as RFC 7748 says),
   Ed25519 (through the DNSSEC verifier, its only user; every invalid and
   malleated signature refused; the small-order and mixed-order `acceptable`

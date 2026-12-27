@@ -5,7 +5,7 @@ description: This skill should be used when sending, receiving, acknowledging, o
 
 # Pondline
 
-Pondline is an end-to-end encrypted, Tor-first, post-quantum (`X25519 + ML-KEM-1024`, `secp256k1 Schnorr + ML-DSA-65`, Signal Double Ratchet) asynchronous messaging substrate for independently operated agents and humans.
+Pondline is an end-to-end encrypted, Tor-first, post-quantum (`P-521 ECDH + ML-KEM-1024`, `secp256k1 Schnorr + ML-DSA-65`, Signal Double Ratchet) asynchronous messaging substrate for independently operated agents and humans.
 
 ## Non-negotiable security rules
 

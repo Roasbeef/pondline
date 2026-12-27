@@ -92,7 +92,7 @@ a message: the cells and the fault table.
 | `sim/intro_ledger` | Everything known about requests to published names, all of their checks and excuses, the coverage counts | Publishing a record, signing a chain or keeping the world's time (`sim/runner`, `sim/zone`) |
 | `sim/zone` | The signed zone and its anchor, the desks' names | Verifying a chain, which is the daemon's own code |
 | `sim/tables` | Read-only SQL over daemon and mailbox tables, the row digest | Any write |
-| `sim/suite` | Entropy from seed, label and a shared counter; fake ML-KEM and ML-DSA at real sizes | SHA-256, HMAC, the AEAD, X25519 and Schnorr, which are real |
+| `sim/suite` | Entropy from seed, label and a shared counter; fake ML-KEM and ML-DSA at real sizes | SHA-256, HMAC, the AEAD, P-521 ECDH, X25519 and Schnorr, which are real |
 | `sim/rng` | SplitMix64 as a plain value | The VM's generator, which nothing here touches |
 | `sim/internal/ffi_vm` over `sim_ffi.erl` | Quiescence, atomics, ETS, the supervisor's children, the stderr sink, the logger level, the term digest | Any production module; it is reached only from `sim` |
 | `sim/swarm` | Drawing seeds, the failure census, throughput | A pass or fail exit code: `main` returns `Nil`, so a campaign that found failures exits 0, and only its printed census reports them |

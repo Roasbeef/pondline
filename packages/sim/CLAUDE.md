@@ -24,7 +24,7 @@ depends on it, so its fake crypto can never reach a release (spec §13.3).
 | Network | `transport.Dialer` seam | `world.dialer`: requests and responses park with the runner |
 | Stores | SQLite with full strictness | shared-cache in-memory databases kept alive by a keeper connection |
 | Clocks and timers | weft's `Injected` timer source, `weft/poll` | one virtual clock in `atomics`, a timer wheel in the runner, and the time the machines slept, which moves the wall clocks alone |
-| Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, X25519, Schnorr (with its auxiliary randomness fixed at zero), the whole CPaceOQUAKE run and Kemeleon | `sim/suite`: entropy from seed and counter; fake ML-KEM (keys that pass FIPS 203's modulus check, so Kemeleon round-trips them) and ML-DSA at real sizes |
+| Randomness and crypto | SHA-256, SHA-512, HMAC, ChaCha20-Poly1305, P-521 ECDH (from a drawn scalar below the group order), X25519, Schnorr (with its auxiliary randomness fixed at zero), the whole CPaceOQUAKE run and Kemeleon | `sim/suite`: entropy from seed and counter; fake ML-KEM (keys that pass FIPS 203's modulus check, so Kemeleon round-trips them) and ML-DSA at real sizes |
 | Cross-actor mail | `daemon/mail`, `mailbox/mail` handles | interceptors park every parcel |
 
 ## Key Types
