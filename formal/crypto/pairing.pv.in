@@ -18,7 +18,7 @@
  *
  * Scenario macros (adversary capabilities):
  *   BREAK_DH          the attacker computes any X25519 shared secret.
- *   BREAK_ED          the attacker forges any Ed25519 signature.
+ *   BREAK_EC          the attacker forges any secp256k1 Schnorr signature.
  *   BREAK_ML          the attacker forges any ML-DSA-65 signature.
  *   BREAK_KEM         the attacker decapsulates any ML-KEM ciphertext.
  *   WEAK_KEM          the KEM is not ciphertext-binding: the attacker can
@@ -40,7 +40,7 @@
  *   NO_CT_IN_SIG      the transcript signature does not cover CT.
  *   CT_IN_KDF         the handshake KDF also takes CT and PQSPK (a repair,
  *                     used together with NO_CT_IN_SIG).
- *   ONE_HALF_ED       every hybrid check verifies the Ed25519 half only.
+ *   ONE_HALF_EC       every hybrid check verifies the Schnorr half only.
  *   ONE_HALF_ML       every hybrid check verifies the ML-DSA-65 half only.
  *   NO_AD             the session associated data is empty.
  *)
@@ -56,8 +56,8 @@ set ignoreTypes = false.
 
 type xsk.      (* X25519 secret *)
 type xpk_t.    (* X25519 public *)
-type edsk.     (* Ed25519 secret *)
-type edpk_t.   (* Ed25519 public *)
+type ecsk.     (* secp256k1 Schnorr secret *)
+type ecpk_t.   (* secp256k1 Schnorr public, x-only *)
 type mlsk.     (* ML-DSA-65 secret *)
 type mlpk_t.   (* ML-DSA-65 public *)
 type kemsk.    (* ML-KEM-1024 decapsulation key *)
@@ -81,7 +81,7 @@ const label_transcript: bitstring. (* Pondline_InitiatorTranscript_v1 *)
 const label_pqxdh: bitstring.      (* Pondline_PQXDH_X25519_SHA-256_ML-KEM-1024_v1 *)
 const label_ratchet: bitstring.    (* Pondline_Ratchet_v1 *)
 const label_mkeys: bitstring.      (* Pondline_MessageKeys_v1 *)
-const version: bitstring.          (* the version byte 0x01 *)
+const version: bitstring.          (* the handshake version byte 0x02 *)
 const kdf_prefix: bitstring.       (* 0xFF x 32 *)
 const zero_salt: bitstring.        (* 0x00 x 32 *)
 const zero: bitstring.             (* the u32 0, as PN and N of a first message *)
@@ -141,16 +141,19 @@ reduc forall x: xpk_t, y: xpk_t; breakdh(x, y) = dhpk(x, y).
 #endif
 #endif
 
-(* -------------------------------------------------------------- Ed25519 *)
+(* --------------------------------------------------- secp256k1 Schnorr *)
 
-fun edpk(edsk): edpk_t.
-fun edsign(bitstring, edsk): bitstring.
-fun edverify(bitstring, bitstring, edpk_t): bool
-reduc forall m: bitstring, k: edsk; edverify(edsign(m, k), m, edpk(k)) = true.
+(* BIP 340 signing takes fresh auxiliary randomness, so like ML-DSA-65 below
+ * the signature is modelled as hedged: two signatures of one message differ,
+ * and nothing in the protocol relies on their being equal. *)
+fun ecpk(ecsk): ecpk_t.
+fun ecsign(bitstring, ecsk, rand): bitstring.
+fun ecverify(bitstring, bitstring, ecpk_t): bool
+reduc forall m: bitstring, k: ecsk, r: rand; ecverify(ecsign(m, k, r), m, ecpk(k)) = true.
 
-#ifdef BREAK_ED
-fun edforge(bitstring, edpk_t): bitstring
-reduc forall m: bitstring, k: edsk; edforge(m, edpk(k)) = edsign(m, k).
+#ifdef BREAK_EC
+fun ecforge(bitstring, ecpk_t, rand): bitstring
+reduc forall m: bitstring, k: ecsk, r: rand; ecforge(m, ecpk(k), r) = ecsign(m, k, r).
 #endif
 
 (* ------------------------------------------------------------ ML-DSA-65 *)
@@ -216,21 +219,21 @@ reduc forall k: bitstring, ad: bitstring, m: bitstring; adec(k, ad, aead(k, ad, 
 
 (* ------------------------------------------------------------ identities *)
 
-(* PublicIdentity = ed25519_public || mldsa65_public || x25519_public ||
+(* PublicIdentity = schnorr_public || mldsa65_public || x25519_public ||
  * binding, where the binding is a hybrid signature by the two signing keys
  * over the label and all three public keys. A data constructor: anyone can
  * assemble one and take one apart, and the fingerprint hashes the whole. *)
-fun identity(edpk_t, mlpk_t, xpk_t, bitstring): bitstring [data].
+fun identity(ecpk_t, mlpk_t, xpk_t, bitstring): bitstring [data].
 
-(* HybridSignature = Ed25519 signature || ML-DSA-65 signature, as a pair. *)
+(* HybridSignature = Schnorr signature || ML-DSA-65 signature, as a pair. *)
 fun hybrid(bitstring, bitstring): bitstring [data].
 
-#if defined(ONE_HALF_ED)
-#define HVERIFY(sig, msg, edp, mlp) (let hybrid(s1, s2) = sig in edverify(s1, msg, edp))
+#if defined(ONE_HALF_EC)
+#define HVERIFY(sig, msg, ecp, mlp) (let hybrid(s1, s2) = sig in ecverify(s1, msg, ecp))
 #elif defined(ONE_HALF_ML)
-#define HVERIFY(sig, msg, edp, mlp) (let hybrid(s1, s2) = sig in mlverify(s2, msg, mlp))
+#define HVERIFY(sig, msg, ecp, mlp) (let hybrid(s1, s2) = sig in mlverify(s2, msg, mlp))
 #else
-#define HVERIFY(sig, msg, edp, mlp) (let hybrid(s1, s2) = sig in edverify(s1, msg, edp) && mlverify(s2, msg, mlp))
+#define HVERIFY(sig, msg, ecp, mlp) (let hybrid(s1, s2) = sig in ecverify(s1, msg, ecp) && mlverify(s2, msg, mlp))
 #endif
 
 (* The bytes the initiator signs: the label, the version, both identities in
@@ -359,22 +362,22 @@ query r: bitstring, j: bitstring, j2: bitstring, r2: bitstring, t: bitstring, t2
 (* -------------------------------------------------------------- inviter *)
 
 let inviter() =
-  new edR: edsk; new mlR: mlsk; new xR: xsk; new rb: rand;
-  let edpR = edpk(edR) in
+  new ecR: ecsk; new mlR: mlsk; new xR: xsk; new rb: rand; new qb: rand;
+  let ecpR = ecpk(ecR) in
   let mlpR = mlpk(mlR) in
   let xpR = xpk(xR) in
-  let bindR = hybrid(edsign((label_binding, edpR, mlpR, xpR), edR), mlsign((label_binding, edpR, mlpR, xpR), mlR, rb)) in
-  let IKR = identity(edpR, mlpR, xpR, bindR) in
+  let bindR = hybrid(ecsign((label_binding, ecpR, mlpR, xpR), ecR, qb), mlsign((label_binding, ecpR, mlpR, xpR), mlR, rb)) in
+  let IKR = identity(ecpR, mlpR, xpR, bindR) in
   event HonestInviter(IKR);
 #ifdef REVEAL_LT_BEFORE
-  out(c, (edR, mlR, xR));
+  out(c, (ecR, mlR, xR));
 #endif
   (* generate_prekeys: a signed X25519 prekey and a signed ML-KEM prekey. *)
   new spkS: xsk; let SPK = xpk(spkS) in
   new pqS: kemsk; let PQSPK = kempk(pqS) in
-  new r1: rand; new r2: rand;
-  let sig_spk = hybrid(edsign((label_spk, SPK), edR), mlsign((label_spk, SPK), mlR, r1)) in
-  let sig_pq = hybrid(edsign((label_pqspk, PQSPK), edR), mlsign((label_pqspk, PQSPK), mlR, r2)) in
+  new r1: rand; new r2: rand; new q1: rand; new q2: rand;
+  let sig_spk = hybrid(ecsign((label_spk, SPK), ecR, q1), mlsign((label_spk, SPK), mlR, r1)) in
+  let sig_pq = hybrid(ecsign((label_pqspk, PQSPK), ecR, q2), mlsign((label_pqspk, PQSPK), mlR, r2)) in
   let bundle = (version, IKR, SPK, sig_spk, PQSPK, sig_pq) in
   let commit = h(bundle) in
   event InviterOffers(IKR, bundle);
@@ -386,11 +389,11 @@ let inviter() =
    * verified the joiner identity binding; respond checks the commitment,
    * then the transcript signature, then derives SK and decrypts. *)
   in(c, (=version, IKJ: bitstring, EK: xpk_t, CT: bitstring, =commit, tsig: bitstring, msg1: bitstring));
-  let identity(edpJ, mlpJ, xpJ, bindJ) = IKJ in
-  if HVERIFY(bindJ, (label_binding, edpJ, mlpJ, xpJ), edpJ, mlpJ) then
+  let identity(ecpJ, mlpJ, xpJ, bindJ) = IKJ in
+  if HVERIFY(bindJ, (label_binding, ecpJ, mlpJ, xpJ), ecpJ, mlpJ) then
   let transcript = TRANSCRIPT(IKJ, IKR, commit, EK, CT, msg1) in
 #ifndef NO_TRANSCRIPT_SIG
-  if HVERIFY(tsig, transcript, edpJ, mlpJ) then
+  if HVERIFY(tsig, transcript, ecpJ, mlpJ) then
 #endif
   let dh1 = DHR(spkS, xpJ) in
   let dh2 = DHR(xR, EK) in
@@ -418,7 +421,7 @@ let inviter() =
   event InviterSendsAccept(IKR, IKJ, SK);
   out(c, (hdr2, aead(mk2, (AD, hdr2), accept_body)))
 #if defined(REVEAL_LT) || defined(REVEAL_PREKEYS)
-  ; phase 1; out(c, (edR, mlR, xR))
+  ; phase 1; out(c, (ecR, mlR, xR))
 #endif
 #ifdef REVEAL_PREKEYS
   ; out(c, (spkS, pqS))
@@ -432,20 +435,20 @@ let joiner() =
    * its binding and both prekey signatures verified. *)
   get invitations(bundle) in
   let (=version, IKR: bitstring, SPK: xpk_t, sig_spk: bitstring, PQSPK: kempk_t, sig_pq: bitstring) = bundle in
-  let identity(edpR, mlpR, xpR, bindR) = IKR in
-  if HVERIFY(bindR, (label_binding, edpR, mlpR, xpR), edpR, mlpR) then
-  if HVERIFY(sig_spk, (label_spk, SPK), edpR, mlpR) then
-  if HVERIFY(sig_pq, (label_pqspk, PQSPK), edpR, mlpR) then
+  let identity(ecpR, mlpR, xpR, bindR) = IKR in
+  if HVERIFY(bindR, (label_binding, ecpR, mlpR, xpR), ecpR, mlpR) then
+  if HVERIFY(sig_spk, (label_spk, SPK), ecpR, mlpR) then
+  if HVERIFY(sig_pq, (label_pqspk, PQSPK), ecpR, mlpR) then
   (* relationship.join: a fresh pairwise identity. *)
-  new edJ: edsk; new mlJ: mlsk; new xJ: xsk; new rbj: rand;
-  let edpJ = edpk(edJ) in
+  new ecJ: ecsk; new mlJ: mlsk; new xJ: xsk; new rbj: rand; new qbj: rand;
+  let ecpJ = ecpk(ecJ) in
   let mlpJ = mlpk(mlJ) in
   let xpJ = xpk(xJ) in
-  let bindJ = hybrid(edsign((label_binding, edpJ, mlpJ, xpJ), edJ), mlsign((label_binding, edpJ, mlpJ, xpJ), mlJ, rbj)) in
-  let IKJ = identity(edpJ, mlpJ, xpJ, bindJ) in
+  let bindJ = hybrid(ecsign((label_binding, ecpJ, mlpJ, xpJ), ecJ, qbj), mlsign((label_binding, ecpJ, mlpJ, xpJ), mlJ, rbj)) in
+  let IKJ = identity(ecpJ, mlpJ, xpJ, bindJ) in
   event HonestJoiner(IKJ);
 #ifdef REVEAL_LT_BEFORE
-  out(c, (edJ, mlJ, xJ));
+  out(c, (ecJ, mlJ, xJ));
 #endif
   (* initiate. *)
   new ekS: xsk; let EK = xpk(ekS) in
@@ -469,8 +472,8 @@ let joiner() =
   let msg1 = (hdr1, aead(mk1, (AD, hdr1), hello)) in
   let commit = h(bundle) in
   let transcript = TRANSCRIPT(IKJ, IKR, commit, EK, CT, msg1) in
-  new rt: rand;
-  let tsig = hybrid(edsign(transcript, edJ), mlsign(transcript, mlJ, rt)) in
+  new rt: rand; new qt: rand;
+  let tsig = hybrid(ecsign(transcript, ecJ, qt), mlsign(transcript, mlJ, rt)) in
   event JoinerStarts(IKJ, IKR, (transcript, CT), SK, mk1);
   out(c, (version, IKJ, EK, CT, commit, tsig, msg1));
   (* The Accept: the inviter ratchet key arrives in its header, the joiner
@@ -483,7 +486,7 @@ let joiner() =
   let (=accept_body) = adec(mk2, (AD, hdr2), sealed2) in
   event JoinerActive(IKJ, IKR, SK)
 #if defined(REVEAL_LT) || defined(REVEAL_PREKEYS)
-  ; phase 1; out(c, (edJ, mlJ, xJ))
+  ; phase 1; out(c, (ecJ, mlJ, xJ))
 #endif
   .
 
